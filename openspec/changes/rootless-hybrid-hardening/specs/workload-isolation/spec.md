@@ -18,11 +18,19 @@ Each pod without a granted host-identity privilege SHALL run in its own user nam
 - **THEN** their host UID ranges do not overlap
 
 ### Requirement: Host identity only when granted
-A pod SHALL share the host user namespace only when it requests `privileged`, `hostPID`, `hostIPC` or `hostNetwork` and the namespace's policy grants every one of those requests.
+A pod SHALL share the host user namespace only when it requests `privileged`, `hostPID`, `hostIPC`, `hostNetwork` or a read-write `hostPath`, and the namespace's policy grants every one of those requests. A pod whose only host privilege is a read-only `hostPath` SHALL run in a private user namespace.
 
 #### Scenario: Granted infra pod uses host identity
 - **WHEN** the ingress pod in the `skate` namespace requests `hostNetwork` and the policy grants `hostNetwork` to `skate`
 - **THEN** the pod runs in the host user namespace
+
+#### Scenario: Read-only hostPath keeps isolation
+- **WHEN** a pod in `monitoring` mounts `/proc` read-only under a read-only grant and requests no other host privilege
+- **THEN** it runs in a private user namespace
+
+#### Scenario: Writable hostPath gets host identity
+- **WHEN** a pod mounts a granted hostPath read-write
+- **THEN** it runs in the host user namespace
 
 #### Scenario: Ungranted pod never gets host identity
 - **WHEN** a pod requests no host privileges

@@ -4,8 +4,8 @@
 
 - [x] 1.1 Add a Lima backend to hack/clusterplz (`DRIVER=lima DISTRO=ubuntu|fedora`). Ship a node template at hack/lima/skate-node.yaml with `vmType: vz`, `mounts: []`, and two networks: vzNAT, which the host can reach (used as skate's `--host`), and `lima: user-v2`, which links the VMs to each other (`--peer-host`). vzNAT alone isolates VMs from each other. Also provision a `skateadmin` user with password sudo and no NOPASSWD. Keep the multipass backend as the default. Verified by: `DRIVER=lima DISTRO=fedora hack/clusterplz create` brings up 2 nodes that can ping each other's IPs, `ssh skateadmin@<ip> sudo -n true` fails (password required), and `hack/clusterplz ips` lists both nodes.
 - [x] 1.2 On each target distro (Ubuntu 24.04 and Fedora 42/43 on the 1.1 VMs; FCOS stable via hack/coreos), check whether `podman kube play` honours `--userns=auto`, `hostUsers: false` and skatelet-set userns annotations. Record the results as a version table in design.md. Verified by: the table names the podman and kernel floor for each distro.
-- [ ] 1.3 Under `userns=auto`, test each allowed volume type (named volume, configMap, secret, emptyDir) and a granted hostPath via idmapped mount. Record read/write behaviour and host ownership afterwards in design.md. Verified by: the recorded results confirm hostPath ownership is unchanged.
-- [ ] 1.4 Settle the mechanism (flag, manifest field or annotation) and the podman version floor. Update design.md D1 and the risks section to match. Verified by: design.md has no remaining "spike" hedges.
+- [x] 1.3 Under `userns=auto`, test each allowed volume type (named volume, configMap, secret, emptyDir) and a granted hostPath via idmapped mount. Record read/write behaviour and host ownership afterwards in design.md. Verified by: the recorded results confirm hostPath ownership is unchanged.
+- [x] 1.4 Settle the mechanism (flag, manifest field or annotation) and the podman version floor. Update design.md D1 and the risks section to match. Verified by: design.md has no remaining "spike" hedges.
 
 ## 2. Boundary validation and escaping (fixes a live injection risk)
 
@@ -21,6 +21,7 @@
 - [x] 3.3 Implement grant matching, including hostPath canonicalisation (`..` and symlinks) and readOnly enforcement. Error messages name the namespace, the missing grants and the policy path. Verified by: unit tests for traversal, symlink, read-only and cross-namespace cases.
 - [x] 3.4 Wire admission into every pod start path: `apply_play` (pods, deployments, daemonsets) and CronJob job creation. Verified by: tests show a rejected pod never reaches the podman exec mock on either path.
 - [x] 3.5 Ship a default policy that grants the `skate` namespace exactly what ingress and coredns need. Verified by: a test admits manifests/ingress.yaml and manifests/coredns.yaml under the default policy and rejects them in any other namespace.
+- [ ] 3.6 Close cross-namespace Secret references. (a) Make the client's secret-name rewrite (`<name>` to `<name>.<ns>`) cover `env[].valueFrom.secretKeyRef` and `envFrom[].secretRef` for containers and initContainers, and `volumes[].secret`, for bare Pods as well as Deployment, DaemonSet and CronJob templates. (b) Reject `imagePullSecrets` at admission; podman kube play doesn't support it. (c) On the node, reject any Secret reference that isn't `<label>.<pod's namespace>`. Verified by: fixup unit tests for each reference type on both bare Pods and templates; admission tests where same-namespace references are admitted and cross-namespace, unsuffixed and `imagePullSecrets` ones are rejected; and the existing scheduled-pods-admitted tests still passing.
 
 ## 4. User-namespace isolation (L1)
 
@@ -42,6 +43,7 @@
 - [ ] 6.3 Implement `skatelet gateway-client --id <name>`: relay only, no exec or file operations based on input. Verified by: a test that it forwards bytes and injects the bound id into the hello.
 - [ ] 6.4 Move client operations onto the protocol: apply, delete, get/info, logs (replacing the direct `sudo podman` calls in logs.rs, including the for-loop pipeline), cordon/uncordon and create job. Remove base64 shell pipelines. Verified by: a grep shows no `sudo` in client deploy-path commands, and existing unit tests pass.
 - [ ] 6.5 Add fuzz or property tests for the frame decoder and manifest decoding in the gateway. Verified by: the fuzz target runs for a fixed budget in `make` or CI without crashing.
+- [ ] 6.6 Reserve the `skate` namespace (and any namespace the policy marks as admin-only) for the admin path. The gateway rejects deploy-path apply, delete and create-job requests targeting it. Verified by: a gateway unit test where a deploy-path apply into `skate` is rejected and audited, and the admin path still installs ingress and coredns.
 
 ## 7. Deploy access path (L3)
 

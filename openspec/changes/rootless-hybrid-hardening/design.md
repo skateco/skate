@@ -33,7 +33,9 @@ See proposal.md (Why) for motivation. The current state that shapes this design:
 
 ### D1. Isolation: rootful podman with `--userns=auto` by default
 
-Pods without host-identity grants run with `userns=auto`. Pods granted `privileged`, `hostPID`, `hostIPC` or `hostNetwork` run with `userns=host`. `/etc/subuid` and `/etc/subgid` get a large range for the `containers` user.
+Pods without host-identity grants run with `userns=auto`. Pods granted `privileged`, `hostPID`, `hostIPC` or `hostNetwork`, or mounting a hostPath read-write, run with `userns=host`. A read-only hostPath stays on `userns=auto`.
+
+The hostPath rule separates two questions. Ownership: skate never uses `:U` or idmapped mounts, so a plain bind mount never changes host files, in either mode. Usability: under `userns=auto` container root is an unprivileged host UID, so it can read world-readable host files but can't write root-owned ones. Writable hostPaths therefore need host identity, while read-only ones (e.g. `/proc` for monitoring) keep isolation. Skate's own infra (ingress, coredns) already needs `userns=host` for `hostNetwork`. `/etc/subuid` and `/etc/subgid` get a large range for the `containers` user.
 
 #### Spike results
 
@@ -42,21 +44,21 @@ Pods without host-identity grants run with `userns=auto`. Pods granted `privileg
 | Ubuntu 24.04 | 4.9.3 | 6.8.0-142-generic | v2 | `kube play --userns=auto` is accepted; with `containers` ranges, UID 0 mapped to host UID 200000. |
 | Fedora 44 | 5.8.1 | 6.19.10-300.fc44.aarch64 | v2 | `kube play --userns=auto` is accepted; with `containers` ranges, UID 0 mapped to host UID 200000. |
 
-The runs used arm64 Lima VMs. On both systems `--userns=auto` failed with `no subuid ranges found for user "containers"` until a `containers` account and ranges were added. The test ranges were `containers:200000:1000000` in both `/etc/subuid` and `/etc/subgid`; they must be allocated without overlapping any existing entry. Podman allocated 1024 IDs per pod in the observed test. Separate auto pods on the same node must be checked as part of the implementation e2e test; the spike did not establish the non-overlap requirement.
+The runs used arm64 Lima VMs. On both systems `--userns=auto` failed with `no subuid ranges found for user "containers"` until a `containers` account and ranges were added. The test ranges were `containers:200000:1000000` in both `/etc/subuid` and `/etc/subgid`; they must be allocated without overlapping any existing entry. Podman allocated 1024 IDs per pod. Two simultaneous Fedora auto pods received UID maps `0 201024 1024` and `0 202048 1024`; the ranges do not overlap.
 
 The Fedora 44 run also showed a pod with `spec.hostUsers: false` receiving a private mapping. A pod annotation `io.podman.annotations.userns: auto` also yielded a private mapping. The annotation test included `hostUsers: false`, so it did not isolate the annotation's effect. `--userns` is an invocation-wide option; skate already plays one manifest per invocation, so skatelet can select it per admitted pod. Prefer the flag and reject user-supplied Podman annotations. `hostNetwork` remains available with `--userns=host`; do not combine pods requiring different modes in one invocation.
 
-| Volume | Read/write under auto | Host ownership after | Evidence |
+| Volume | Ubuntu 24.04 (Podman 4.9.3) | Fedora 44 (Podman 5.8.1) | Host ownership / evidence |
 |---|---|---|---|
-| Named volume (PVC) | Not tested | Not tested | — |
-| ConfigMap | Not tested | Not tested | — |
-| Secret | Not tested | Not tested | — |
-| emptyDir | Not tested | Not tested | — |
-| root-owned hostPath, plain | Not tested | Not tested | — |
-| root-owned hostPath, idmapped | Not expressible in tested kube API | Not tested | No per-volume idmap field found/tested |
-| root-owned hostPath, `:U` | Not expressible in tested kube API | Not tested | No per-volume `:U` field found/tested |
+| Named volume (PVC) | Read/write succeeded | Read/write succeeded | Data directory mode 0755; host UID:GID 165536:165536 (Ubuntu), 200000:200000 (Fedora). |
+| ConfigMap | Read succeeded | Read succeeded | `configdata` read in both containers. |
+| Secret | Read succeeded | Read succeeded | Secret object in kube YAML; `secretdata` read in both containers. |
+| emptyDir | Read/write succeeded | Read/write succeeded | File write then read succeeded in both containers. |
+| root-owned hostPath, plain | Read-only read succeeded under auto; read/write under auto failed with `sh: can't create /rw/new: Permission denied`; write under host succeeded | Read-only read failed under auto with `cat: can't open '/ro/file': Permission denied`; read/write under auto failed with `sh: can't create /rw/new: Permission denied`; write under host failed with `sh: can't create /rw/host-created: Permission denied` | Before both: dirs root:root 0755; files root:root 0644. SHA-256: ro `e8556b2a4c237957175ab9e9f63a67b39feb54b8d33b2b27f7e3c9af0d323900`; rw `0edcce0c5b186c1001c623811a47aaac103416328c59cb08da02b4f1a1ec78e0`. After: Ubuntu owners/modes and original hashes unchanged; only `host-created` was added, root:root 0644, SHA-256 `6b2276e88092877af6e2301e056519559a53ee52b2fa71afe94ed3fd45687774`. Fedora owners/modes and hashes unchanged; no files created. Fedora SELinux was enforcing. |
+| root-owned hostPath, idmapped | Not expressible in tested kube API | Not expressible in tested kube API | No per-volume idmap field found/tested. |
+| root-owned hostPath, `:U` | Not expressible in tested kube API | Not expressible in tested kube API | No per-volume `:U` field found/tested. |
 
-The plain/idmapped/`:U` hostPath ownership checks were not completed. Therefore the proposed D1 guarantee that granted hostPaths preserve host ownership is not established. Do not enable `userns=auto` for granted hostPath pods until an implementation or an explicit policy decision resolves this conflict. FCOS stable was not tested.
+The hostPath rule holds on Ubuntu. The Fedora 44 VM ran SELinux enforcing, and there the unlabelled host directories were blocked in both userns modes. That's an SELinux labelling effect, not a userns one. Skate's node setup sets SELinux to permissive on Fedora and FCOS (`remove_kernel_security` in `src/create/node.rs`), so on a provisioned skate node the Ubuntu behaviour applies. Running nodes with SELinux enforcing would need `:z`/`:Z` relabelling of hostPaths and is out of scope for this change. FCOS stable was not tested.
 
 Set the tested package floor to Podman 4.9.3 and kernel 6.8 for the tested Ubuntu 24.04 environment; Fedora's tested package/kernel are newer. This is a provisional compatibility floor: this spike tested only those package versions and did not determine the oldest supported kernel or Fedora release.
 
@@ -147,8 +149,8 @@ One operation needs the values. Skate copies every Secret to every schedulable n
 
 ## Risks / Trade-offs
 
-- [Volume ownership and userns compatibility are not fully characterized] → The test established the rootful auto mapping on Ubuntu 24.04 and Fedora 44 but did not complete volume testing or establish the minimum kernel. Use Podman 4.9.3 and kernel 6.8 as provisional floors. Allocate a non-overlapping range to `containers` in both subuid files. Do not claim that granted hostPaths preserve ownership under auto: the kube API path tested exposes neither idmap nor `:U`. Keep granted hostPath workloads on `userns=host` until that conflict is resolved. FCOS stable remains untested.
-- [Volume ownership under userns: root-owned named volumes and hostPaths may be unwritable] → The spike did not establish read/write semantics for named volumes, configMaps, secrets, emptyDirs or hostPaths. Do not claim those combinations supported until verified; `:U` is not used, and no idmapped hostPath mount is configured.
+- [The minimum supported podman and kernel versions are not established] → The spike tested only Ubuntu 24.04 (podman 4.9.3, kernel 6.8) and Fedora 44 (podman 5.8.1, kernel 6.19), with volume behaviour recorded in D1. Use podman 4.9.3 and kernel 6.8 as the floor; older versions are unsupported rather than proven broken. Allocate a non-overlapping range to `containers` in both subuid files. The kube API path exposes neither idmap nor `:U`, and skate uses neither. Read-write hostPaths run on `userns=host` (see D1). FCOS stable remains untested.
+- [Existing root-owned data becomes unwritable under userns] → Named volumes podman creates are owned by the pod's mapped UID and work. Data created by older versions, owned by host root, is not writable by `userns=auto` pods. This is a breaking change: clusters are recreated. `:U` is never used.
 - [The gateway is a root process parsing attacker-controlled input] → Typed frames only, no shell, strict size limits, one request per connection, hardened unit, and fuzz tests on the frame and manifest decoders.
 - [A granted privileged namespace is still root] → This is by design. Audit lines record who applied it, and the policy is visible in one file.
 - [Losing the admin password locks out admin operations] → Documented. Recovery is console or root access to the node.
