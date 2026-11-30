@@ -37,8 +37,10 @@ jobs:
               - 'images/nginx-ingress/**'
             images-sind:
                - 'images/sind/**'
+               - '.github/workflows/build.yml'
             images-sind-fedora:
                - 'images/sind-fedora/**'
+               - '.github/workflows/build.yml'
 
   install-script-test:
     strategy:
