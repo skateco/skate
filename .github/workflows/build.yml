@@ -127,7 +127,7 @@ jobs:
         with:
           images: ghcr.io/skateco/sind
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ github.ref != 'refs/heads/main' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -164,7 +164,7 @@ jobs:
         with:
           images: ghcr.io/skateco/sind
           tags: |
-            type=ref,event=branch,suffix=-fedora
+            type=ref,event=branch,suffix=-fedora,enable=${{ github.ref != 'refs/heads/main' }}
             type=raw,value=latest-fedora,enable=${{ github.ref == 'refs/heads/main' }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
