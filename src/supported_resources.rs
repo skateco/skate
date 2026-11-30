@@ -406,7 +406,7 @@ impl SupportedResources {
                 ds.spec = match ds.spec.clone() {
                     Some(mut spec) => {
                         spec.template.metadata = {
-                            let mut meta = spec.template.metadata.clone().unwrap();
+                            let mut meta = spec.template.metadata.clone().unwrap_or_default();
                             // forward the namespace
                             meta.namespace = ds.metadata.namespace.clone();
                             if meta.name.clone().unwrap_or_default().is_empty() {
@@ -566,6 +566,21 @@ volumes:
             panic!("expected a daemonset")
         };
         assert_refs_qualified(d.spec.unwrap().template.spec.as_ref().unwrap());
+    }
+
+    #[test]
+    fn fixup_accepts_daemonset_template_without_metadata() {
+        // Regression: a DaemonSet whose pod template had no `metadata` panicked in fixup
+        // (Deployments and Jobs already default it).
+        let r = fixed_up(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: app, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - name: app\n        image: busybox\n",
+        );
+        let SupportedResources::DaemonSet(d) = r else {
+            panic!("expected a daemonset")
+        };
+        let meta = d.spec.unwrap().template.metadata.unwrap();
+        assert_eq!(meta.name.as_deref(), Some("app"));
+        assert_eq!(meta.namespace.as_deref(), Some("web"));
     }
 
     #[test]

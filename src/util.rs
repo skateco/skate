@@ -16,7 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -259,19 +259,50 @@ pub fn age(date_time: DateTime<Local>) -> String {
     }
 }
 
+/// Starts `cmd` detached from the caller. On a systemd host it runs as its own transient
+/// unit: a plain child stays in the caller's cgroup, and when the caller belongs to a
+/// service (a `skate-gateway@` connection, or the podman running an OCI hook for one)
+/// systemd kills it the moment that unit stops, e.g. `skatelet dns add` from the
+/// poststart hook of a pod applied through the gateway.
 pub fn spawn_orphan_process<I, S>(cmd: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<_> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    // sd_booted(3): systemd is the init system
+    if Path::new("/run/systemd/system").exists() {
+        let started = orphan_command(cmd, &args, true)
+            .status()
+            .is_ok_and(|s| s.success());
+        if started {
+            return;
+        }
+    }
     // The fact that we don't have a `?` or `unrwap` here is intentional
     // This disowns the process, which is what we want.
-    let _ = std::process::Command::new(cmd)
+    let _ = orphan_command(cmd, &args, false).spawn();
+}
+
+fn orphan_command(cmd: &str, args: &[OsString], systemd: bool) -> std::process::Command {
+    let mut command = if systemd {
+        let mut c = crate::exec::command("systemd-run");
+        // --no-block: return once the unit is queued; --collect: no failed unit left behind
+        c.args(["--no-block", "--collect", "--quiet", "--"])
+            .arg(cmd);
+        c
+    } else {
+        crate::exec::command(cmd)
+    };
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    command
 }
 pub fn lock_file<T>(
     file: &str,
@@ -423,8 +454,41 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::util::{SkateLabels, age, get_label_value};
+    use crate::util::{SkateLabels, age, get_label_value, orphan_command};
     use chrono::{Duration, Local};
+    use std::ffi::OsString;
+
+    #[test]
+    fn orphan_runs_as_its_own_systemd_unit() {
+        // Regression: spawned directly from a poststart hook under skate-gateway@, `skatelet
+        // dns add` shared the gateway's cgroup and was killed when the connection ended,
+        // so gateway-applied pods never got DNS entries.
+        let args = [
+            OsString::from("dns"),
+            OsString::from("add"),
+            OsString::from("id"),
+        ];
+        let c = orphan_command("skatelet", &args, true);
+        assert_eq!(c.get_program(), "systemd-run");
+        let argv: Vec<_> = c.get_args().collect();
+        assert_eq!(
+            argv,
+            [
+                "--no-block",
+                "--collect",
+                "--quiet",
+                "--",
+                "skatelet",
+                "dns",
+                "add",
+                "id"
+            ]
+        );
+
+        let c = orphan_command("skatelet", &args, false);
+        assert_eq!(c.get_program(), "skatelet");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["dns", "add", "id"]);
+    }
 
     #[test]
     fn test_age() {

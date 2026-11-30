@@ -126,7 +126,22 @@ impl PodController {
 
         let rm_cmd = [vec!["pod", "rm", "--force"], vec![&id]].concat();
 
-        let output = self.execer.exec("podman", &rm_cmd, None)?;
+        let output = match self.execer.exec("podman", &rm_cmd, None) {
+            Ok(output) => output,
+            // podman 4.9 can remove the pod and then fail on its cgroup, when systemd has
+            // already collected the empty pod slice ("Unit machine-libpod_pod_<id>.slice not
+            // loaded"). The pod is gone, so that is not a failed delete.
+            Err(e)
+                if self
+                    .execer
+                    .exec("podman", &["pod", "exists", id], None)
+                    .is_err() =>
+            {
+                eprintln!("{} removed, ignoring: {}", id, e);
+                String::new()
+            }
+            Err(e) => return Err(e),
+        };
 
         if !output.is_empty() {
             println!("{}", output);
@@ -155,6 +170,33 @@ mod tests {
             !calls
                 .iter()
                 .any(|c| c.contains("sh -c") || c.contains("ExecStart"))
+        );
+    }
+
+    #[test]
+    fn pod_gone_after_failed_rm_is_deleted() {
+        // podman 4.9: `pod rm` removes the pod, then fails because systemd already collected
+        // its slice; `pod exists` then fails too, since the pod is gone.
+        let execer = RecordingExec::default()
+            .fail_on("podman pod rm --force pod-id")
+            .fail_on("podman pod exists pod-id");
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("pod-id", None)
+            .unwrap();
+        assert!(
+            execer
+                .calls()
+                .contains(&"podman pod exists pod-id".to_string())
+        );
+    }
+
+    #[test]
+    fn failed_rm_of_a_pod_that_still_exists_is_an_error() {
+        let execer = RecordingExec::default().fail_on("podman pod rm --force pod-id");
+        assert!(
+            PodController::new(Box::new(execer))
+                .delete_podman_pod("pod-id", None)
+                .is_err()
         );
     }
 }

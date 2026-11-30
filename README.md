@@ -111,9 +111,27 @@ missing, the node uses the built-in default
 namespace gets `hostNetwork` and the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
 host paths that coredns and the ingress need, and every other namespace gets nothing.
 
-To grant a namespace host privileges, write the whole policy (keep the `skate` entry) to
-`/etc/skate/policy.yaml` on every node. A namespace's entry replaces `defaults`; it
-isn't merged with it.
+To grant namespaces from cluster configuration, add a `policy` map to the cluster.
+Each value uses the policy grant fields shown below. These grants are merged with the
+shipped `skate` entry. `skate` and `defaults` are reserved and cannot be configured;
+unlisted namespaces stay default-deny. For example:
+
+```yaml
+clusters:
+- name: production
+  policy:
+    monitoring:
+      hostPath:
+      - prefix: /proc
+        readOnly: true
+    hp-test:
+      hostPath:
+      - prefix: /var/lib/skate-test
+  nodes: []
+```
+
+Re-running `skate create node` installs policy changes on each node. A namespace's
+entry replaces `defaults`; it isn't merged with it.
 
 <!-- policy-example: tested by src/admission/tests.rs -->
 ```yaml
@@ -253,3 +271,27 @@ DRIVER=lima hack/clusterplz skate
 `skate` prompts for the `skateadmin` sudo password on each node. It defaults to
 `skate-test`; set `SKATEADMIN_PASSWORD` to change it. Remove the cluster with
 `DRIVER=lima hack/clusterplz remove`.
+
+### End-to-end tests
+
+`tests/e2e_test.rs` runs only when `SKATE_E2E` is set. It drives `target/debug/skate`
+against a running cluster, chosen with these environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SKATE_E2E_CONTEXT` | `sind` | skate context to test |
+| `SKATE_E2E_NODES` | `sind-node-1,sind-node-2` | comma-separated node names |
+| `SKATE_E2E_CONFIG` | `~/.skate/config.yaml` | skate config file, passed as `--skateconfig` |
+
+To run it against a Lima cluster, write its config and point the tests at it:
+
+```sh
+SSH_PRIVATE_KEY=~/.ssh/id_ed25519 DRIVER=lima hack/clusterplz config > /tmp/skate-e2e.yaml
+SSH_AUTH_SOCK= SKATE_E2E=1 SKATE_E2E_CONTEXT=clusterplz SKATE_E2E_NODES=node-1,node-2 \
+  SKATE_E2E_CONFIG=/tmp/skate-e2e.yaml cargo test --test e2e_test -- --nocapture
+```
+
+`clusterplz config` prints the `clusterplz` context: `skateadmin` as the admin user,
+`skate-deploy` as the deploy user, and each node's host, peer host and subnet. The
+tests deploy with the deploy key and check nodes with `skate node-shell`, which uses the
+admin key and needs no sudo password.

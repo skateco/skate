@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 pub struct RecordingExec {
     calls: Arc<Mutex<Vec<String>>>,
     responses: Arc<Mutex<VecDeque<String>>>,
+    failing: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingExec {
@@ -25,7 +26,14 @@ impl RecordingExec {
             responses: Arc::new(Mutex::new(
                 responses.iter().map(|s| s.to_string()).collect(),
             )),
+            failing: Arc::default(),
         }
+    }
+
+    /// Makes every `exec` whose command line starts with `prefix` fail.
+    pub fn fail_on(self, prefix: &str) -> Self {
+        self.failing.lock().unwrap().push(prefix.to_string());
+        self
     }
 
     /// Calls whose command is `podman`.
@@ -45,6 +53,16 @@ impl ShellExec for RecordingExec {
         _stdin: Option<String>,
     ) -> Result<String, Box<dyn Error>> {
         self.record(command, args);
+        let line = [vec![command], args.to_vec()].concat().join(" ");
+        if self
+            .failing
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| line.starts_with(p))
+        {
+            return Err(format!("{} failed", line).into());
+        }
         Ok(self
             .responses
             .lock()
