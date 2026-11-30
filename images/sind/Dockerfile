@@ -17,6 +17,8 @@
 ARG BASE_IMAGE=ubuntu:24.04
 FROM $BASE_IMAGE AS base
 
+ARG SKATE_TEST_PASSWORD=skate-test
+
 COPY --chmod=0755 files/usr/local/bin/clean-install /usr/local/bin/
 #COPY --chmod=0644 files/etc/systemd/system/* /etc/systemd/system/
 
@@ -76,6 +78,7 @@ EOF
 
 
 # chmod containers.conf and adjust storage.conf to enable Fuse storage.
+# Test-only image password for sudo-based e2e admin operations.
 RUN mkdir -p /etc/containers && \
     echo "server=1.1.1.1" >> /etc/dnsmasq.conf && \
     echo "server=8.8.8.8" >> /etc/dnsmasq.conf && \
@@ -87,7 +90,9 @@ RUN mkdir -p /etc/containers && \
     mkdir -p /etc/containers/networks && \
     mkdir -p /home/skate/.config/containers &&  \
     mkdir -p /etc/sudoers.d && \
-    echo "skate ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/skate && \
+    printf '%s\n' "skate ALL=(ALL) ALL" > /etc/sudoers.d/skate && \
+    chmod 0440 /etc/sudoers.d/skate && \
+    printf 'skate:%s\n' "$SKATE_TEST_PASSWORD" | chpasswd && \
     mkdir -p /home/skate/.ssh &&  \
     mkdir -p /home/skate/.local/share/containers/storage &&  \
     chown -R skate:skate /home/skate
