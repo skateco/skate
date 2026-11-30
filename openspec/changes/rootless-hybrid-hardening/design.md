@@ -33,7 +33,7 @@ See proposal.md (Why) for motivation. The current state that shapes this design:
 
 ### D1. Isolation: rootful podman with `--userns=auto` by default
 
-Pods without host-identity grants run with `userns=auto`. Pods granted `privileged`, `hostPID`, `hostIPC` or `hostNetwork`, or mounting a hostPath read-write, run with `userns=host`. A read-only hostPath stays on `userns=auto`.
+Pods without host-identity grants run with `userns=auto`. Pods granted `privileged`, `hostPID`, `hostIPC`, `hostNetwork` or `hostUsers: true`, or mounting a hostPath read-write, run with `userns=host`. Admission returns the mode from the same classification it admits on, so the two can't disagree. A read-only hostPath stays on `userns=auto`.
 
 The hostPath rule separates two questions. Ownership: skate never uses `:U` or idmapped mounts, so a plain bind mount never changes host files, in either mode. Usability: under `userns=auto` container root is an unprivileged host UID, so it can read world-readable host files but can't write root-owned ones. Writable hostPaths therefore need host identity, while read-only ones (e.g. `/proc` for monitoring) keep isolation. Skate's own infra (ingress, coredns) already needs `userns=host` for `hostNetwork`. `/etc/subuid` and `/etc/subgid` get a large range for the `containers` user.
 
@@ -108,7 +108,9 @@ The unit is deliberately not sandboxed. The gateway starts containers with `podm
 
 ### D4. Wire protocol
 
-Length-prefixed JSON frames. A hello carries `{version, id}`. A request is a tagged enum. Responses are a stream of `{stdout|stderr|event}` frames followed by a final status frame. Manifests travel as frame payloads instead of base64 inside a shell string. A protocol version mismatch is a hard error at hello. Client and nodes are upgraded together, so this change carries no compatibility layer.
+Length-prefixed JSON frames. A hello carries `{version, id}`. A request is a tagged enum. Responses are a stream of `{stdout|stderr|event}` frames followed by a final status frame. Manifests travel as frame payloads instead of base64 inside a shell string. A protocol version mismatch is a hard error at hello. Requests without fields are empty struct variants (`GetInfo {}`), not unit variants, because serde ignores `deny_unknown_fields` on unit variants of an internally tagged enum.
+
+A session with no hello ends promptly: `gateway-client` waits 10s for it before connecting to the gateway, and the gateway sets a 30s per-read timeout on the socket. Nothing times out after the hello, so `logs -f` can stream indefinitely. Client and nodes are upgraded together, so this change carries no compatibility layer.
 
 ### D5. Admin path: one password-authenticated elevation per node
 
@@ -120,7 +122,11 @@ sudo -S -p '' sh -c '<verify sha256> && install -m0755 ... && skatelet admin set
 
 The password is prompted on the client, written once to channel stdin, held only in memory and zeroised afterwards. It never appears in argv, the environment, logs or `print_cmd` output.
 
-`skatelet admin setup` is idempotent Rust that converges the node to the spec, replacing the shell steps in `create/node.rs`. Upgrades, peer changes and policy changes are admin operations and reuse the same path.
+`skatelet admin setup` is idempotent Rust that converges the node to the spec, replacing the shell steps in `create/node.rs`. Upgrades, peer changes and policy changes are admin operations and reuse the same path: existing nodes learn a new peer by re-running setup with their regenerated spec, and upgrade stages, verifies and installs the new binary before running setup.
+
+The password is prompted once per CLI command and cluster, held in a `Zeroizing` value for that command, and reused for every admin call it makes (`sudo -k -S`, password on the first stdin line). If a node rejects it the client prompts again. Before a call that also sends a payload on stdin (an admin apply/delete), the password is checked with a call that sends nothing, so a wrong password is never followed by manifest lines that sudo would read as further attempts.
+
+Namespace grants come from an optional `policy` section in the cluster config, merged with the shipped `skate` grants into the spec. Setting `skate` or `defaults` there is rejected.
 
 `Cluster` config gains `admin-user` and `admin-key` alongside the existing (deploy) `default-user` and `default-key`. Node-level overrides work the same way.
 
@@ -148,6 +154,19 @@ One operation needs the values. Skate copies every Secret to every schedulable n
 - *Alternative: drop Secrets from `info` entirely.* Breaks `get secret` and listing for no security gain.
 - *Alternative: never read values back; re-apply Secrets from source manifests whenever a node is added.* Adds a manual step to adding a node, and gains nothing against an admin who already has root.
 - *Alternative: copy Secrets only to the nodes whose pods reference them.* Would need the scheduler to track Secret references. Out of scope.
+
+### D8. Processes started for a gateway connection must outlive it
+
+Each gateway connection is its own short-lived systemd unit (`Accept=yes`), and systemd kills everything left in a unit's cgroup when its main process exits. Two things ran into this on a real cluster:
+
+- podman inherited systemd's `INVOCATION_ID` from the gateway, took itself to be a unit's main process and left conmon in the gateway's cgroup, so every pod started through the gateway died when the connection closed. skatelet now removes `INVOCATION_ID` from every command it runs.
+- The OCI poststart hook spawns `skatelet dns add` in the background; it was killed the same way, so pods got no DNS entries. Background work now runs as its own transient unit via `systemd-run --no-block --collect`.
+
+Any new code that starts long-lived work from a gateway request has to do the same.
+
+### D9. Service VIPs route over the peer network
+
+Nodes can have separate host (SSH) and peer (node-to-node) addresses. Host-originated traffic to a service VIP otherwise leaves via the default route with the host address as source, and replies from backends on other nodes come back over the peer network and are lost. Setup records the node's peer address and `skatelet routes` adds `ip route replace <service CIDR> dev <peer interface> src <peer address>`, skipping it when host and peer addresses are the same.
 
 ## Risks / Trade-offs
 

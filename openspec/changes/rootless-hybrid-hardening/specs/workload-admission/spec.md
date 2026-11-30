@@ -25,11 +25,19 @@ A pod SHALL be rejected if it requests any host privilege its namespace is not g
 - **THEN** the request is rejected
 
 ### Requirement: Admission is default-deny
-Pod fields and volume types the node does not explicitly recognise SHALL cause rejection. Allowed by default: named volumes, `configMap`, `secret`, `emptyDir`. Any `io.podman.annotations.*` annotation on a submitted pod SHALL cause rejection.
+Every pod field that can reach the container runtime SHALL be on the node's allowlist, or the pod SHALL be rejected. Fields outside the Kubernetes pod schema SHALL be discarded before admission and SHALL NOT reach the runtime. Allowed volume types by default: named volumes, `configMap`, `secret`, `emptyDir`. Any `io.podman.annotations.*` annotation SHALL cause rejection.
 
 #### Scenario: Unknown volume type rejected
 - **WHEN** a pod uses a volume type other than named volume, `configMap`, `secret`, `emptyDir` or a granted `hostPath`
 - **THEN** the request is rejected and the error names the volume type
+
+#### Scenario: Known but unlisted field rejected
+- **WHEN** a pod in a namespace with no grants sets `volumeDevices` on a container
+- **THEN** the request is rejected and the error names the field
+
+#### Scenario: Field outside the pod schema never reaches the runtime
+- **WHEN** a pod spec contains a field that isn't part of the Kubernetes pod schema
+- **THEN** the field is dropped before admission and the pod played by the runtime doesn't contain it
 
 #### Scenario: Podman annotation rejected
 - **WHEN** a pod carries the annotation `io.podman.annotations.userns`

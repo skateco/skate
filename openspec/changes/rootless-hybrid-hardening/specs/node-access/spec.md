@@ -39,6 +39,31 @@ The gateway SHALL accept only these operations: apply, delete, get/info, logs, c
 - **WHEN** a deploy session asks the gateway to set peers, change routes, sync IPVS, edit DNS records or run an OCI hook
 - **THEN** the request is rejected and no host state changes
 
+### Requirement: The skate namespace is admin-only
+The gateway SHALL reject apply, delete and create-job requests that target the `skate` namespace, in any document of a manifest, pod template label or Namespace object. Resources in `skate` SHALL be applied through the admin path.
+
+#### Scenario: Multi-document apply touching skate
+- **WHEN** a deploy session applies a manifest where one document targets namespace `skate`
+- **THEN** the whole request is rejected and audited, and nothing in it is applied
+
+#### Scenario: Cluster manifests use the admin path
+- **WHEN** an admin applies a ClusterIssuer in namespace `skate`
+- **THEN** the client sends it through the password-authenticated admin path, not the gateway
+
+### Requirement: Deploy commands report rejection
+A deploy command SHALL exit non-zero when any node rejects or fails any of its operations, after printing each failure.
+
+#### Scenario: Admission rejection fails the command
+- **WHEN** `skate apply` sends a pod that a node's admission rejects
+- **THEN** the rejection is printed and `skate apply` exits non-zero
+
+### Requirement: Idle deploy sessions end promptly
+A deploy SSH session that sends no gateway request SHALL end with an error within a bounded time rather than holding a connection.
+
+#### Scenario: Login without a request
+- **WHEN** a client connects as the deploy user and sends nothing
+- **THEN** the session ends within seconds with a message that a skate client was expected, and no gateway connection is opened
+
 ### Requirement: No deploy operation yields host root
 No combination of gateway operations SHALL let the caller run arbitrary commands as root, write arbitrary host files, change host routing, or change cluster DNS outside skate's own management of admitted resources.
 
