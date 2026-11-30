@@ -1,10 +1,11 @@
 # Tasks
 
-## 1. Spike: podman user-namespace support
+## 1. Test VMs and spike: podman user-namespace support
 
-- [ ] 1.1 On each target distro (Ubuntu 24.04, Fedora 42/43, FCOS stable), check whether `podman kube play` honours `--userns=auto`, `hostUsers: false` and skatelet-set userns annotations. Record the results as a version table in design.md. Verified by: the table names the podman and kernel floor for each distro.
-- [ ] 1.2 Under `userns=auto`, test each allowed volume type (named volume, configMap, secret, emptyDir) and a granted hostPath via idmapped mount. Record read/write behaviour and host ownership afterwards in design.md. Verified by: the recorded results confirm hostPath ownership is unchanged.
-- [ ] 1.3 Settle the mechanism (flag, manifest field or annotation) and the podman version floor. Update design.md D1 and the risks section to match. Verified by: design.md has no remaining "spike" hedges.
+- [ ] 1.1 Add a Lima backend to hack/clusterplz (`DRIVER=lima DISTRO=ubuntu|fedora`). Ship a node template at hack/lima/skate-node.yaml with `vmType: vz`, `mounts: []`, a vzNAT network (fall back to `lima: shared` if vzNAT VMs can't reach each other), and a provisioned `skateadmin` user with password sudo and no NOPASSWD. Keep the multipass backend as the default. Verified by: `DRIVER=lima DISTRO=fedora hack/clusterplz create` brings up 2 nodes that can ping each other's IPs, `ssh skateadmin@<ip> sudo -n true` fails (password required), and `hack/clusterplz ips` lists both nodes.
+- [ ] 1.2 On each target distro (Ubuntu 24.04 and Fedora 42/43 on the 1.1 VMs; FCOS stable via hack/coreos), check whether `podman kube play` honours `--userns=auto`, `hostUsers: false` and skatelet-set userns annotations. Record the results as a version table in design.md. Verified by: the table names the podman and kernel floor for each distro.
+- [ ] 1.3 Under `userns=auto`, test each allowed volume type (named volume, configMap, secret, emptyDir) and a granted hostPath via idmapped mount. Record read/write behaviour and host ownership afterwards in design.md. Verified by: the recorded results confirm hostPath ownership is unchanged.
+- [ ] 1.4 Settle the mechanism (flag, manifest field or annotation) and the podman version floor. Update design.md D1 and the risks section to match. Verified by: design.md has no remaining "spike" hedges.
 
 ## 2. Boundary validation and escaping (fixes a live injection risk)
 
@@ -23,7 +24,7 @@
 
 ## 4. User-namespace isolation (L1)
 
-- [ ] 4.1 Apply the mechanism chosen in 1.3: `userns=auto` by default, `userns=host` only for admitted pods with host-identity grants, on both pod start paths. Verified by: unit tests assert the podman arguments for granted and ungranted pods, including CronJob runs.
+- [ ] 4.1 Apply the mechanism chosen in 1.4: `userns=auto` by default, `userns=host` only for admitted pods with host-identity grants, on both pod start paths. Verified by: unit tests assert the podman arguments for granted and ungranted pods, including CronJob runs.
 - [ ] 4.2 Raise the podman version floor and check the kernel in node validation. Verified by: `validate_podman_version` tests reject versions below the new floor, with an error naming the installed and minimum versions.
 - [ ] 4.3 Add a non-overlapping subuid/subgid allocation for `containers` to node setup. Verified by: a unit test on the allocation function using existing `/etc/subuid` content.
 - [ ] 4.4 Extend the e2e test so a pod writes `id -u` from inside a container, and assert the host UID is non-zero and unprivileged. Verified by: the e2e test passes on a sind or clusterplz cluster.
