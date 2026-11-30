@@ -178,6 +178,37 @@ mod mock_transport {
 
     #[async_trait]
     impl NodeClient for MockNodeClient {
+        async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>> {
+            self.record("cordon", if cordon { "true" } else { "false" });
+            Ok(())
+        }
+        async fn create_job(
+            &self,
+            namespace: &str,
+            from: &str,
+            name: &str,
+            wait: bool,
+        ) -> Result<(), Box<dyn Error>> {
+            self.record(
+                "create_job",
+                &format!("{} {} {} {}", namespace, from, name, wait),
+            );
+            Ok(())
+        }
+        async fn logs(
+            &self,
+            kind: &str,
+            name: &str,
+            namespace: &str,
+            follow: bool,
+            tail: i32,
+        ) -> Result<(), Box<dyn Error>> {
+            self.record(
+                "logs",
+                &format!("{} {} {} {} {}", kind, name, namespace, follow, tail),
+            );
+            Ok(())
+        }
         async fn get_node_system_info(
             &self,
             secret_values: SecretValues,

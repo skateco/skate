@@ -70,6 +70,22 @@ pub trait NodeClient: Send + Sync {
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
+    async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>>;
+    async fn create_job(
+        &self,
+        namespace: &str,
+        from: &str,
+        name: &str,
+        wait: bool,
+    ) -> Result<(), Box<dyn Error>>;
+    async fn logs(
+        &self,
+        kind: &str,
+        name: &str,
+        namespace: &str,
+        follow: bool,
+        tail: i32,
+    ) -> Result<(), Box<dyn Error>>;
     async fn execute_stdout(
         &self,
         cmd: &str,
@@ -236,6 +252,70 @@ pub(crate) async fn gateway_host_info(
         podman_version: non_empty(facts.podman_version),
         ovs_version: non_empty(facts.ovs_version),
     })
+}
+
+pub(crate) async fn gateway_cordon(
+    t: &dyn ExecTransport,
+    id: &str,
+    cordon: bool,
+) -> Result<(), Box<dyn Error>> {
+    GatewaySession::new(t, id)
+        .collect(if cordon {
+            Request::Cordon
+        } else {
+            Request::Uncordon
+        })
+        .await
+        .map_err(|e| anyhow!("{}", e))?;
+    Ok(())
+}
+pub(crate) async fn gateway_create_job(
+    t: &dyn ExecTransport,
+    id: &str,
+    namespace: &str,
+    from: &str,
+    name: &str,
+    wait: bool,
+) -> Result<(), Box<dyn Error>> {
+    GatewaySession::new(t, id)
+        .collect(Request::CreateJob {
+            namespace: namespace.into(),
+            from: from.into(),
+            name: name.into(),
+            wait,
+        })
+        .await
+        .map_err(|e| anyhow!("{}", e))?;
+    Ok(())
+}
+pub(crate) async fn gateway_logs(
+    t: &dyn ExecTransport,
+    id: &str,
+    kind: &str,
+    name: &str,
+    namespace: &str,
+    follow: bool,
+    tail: i32,
+) -> Result<(), Box<dyn Error>> {
+    let mut callback = |out| match out {
+        crate::gateway_session::GatewayOutput::Stdout(s) => print!("{}", s),
+        crate::gateway_session::GatewayOutput::Stderr(s) => eprint!("{}", s),
+        crate::gateway_session::GatewayOutput::Event(_) => {}
+    };
+    GatewaySession::new(t, id)
+        .run(
+            Request::Logs {
+                kind: kind.into(),
+                name: name.into(),
+                namespace: namespace.into(),
+                follow,
+                tail: (tail > 0).then_some(tail as u32),
+            },
+            &mut callback,
+        )
+        .await
+        .map_err(|e| anyhow!("{}", e))?;
+    Ok(())
 }
 
 fn admin_result(
@@ -658,6 +738,28 @@ impl NodeClient for RealSsh {
     ) -> Result<(String, String), Box<dyn Error>> {
         admin_remove_by_manifest(self, manifest).await
     }
+    async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>> {
+        gateway_cordon(self, &self.user, cordon).await
+    }
+    async fn create_job(
+        &self,
+        namespace: &str,
+        from: &str,
+        name: &str,
+        wait: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        gateway_create_job(self, &self.user, namespace, from, name, wait).await
+    }
+    async fn logs(
+        &self,
+        kind: &str,
+        name: &str,
+        namespace: &str,
+        follow: bool,
+        tail: i32,
+    ) -> Result<(), Box<dyn Error>> {
+        gateway_logs(self, &self.user, kind, name, namespace, follow, tail).await
+    }
 
     async fn execute_to_sender(
         &self,
@@ -907,6 +1009,66 @@ mod tests {
                 prune: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn new_gateway_operations_send_expected_requests_and_report_failures() {
+        let t = MockTransport::with_responses(&[ok()]);
+        gateway_cordon(&t, "deploy", true).await.unwrap();
+        assert_eq!(sent_request(&t), Request::Cordon);
+
+        let t = MockTransport::with_responses(&[failed("denied")]);
+        assert!(
+            gateway_cordon(&t, "deploy", false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("denied")
+        );
+        assert_eq!(sent_request(&t), Request::Uncordon);
+
+        let t = MockTransport::with_responses(&[failed("job failed")]);
+        assert!(
+            gateway_create_job(&t, "deploy", "ns", "cronjob/nightly", "run", true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("job failed")
+        );
+        assert_eq!(
+            sent_request(&t),
+            Request::CreateJob {
+                namespace: "ns".into(),
+                from: "cronjob/nightly".into(),
+                name: "run".into(),
+                wait: true
+            }
+        );
+
+        for (kind, name) in [("pod", "p"), ("deployment", "web"), ("cronjob", "nightly")] {
+            let t = MockTransport::with_responses(&[
+                Response::Stdout {
+                    data: "line\n".into(),
+                },
+                Response::Stderr {
+                    data: "warn\n".into(),
+                },
+                ok(),
+            ]);
+            gateway_logs(&t, "deploy", kind, name, "ns", true, 5)
+                .await
+                .unwrap();
+            assert_eq!(
+                sent_request(&t),
+                Request::Logs {
+                    kind: kind.into(),
+                    name: name.into(),
+                    namespace: "ns".into(),
+                    follow: true,
+                    tail: Some(5)
+                }
+            );
+        }
     }
 
     #[tokio::test]

@@ -54,6 +54,46 @@ impl PodController {
             return Err(anyhow!("no metadata.name found").into());
         }
 
+        // Remove the pod's DNS address and disable it from its owning deployment's
+        // IPVS set before removing the pod. All commands use fixed argv.
+        let pod_name = id;
+        let ips = self
+            .execer
+            .exec("skatelet", &["dns", "remove", "--pod-id", pod_name], None)?;
+        let labels = self.execer.exec(
+            "podman",
+            &[
+                "pod",
+                "inspect",
+                pod_name,
+                "--format={{index .Labels \"skate.io/deployment\"}}",
+            ],
+            None,
+        )?;
+        if !labels.trim().is_empty() && labels.trim() != "<no value>" {
+            let namespace = self.execer.exec(
+                "podman",
+                &[
+                    "pod",
+                    "inspect",
+                    pod_name,
+                    "--format={{index .Labels \"skate.io/namespace\"}}",
+                ],
+                None,
+            )?;
+            // labels come from the pod, so validate before they reach argv or a unit name
+            crate::validation::validate_namespaced_name(labels.trim(), namespace.trim())?;
+            let deployment = format!("{}.{}", labels.trim(), namespace.trim());
+            let ips: Vec<_> = ips.split_whitespace().collect();
+            if !ips.is_empty() {
+                let mut argv = vec!["ipvs", "disable-ip", &deployment];
+                argv.extend(ips);
+                self.execer.exec("skatelet", &argv, None)?;
+                let unit = format!("skate-ipvsmon-{}.service", deployment);
+                self.execer.exec("systemctl", &["start", &unit], None)?;
+            }
+        }
+
         let grace = grace_period.unwrap_or(10);
 
         let grace_str = format!("{}", grace);
@@ -93,5 +133,28 @@ impl PodController {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::exec::RecordingExec;
+
+    #[test]
+    fn deleting_deployment_pod_disables_ips_and_starts_sync_without_shell() {
+        let execer = RecordingExec::with_responses(&["10.0.0.4\n", "web", "default", "", "", ""]);
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("pod-id", None)
+            .unwrap();
+        let calls = execer.calls();
+        assert!(calls.contains(&"skatelet dns remove --pod-id pod-id".into()));
+        assert!(calls.contains(&"skatelet ipvs disable-ip web.default 10.0.0.4".into()));
+        assert!(calls.contains(&"systemctl start skate-ipvsmon-web.default.service".into()));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("sh -c") || c.contains("ExecStart"))
+        );
     }
 }

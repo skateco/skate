@@ -1,4 +1,5 @@
 use crate::exec::ShellExec;
+use std::collections::VecDeque;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -6,6 +7,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub struct RecordingExec {
     calls: Arc<Mutex<Vec<String>>>,
+    responses: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl RecordingExec {
@@ -16,6 +18,14 @@ impl RecordingExec {
 
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+    pub fn with_responses(responses: &[&str]) -> Self {
+        Self {
+            calls: Arc::default(),
+            responses: Arc::new(Mutex::new(
+                responses.iter().map(|s| s.to_string()).collect(),
+            )),
+        }
     }
 
     /// Calls whose command is `podman`.
@@ -35,7 +45,12 @@ impl ShellExec for RecordingExec {
         _stdin: Option<String>,
     ) -> Result<String, Box<dyn Error>> {
         self.record(command, args);
-        Ok(String::new())
+        Ok(self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_default())
     }
 
     fn exec_stdout(

@@ -131,73 +131,13 @@ impl SupportedResources {
 
     pub async fn pre_remove_hook(
         &self,
-        node: &NodeState,
-        conns: &NodeClients,
+        _node: &NodeState,
+        _conns: &NodeClients,
     ) -> Result<(), Box<dyn Error>> {
         match self {
-            SupportedResources::Pod(pod) => {
-                let mut errs = vec![];
-                // remove the pod ip from dns on deployed node
-                let ips: Vec<_> = match conns
-                    .find(&node.node_name)
-                    .unwrap()
-                    .execute(
-                        &format!(
-                            "sudo skatelet dns remove --pod-id {}",
-                            &pod.metadata.name.clone().unwrap()
-                        ),
-                        false,
-                    )
-                    .await
-                {
-                    Ok(ips) => {
-                        let ips: Vec<_> = ips.lines().map(|l| l.to_string()).collect();
-                        ips
-                    }
-                    Err(e) => {
-                        errs.push(e);
-                        vec![]
-                    }
-                };
-
-                let labels = pod.metadata.labels.as_ref().ok_or("no labels")?;
-
-                let name = metadata_name(pod);
-                let deployment = labels.get(&SkateLabels::Deployment.to_string());
-                if deployment.is_none() {
-                    return Ok(());
-                }
-                let deployment = deployment.unwrap().clone();
-                let fq_deployment_name = NamespacedName {
-                    name: deployment,
-                    namespace: name.namespace,
-                };
-
-                let cmd = format!(
-                    r#"sudo skatelet ipvs disable-ip {} {} && sudo $(systemctl cat skate-ipvsmon-{}.service|grep ExecStart|sed 's/ExecStart=//')"#,
-                    &fq_deployment_name,
-                    ips.join(" "),
-                    &fq_deployment_name
-                );
-                let res = conns.execute(&cmd).await;
-                res.into_iter().for_each(|(_node, result)| {
-                    if result.is_err() {
-                        let err = result.err().unwrap();
-                        errs.push(err);
-                    }
-                });
-
-                if !errs.is_empty() {
-                    return Err(anyhow!(
-                        errs.iter()
-                            .map(|e| e.to_string())
-                            .collect::<Vec<String>>()
-                            .join(". ")
-                    )
-                    .context("failed to run pre-remove hook")
-                    .into());
-                }
-
+            SupportedResources::Pod(_pod) => {
+                // Pod cleanup is performed by the node's delete handler, where the
+                // DNS and IPVS state live.
                 Ok(())
             }
             _ => Ok(()),

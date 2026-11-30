@@ -177,13 +177,13 @@ impl<D: CreateDeps> Create<D> {
 
         let conn = conns.find(&node.node_name).unwrap();
 
-        let wait_flag = if args.args.wait { "--wait" } else { "" };
-
-        let cmd = format!(
-            "sudo skatelet create --namespace {} job {} --from {} {}",
-            &args.namespace, &wait_flag, &args.args.from, &args.args.name
-        );
-        conn.execute_stdout(&cmd, false, false).await?;
+        conn.create_job(
+            &args.namespace,
+            &args.args.from,
+            &args.args.name,
+            args.args.wait,
+        )
+        .await?;
         Ok(())
     }
 }
