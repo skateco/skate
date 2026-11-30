@@ -16,6 +16,7 @@ use crate::exec::ShellExec;
 use crate::skatelet::VAR_PATH;
 use crate::supported_resources::SupportedResources;
 use crate::validation::validate_resource_names;
+use serde::Deserialize;
 use std::io::Read;
 
 #[derive(Debug, Args)]
@@ -50,12 +51,32 @@ pub async fn apply<D: ApplyDeps>(deps: D, apply_args: ApplyArgs) -> Result<(), S
         }
     };
 
-    let object: SupportedResources =
-        serde_yaml::from_str(&manifest).expect("failed to deserialize manifest");
-    apply_supported_resource(deps, &object).await
+    let objects = parse_resources(&manifest)?;
+    if objects.len() != 1 {
+        return Err(format!("expected one resource, got {}", objects.len()).into());
+    }
+    apply_supported_resource(deps, &objects[0]).await
 }
 
-async fn apply_supported_resource<D: ApplyDeps>(
+/// Parses every YAML document in `manifest` as a `SupportedResources` in the form the
+/// client sends (already fixed up). Empty documents are skipped. Shared by `skatelet
+/// apply`, `skatelet delete -` and the gateway so they all read manifests the same way.
+pub(crate) fn parse_resources(manifest: &str) -> Result<Vec<SupportedResources>, SkateError> {
+    let mut resources = vec![];
+    for document in serde_yaml::Deserializer::from_str(manifest) {
+        let value = serde_yaml::Value::deserialize(document)
+            .map_err(|e| anyhow::anyhow!(e).context("failed to read manifest document"))?;
+        if value.is_null() {
+            continue;
+        }
+        let resource: SupportedResources = serde_yaml::from_value(value)
+            .map_err(|e| anyhow::anyhow!(e).context("failed to deserialize manifest"))?;
+        resources.push(resource);
+    }
+    Ok(resources)
+}
+
+pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
     deps: D,
     object: &SupportedResources,
 ) -> Result<(), SkateError> {

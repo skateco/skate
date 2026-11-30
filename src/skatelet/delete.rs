@@ -1,4 +1,4 @@
-use crate::skatelet::apply::StdinCommand;
+use crate::skatelet::apply::{StdinCommand, parse_resources};
 use crate::supported_resources::SupportedResources;
 use crate::supported_resources::SupportedResources::{ClusterIssuer, CronJob, Ingress, Service};
 use clap::{Args, Subcommand};
@@ -60,6 +60,32 @@ pub struct DeleteArgs {
     termination_grace_period: Option<usize>,
     #[command(subcommand)]
     command: DeleteResourceCommands,
+}
+
+impl DeleteArgs {
+    /// Arguments for deleting a resource by kind, name and namespace, as
+    /// `skatelet delete <kind> --name <name> --namespace <namespace>` would parse them.
+    pub(crate) fn named(kind: &str, name: &str, namespace: &str) -> Result<Self, String> {
+        let resource_args = DeleteResourceArgs {
+            name: name.to_string(),
+            namespace: namespace.to_string(),
+        };
+        let command = match kind {
+            "ingress" => DeleteResourceCommands::Ingress(resource_args),
+            "cronjob" => DeleteResourceCommands::Cronjob(resource_args),
+            "secret" => DeleteResourceCommands::Secret(resource_args),
+            "deployment" => DeleteResourceCommands::Deployment(resource_args),
+            "daemonset" => DeleteResourceCommands::Daemonset(resource_args),
+            "service" => DeleteResourceCommands::Service(resource_args),
+            "clusterissuer" => DeleteResourceCommands::Clusterissuer(resource_args),
+            "namespace" => DeleteResourceCommands::Namespace(resource_args),
+            _ => return Err(format!("unsupported kind for delete: {:?}", kind)),
+        };
+        Ok(DeleteArgs {
+            termination_grace_period: None,
+            command,
+        })
+    }
 }
 
 pub trait DeleteDeps: With<dyn ShellExec> + WithDB {}
@@ -224,9 +250,11 @@ impl<D: DeleteDeps> Deleter<D> {
             buffer
         };
 
-        let object: SupportedResources =
-            serde_yaml::from_str(&manifest).expect("failed to deserialize manifest");
-        self.manifest_delete(&object, args.termination_grace_period)
+        let objects = parse_resources(&manifest)?;
+        if objects.len() != 1 {
+            return Err(format!("expected one resource, got {}", objects.len()).into());
+        }
+        self.manifest_delete(&objects[0], args.termination_grace_period)
             .await
     }
 
@@ -280,7 +308,7 @@ impl<D: DeleteDeps> Deleter<D> {
         Ok(())
     }
 
-    async fn manifest_delete(
+    pub(crate) async fn manifest_delete(
         &self,
         object: &SupportedResources,
         grace_period: Option<usize>,

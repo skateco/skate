@@ -137,6 +137,17 @@ async fn info(
     execer: Box<dyn ShellExec>,
     include_secret_values: bool,
 ) -> Result<(), Box<dyn Error>> {
+    println!("{}", info_json(db, execer, include_secret_values).await?);
+    Ok(())
+}
+
+/// Builds the `system info` report as JSON. Secret values are redacted unless
+/// `include_secret_values` is set (admin propagation only; never from the gateway).
+pub(crate) async fn info_json(
+    db: SqlitePool,
+    execer: Box<dyn ShellExec>,
+    include_secret_values: bool,
+) -> Result<String, Box<dyn Error>> {
     let sys = System::new_with_specifics(RefreshKind::everything());
 
     let pod_list_result = match execer.exec(
@@ -282,10 +293,7 @@ async fn info(
         internal_ip_address: internal_ip_addr,
         cordoned: is_cordoned(),
     };
-    let json = serde_json::to_string(&info)?;
-    println!("{}", json);
-
-    Ok(())
+    Ok(serde_json::to_string(&info)?)
 }
 
 pub(crate) fn redact_secret_values(mut secret: Secret, include_secret_values: bool) -> Secret {

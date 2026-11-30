@@ -27,6 +27,10 @@ lint:
 lint-fix:
 	cargo clippy --fix --all --allow-dirty --allow-staged
 
+.PHONY: proptest-long
+proptest-long:
+	PROPTEST_CASES=10000 cargo test protocol_proptest
+
 .PHONY: run-e2e-tests
 run-e2e-tests: SSH_PRIVATE_KEY=/tmp/skate-e2e-key
 run-e2e-tests:

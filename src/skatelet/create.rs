@@ -15,6 +15,16 @@ pub struct CreateArgs {
     command: CreateCommand,
 }
 
+impl CreateArgs {
+    /// Arguments for `skatelet create --namespace <namespace> job ...`.
+    pub(crate) fn job(namespace: &str, job: JobArgs) -> Self {
+        CreateArgs {
+            namespace: namespace.to_string(),
+            command: CreateCommand::Job(job),
+        }
+    }
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct JobArgs {
     #[arg(

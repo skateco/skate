@@ -3,6 +3,7 @@ use crate::deps::{With, WithDB, WithPolicy};
 use crate::exec::{RealExec, ShellExec};
 use sqlx::SqlitePool;
 
+#[derive(Clone)]
 pub struct SkateletDeps {
     pub db: SqlitePool,
 }
