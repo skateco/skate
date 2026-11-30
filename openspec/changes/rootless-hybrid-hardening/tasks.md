@@ -68,7 +68,7 @@
 - [ ] 9.1 Run the e2e suite on a freshly provisioned cluster (`cargo test --test e2e_test`) with all hack/test-*.yaml manifests. Verified by: everything passes with `userns=auto` and the default policy.
 - [ ] 9.2 On a test cluster, attempt each attack path from the specs using only the deploy key: a privileged pod, `hostPath: /`, a podman annotation, a name injection, running a shell, using sudo, setting peers, and reading a secret. Verified by: every attempt is refused and audited.
 - [ ] 9.3 Confirm `openspec validate rootless-hybrid-hardening --strict` passes, and update the design and specs for anything implementation changed.
-- [ ] 9.4 Make the e2e harness target any cluster: read the skate context and node names from environment variables (defaulting to today's `sind` values), and document running it against a Lima clusterplz cluster. Verified by: `SKATE_E2E=1 cargo test --test e2e_test` passes against the Lima cluster, including the userns test from 4.4.
+- [x] 9.4 Make the e2e harness target any cluster: read the skate context and node names from environment variables (defaulting to today's `sind` values), and document running it against a Lima clusterplz cluster. Verified by: `SKATE_E2E=1 cargo test --test e2e_test` passes against the Lima cluster, including the userns test from 4.4.
 
 ## Workflow follow-up
 
