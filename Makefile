@@ -3,6 +3,10 @@
 
 SHELL := /bin/bash
 
+# sind images for the e2e targets; CI points these at the branch image when it changed
+SIND_IMAGE ?= ghcr.io/skateco/sind
+SIND_FEDORA_IMAGE ?= ghcr.io/skateco/sind:fedora
+
 default: aarch64
 
 .PHONY: aarch64
@@ -66,7 +70,7 @@ run-e2e-tests-docker:
 		--ssh-private-key ${SSH_PRIVATE_KEY} \
 		--ssh-public-key ${SSH_PUBLIC_KEY} \
 		--skatelet-binary-path ${SKATELET_PATH} \
-		--image ghcr.io/skateco/sind
+		--image $(SIND_IMAGE)
 	cargo run --bin skate -- config use-context sind
 	SKATE_E2E=1 cargo test --test '*' -v -- --show-output --nocapture
 
@@ -85,7 +89,7 @@ run-e2e-tests-docker-fedora:
 		--ssh-private-key ${SSH_PRIVATE_KEY} \
 		--ssh-public-key ${SSH_PUBLIC_KEY} \
 		--skatelet-binary-path ${SKATELET_PATH} \
-		--image ghcr.io/skateco/sind:fedora
+		--image $(SIND_FEDORA_IMAGE)
 	cargo run --bin skate -- config use-context sind
 	SKATE_E2E=1 cargo test --test '*' -v -- --show-output --nocapture
 

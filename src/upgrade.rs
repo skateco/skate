@@ -294,7 +294,7 @@ mod tests {
             .unwrap();
         assert!(check < install && install < setup);
         // the password only as the elevation's first stdin line
-        assert_eq!(calls[4].stdin, b"pw\n");
+        assert_eq!(calls[4].stdin, b"pw\nSKATE-PAYLOAD-1\n");
         assert!(calls.iter().all(|c| !c.command.contains("pw")));
         assert_eq!(prompt.prompts().len(), 1);
         // the spec setup converges to is the node's regenerated one
@@ -334,7 +334,7 @@ mod tests {
             assert!(!elevation.contains("install -m"));
             assert!(elevation.contains(&format!("{SKATELET_INSTALL_PATH} admin setup --spec")));
             assert!(calls.iter().all(|c| !c.command.contains("peers set")));
-            assert_eq!(calls[2].stdin, b"pw\n");
+            assert_eq!(calls[2].stdin, b"pw\nSKATE-PAYLOAD-1\n");
         }
         assert_eq!(prompt.prompts().len(), 1);
     }

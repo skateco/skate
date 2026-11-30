@@ -268,14 +268,16 @@ fn sudo_script(command: &str, payload: bool) -> anyhow::Result<String> {
     if command.contains('\'') {
         bail!("refusing a sudo command that contains a single quote");
     }
-    let guard = if payload {
-        format!(
-            r#"IFS= read -r l && [ "$l" = {PAYLOAD_MARKER} ] || {{ echo "{STDIN_GUARD_MESSAGE} (is NOPASSWD set for the admin user?); refusing" >&2; exit {STDIN_GUARD_EXIT}; }}"#
-        )
+    // Every command checks for the marker line, payload or not: under NOPASSWD sudo
+    // doesn't read the password, so the command would see it here and refuses.
+    let guard = format!(
+        r#"IFS= read -r l && [ "$l" = {PAYLOAD_MARKER} ] || {{ echo "{STDIN_GUARD_MESSAGE} (is NOPASSWD set for the admin user?); refusing" >&2; exit {STDIN_GUARD_EXIT}; }}"#
+    );
+    if payload {
+        Ok(format!("{guard}\n{command}"))
     } else {
-        "exec </dev/null".to_string()
-    };
-    Ok(format!("{guard}\n{command}"))
+        Ok(format!("{guard}\nexec </dev/null\n{command}"))
+    }
 }
 
 /// Runs one sudo command: the password line, then the marker and payload, then EOF.
@@ -294,7 +296,8 @@ async fn sudo_once(
         line.push(b'\n');
         ch.write_stdin(&line).await?;
     }
-    if let Some(payload) = payload {
+    {
+        let payload = payload.unwrap_or_default();
         let mut data = Vec::with_capacity(PAYLOAD_MARKER.len() + 1 + payload.len());
         data.extend_from_slice(PAYLOAD_MARKER.as_bytes());
         data.push(b'\n');
@@ -904,6 +907,13 @@ mod tests {
         t
     }
 
+    /// What a payload-less sudo call writes: the password line, then the marker.
+    fn no_payload(password: &str) -> Vec<u8> {
+        let mut v = line(password);
+        v.extend_from_slice(format!("{PAYLOAD_MARKER}\n").as_bytes());
+        v
+    }
+
     fn line(password: &str) -> Vec<u8> {
         format!("{password}\n").into_bytes()
     }
@@ -1127,15 +1137,34 @@ mod tests {
         assert!(stderr.contains(STDIN_GUARD_MESSAGE), "{stderr}");
         assert!(!stderr.contains(PASSWORD));
 
-        // without a payload the command's stdin is /dev/null
+        // without a payload the command's stdin is /dev/null after the marker...
         let script = sudo_script("cat", false).unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
+        let run_plain = |stdin: &str| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let out = run_plain(&format!("{PAYLOAD_MARKER}\nleftover"));
         assert!(out.status.success());
         assert!(out.stdout.is_empty());
+
+        // ...and NOPASSWD is caught there too, e.g. for admin setup or the password check
+        let out = run_plain(&format!("{PASSWORD}\n{PAYLOAD_MARKER}\n"));
+        assert_eq!(out.status.code(), Some(STDIN_GUARD_EXIT as i32));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(PASSWORD));
     }
 
     #[tokio::test]
@@ -1178,8 +1207,11 @@ mod tests {
         assert_eq!(commands.len(), 6);
 
         // the password: only on the elevation's stdin, written once, then stdin closed
-        assert_eq!(calls[4].stdin, line(PASSWORD));
-        assert_eq!(t.writes(4), vec![line(PASSWORD)]);
+        assert_eq!(calls[4].stdin, no_payload(PASSWORD));
+        assert_eq!(
+            t.writes(4),
+            vec![line(PASSWORD), format!("{PAYLOAD_MARKER}\n").into_bytes()]
+        );
         assert_password_only_first_on_stdin(&t, PASSWORD);
         assert_eq!(prompt.prompts().len(), 1);
     }
@@ -1232,8 +1264,8 @@ mod tests {
         // the same elevation, retried with the new password; nothing else ran under sudo
         assert_eq!(calls.len(), 7);
         assert_eq!(calls[4].command, calls[5].command);
-        assert_eq!(calls[4].stdin, line("Xq7-bad-pw"));
-        assert_eq!(calls[5].stdin, line(PASSWORD));
+        assert_eq!(calls[4].stdin, no_payload("Xq7-bad-pw"));
+        assert_eq!(calls[5].stdin, no_payload(PASSWORD));
         assert_eq!(
             calls
                 .iter()
@@ -1345,7 +1377,7 @@ mod tests {
             calls[0].command,
             sudo_command(VERIFY_COMMAND, false).unwrap()
         );
-        assert_eq!(calls[0].stdin, line(PASSWORD));
+        assert_eq!(calls[0].stdin, no_payload(PASSWORD));
         // then the apply: password line first, then the marker and the manifest
         assert_eq!(
             calls[1].command,
@@ -1497,10 +1529,10 @@ mod tests {
         assert!(prompts[1].starts_with("sudo rejected the password on n1."));
         let n1_calls = n1.inner.calls();
         assert_eq!(n1_calls.len(), 2);
-        assert_eq!(n1_calls[0].stdin, line("bad-pw"));
-        assert_eq!(n1_calls[1].stdin, line(PASSWORD));
+        assert_eq!(n1_calls[0].stdin, no_payload("bad-pw"));
+        assert_eq!(n1_calls[1].stdin, no_payload(PASSWORD));
         // n2 reuses the corrected password without asking
-        assert_eq!(n2.inner.calls()[0].stdin, line(PASSWORD));
+        assert_eq!(n2.inner.calls()[0].stdin, no_payload(PASSWORD));
     }
 
     #[test]
@@ -1590,8 +1622,8 @@ mod tests {
         assert_eq!(calls.len(), 3);
         // the wrong password only went with the payload-less check, so sudo never
         // read manifest lines as further password attempts
-        assert_eq!(calls[0].stdin, line("bad-pw"));
-        assert_eq!(calls[1].stdin, line(PASSWORD));
+        assert_eq!(calls[0].stdin, no_payload("bad-pw"));
+        assert_eq!(calls[1].stdin, no_payload(PASSWORD));
         for c in &calls {
             if count(&c.stdin, MANIFEST) > 0 {
                 assert!(c.stdin.starts_with(&line(PASSWORD)));
