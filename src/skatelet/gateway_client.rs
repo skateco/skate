@@ -7,18 +7,57 @@
 use crate::skatelet::protocol::{self, Hello};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-/// Relays one session. Returns once the gateway's output has been fully copied to the
-/// client. The upstream copy (client to gateway) runs on its own thread, since the
-/// client may keep its side open after the gateway is done; its handle is returned so
-/// callers can join it, or drop it to detach.
+/// How long the relay waits for the client's hello. A skate client sends it at once,
+/// so this only bounds sessions that aren't skate clients (a plain `ssh` login). Once
+/// the hello arrives the session has no timeout: `logs -f` may stream for hours.
+pub(crate) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) const NO_HELLO: &str = "skate gateway: expected a skate client; no request received";
+
+/// Reads the hello within `timeout`. The read runs on its own thread, since stdin
+/// can't be given a deadline; on timeout that thread is left blocked and the process
+/// exits. Returns the reader so the relay can continue with the rest of the stream.
+fn read_hello<CI>(client_in: CI, timeout: Duration) -> io::Result<(Hello, CI)>
+where
+    CI: Read + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut client_in = client_in;
+        let hello = protocol::read_frame::<_, Hello>(&mut client_in).map(|h| (h, client_in));
+        let _ = tx.send(hello);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(io::Error::new(io::ErrorKind::UnexpectedEof, NO_HELLO))
+        }
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{} within {}s", NO_HELLO, timeout.as_secs_f32()),
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("skate gateway: hello reader failed"))
+        }
+    }
+}
+
+/// Relays one session. Waits up to `hello_timeout` for the client's hello, and only
+/// then calls `connect` for the gateway's input and output, so a client that sends
+/// nothing never holds a gateway connection. Returns once the gateway's output has
+/// been fully copied to the client. The upstream copy (client to gateway) runs on its
+/// own thread, since the client may keep its side open after the gateway is done; its
+/// handle is returned so callers can join it, or drop it to detach.
 pub(crate) fn relay<CI, CO, GI, GO>(
     id: &str,
-    mut client_in: CI,
+    hello_timeout: Duration,
+    client_in: CI,
     mut client_out: CO,
-    mut gateway_in: GI,
-    mut gateway_out: GO,
+    connect: impl FnOnce() -> io::Result<(GI, GO)>,
 ) -> io::Result<JoinHandle<io::Result<u64>>>
 where
     CI: Read + Send + 'static,
@@ -26,7 +65,8 @@ where
     GI: Write + Send + 'static,
     GO: Read,
 {
-    let hello: Hello = protocol::read_frame(&mut client_in)?;
+    let (hello, mut client_in) = read_hello(client_in, hello_timeout)?;
+    let (mut gateway_in, mut gateway_out) = connect()?;
     // the key-bound id is authoritative; whatever the client claimed is discarded
     let bound = Hello {
         version: hello.version,
@@ -50,9 +90,11 @@ where
 pub(crate) const GATEWAY_SOCKET: &str = "/run/skate/gateway.sock";
 
 pub(crate) fn gateway_client(id: &str) -> anyhow::Result<()> {
-    let gateway = UnixStream::connect(GATEWAY_SOCKET)?;
-    let gateway_out = gateway.try_clone()?;
-    let upstream = relay(id, io::stdin(), io::stdout(), gateway, gateway_out)?;
+    let upstream = relay(id, HELLO_TIMEOUT, io::stdin(), io::stdout(), || {
+        let gateway = UnixStream::connect(GATEWAY_SOCKET)?;
+        let gateway_out = gateway.try_clone()?;
+        Ok((gateway, gateway_out))
+    })?;
     upstream
         .join()
         .map_err(|_| anyhow::anyhow!("gateway relay thread panicked"))??;
@@ -65,6 +107,32 @@ mod tests {
     use crate::skatelet::gateway_io::tests::SharedBuf;
     use crate::skatelet::protocol::{Request, Response, VERSION};
     use std::io::Cursor;
+    use std::time::Instant;
+
+    const TEST_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// A client that connected but never sends anything, like a plain `ssh` login.
+    struct Silent;
+    impl Read for Silent {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(3600));
+            Ok(0)
+        }
+    }
+
+    /// Sends `bytes` after `delay`, then EOF.
+    struct Delayed {
+        delay: Option<Duration>,
+        bytes: Cursor<Vec<u8>>,
+    }
+    impl Read for Delayed {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(d) = self.delay.take() {
+                std::thread::sleep(d);
+            }
+            self.bytes.read(buf)
+        }
+    }
 
     fn frames<T: serde::Serialize>(values: &[T]) -> Vec<u8> {
         let mut buf = vec![];
@@ -101,12 +169,14 @@ mod tests {
 
         let to_gateway = SharedBuf::default();
         let to_client = SharedBuf::default();
+        let reply = gateway_reply.clone();
+        let gw = to_gateway.clone();
         let upstream = relay(
             "ci",
+            TEST_TIMEOUT,
             Cursor::new(client_bytes),
             to_client.clone(),
-            to_gateway.clone(),
-            Cursor::new(gateway_reply.clone()),
+            move || Ok((gw, Cursor::new(reply))),
         )
         .unwrap();
         upstream.join().unwrap().unwrap();
@@ -132,12 +202,13 @@ mod tests {
             id: "ci".into(),
         }]);
         let to_gateway = SharedBuf::default();
+        let gw = to_gateway.clone();
         relay(
             "ci",
+            TEST_TIMEOUT,
             Cursor::new(client_bytes),
             SharedBuf::default(),
-            to_gateway.clone(),
-            Cursor::new(vec![]),
+            move || Ok((gw, Cursor::new(vec![]))),
         )
         .unwrap()
         .join()
@@ -149,17 +220,110 @@ mod tests {
     }
 
     #[test]
+    fn relay_times_out_when_no_hello_arrives() {
+        let start = Instant::now();
+        let mut connected = false;
+        let err = relay("ci", TEST_TIMEOUT, Silent, SharedBuf::default(), || {
+            connected = true;
+            Ok((SharedBuf::default(), Cursor::new(vec![])))
+        })
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().starts_with(NO_HELLO), "{err}");
+        assert!(!connected, "no gateway connection without a hello");
+    }
+
+    #[test]
+    fn relay_reports_no_request_when_client_closes_without_hello() {
+        let err = relay(
+            "ci",
+            TEST_TIMEOUT,
+            Cursor::new(vec![]),
+            SharedBuf::default(),
+            || Ok((SharedBuf::default(), Cursor::new(vec![]))),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), NO_HELLO);
+    }
+
+    #[test]
+    fn relay_proceeds_when_hello_arrives_before_the_timeout() {
+        let hello = frames(&[Hello {
+            version: VERSION,
+            id: "x".into(),
+        }]);
+        let to_gateway = SharedBuf::default();
+        let gw = to_gateway.clone();
+        relay(
+            "ci",
+            Duration::from_secs(5),
+            Delayed {
+                delay: Some(Duration::from_millis(50)),
+                bytes: Cursor::new(hello),
+            },
+            SharedBuf::default(),
+            move || Ok((gw, Cursor::new(vec![]))),
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+        let sent = to_gateway.0.lock().unwrap().clone();
+        let hello: Hello = protocol::read_frame(&mut &sent[..]).unwrap();
+        assert_eq!(hello.id, "ci");
+    }
+
+    /// The timeout covers only the hello: a session that then stays quiet for longer
+    /// than it (like `logs -f` between lines) is relayed in full.
+    #[test]
+    fn relay_has_no_timeout_after_the_hello() {
+        let mut client = frames(&[Hello {
+            version: VERSION,
+            id: "x".into(),
+        }]);
+        client.extend(b"late");
+        let gateway_reply = b"streamed".to_vec();
+        let to_client = SharedBuf::default();
+        let to_gateway = SharedBuf::default();
+        let gw = to_gateway.clone();
+        let reply = gateway_reply.clone();
+        relay(
+            "ci",
+            TEST_TIMEOUT,
+            Cursor::new(client),
+            to_client.clone(),
+            move || {
+                Ok((
+                    gw,
+                    Delayed {
+                        delay: Some(TEST_TIMEOUT * 3),
+                        bytes: Cursor::new(reply),
+                    },
+                ))
+            },
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(*to_client.0.lock().unwrap(), gateway_reply);
+        assert!(to_gateway.0.lock().unwrap().ends_with(b"late"));
+    }
+
+    #[test]
     fn relay_forwards_nothing_when_hello_is_malformed() {
         let mut bad = 3u32.to_be_bytes().to_vec();
         bad.extend(b"{{{");
         let to_gateway = SharedBuf::default();
+        let gw = to_gateway.clone();
         assert!(
             relay(
                 "ci",
+                TEST_TIMEOUT,
                 Cursor::new(bad),
                 SharedBuf::default(),
-                to_gateway.clone(),
-                Cursor::new(vec![]),
+                move || Ok((gw, Cursor::new(vec![]))),
             )
             .is_err()
         );
@@ -209,10 +373,10 @@ mod socket_tests {
         let client_out = SharedBuf::default();
         relay(
             "socket-bound",
+            HELLO_TIMEOUT,
             Cursor::new(outbound),
             client_out.clone(),
-            client_side,
-            gateway_out,
+            move || Ok((client_side, gateway_out)),
         )
         .unwrap()
         .join()

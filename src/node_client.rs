@@ -306,7 +306,7 @@ pub(crate) async fn gateway_host_info(
     node_name: &str,
 ) -> Result<HostInfo, Box<dyn Error>> {
     let out = GatewaySession::new(transport, deployer_id)
-        .collect(Request::GetInfo)
+        .collect(Request::GetInfo {})
         .await
         .map_err(|e| anyhow!("failed to get system info: {}", e))?;
     let facts: HostFacts = out
@@ -341,9 +341,9 @@ pub(crate) async fn gateway_cordon(
 ) -> Result<(), Box<dyn Error>> {
     GatewaySession::new(t, id)
         .collect(if cordon {
-            Request::Cordon
+            Request::Cordon {}
         } else {
-            Request::Uncordon
+            Request::Uncordon {}
         })
         .await
         .map_err(|e| anyhow!("{}", e))?;
@@ -1173,7 +1173,7 @@ mod tests {
     async fn new_gateway_operations_send_expected_requests_and_report_failures() {
         let t = MockTransport::with_responses(&[ok()]);
         gateway_cordon(&t, "deploy", true).await.unwrap();
-        assert_eq!(sent_request(&t), Request::Cordon);
+        assert_eq!(sent_request(&t), Request::Cordon {});
 
         let t = MockTransport::with_responses(&[failed("denied")]);
         assert!(
@@ -1183,7 +1183,7 @@ mod tests {
                 .to_string()
                 .contains("denied")
         );
-        assert_eq!(sent_request(&t), Request::Uncordon);
+        assert_eq!(sent_request(&t), Request::Uncordon {});
 
         let t = MockTransport::with_responses(&[failed("job failed")]);
         assert!(
@@ -1329,7 +1329,7 @@ mod tests {
             ok(),
         ]);
         let info = gateway_host_info(&t, "deploy", "n1").await.unwrap();
-        assert_eq!(sent_request(&t), Request::GetInfo);
+        assert_eq!(sent_request(&t), Request::GetInfo {});
         assert_eq!(info.node_name, "n1");
         assert_eq!(info.hostname, "host-1");
         assert_eq!(info.platform.arch, "aarch64");

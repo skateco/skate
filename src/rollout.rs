@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::refresh::{Refresh, RefreshDeps};
-use crate::scheduler::{DefaultScheduler, Scheduler};
+use crate::scheduler::DefaultScheduler;
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodInfo;
@@ -180,8 +180,7 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
 
             let scheduler = DefaultScheduler::new();
 
-            let _ = scheduler
-                .schedule(&conns, state, resources, args.dry_run)
+            crate::apply::schedule_resources(&scheduler, &conns, state, resources, args.dry_run)
                 .await?;
         }
 

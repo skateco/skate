@@ -1,9 +1,11 @@
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
+use crate::node_client::NodeClients;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
+use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
 use crate::validation::validate_resource_names;
 use anyhow::anyhow;
@@ -96,24 +98,33 @@ impl<D: ApplyDeps> Apply<D> {
 
         let conns = conns.ok_or("no clients".to_string())?;
 
-        let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config)
-            .await
-            .expect("failed to refresh state");
+        let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config).await?;
 
         let scheduler = DefaultScheduler::new();
-        match scheduler
-            .schedule(&conns, &mut state, objects, dry_run)
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("{}", e);
-                return Err(anyhow!("failed to schedule resources").into());
-            }
-        }
-
-        Ok(())
+        schedule_resources(&scheduler, &conns, &mut state, objects, dry_run).await
     }
+}
+
+/// Schedules `objects` and fails if any operation failed. The scheduler prints each
+/// operation's outcome as it goes; per-operation failures (a node rejecting a resource,
+/// say) are recorded on the operation rather than returned, so they're checked here to
+/// set the exit code.
+pub(crate) async fn schedule_resources(
+    scheduler: &dyn Scheduler,
+    conns: &NodeClients,
+    state: &mut ClusterState,
+    objects: Vec<SupportedResources>,
+    dry_run: bool,
+) -> Result<(), SkateError> {
+    let result = match scheduler.schedule(conns, state, objects, dry_run).await {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("{}", e);
+            return Err(anyhow!("failed to schedule resources").into());
+        }
+    };
+    result.check()?;
+    Ok(())
 }
 
 pub fn read_manifests(filenames: Vec<String>) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
@@ -146,7 +157,8 @@ pub fn read_manifests(filenames: Vec<String>) -> Result<Vec<SupportedResources>,
 mod tests {
     use super::*;
     use crate::config::{Cluster, Node};
-    use crate::test_helpers::ssh_mocks::MockSshManager;
+    use crate::test_helpers::objects::node_state;
+    use crate::test_helpers::ssh_mocks::{MockNodeClient, MockSshManager};
     use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec};
     use k8s_openapi::api::core::v1::Service;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -235,6 +247,56 @@ mod tests {
     async fn apply_invalid_name_among_valid_fails_before_connecting() {
         let res = apply(vec![service("web", "default"), service("Web", "default")]).await;
         assert!(res.is_err());
+    }
+
+    fn pod(name: &str) -> SupportedResources {
+        let yaml = format!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {}\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: busybox\n",
+            name
+        );
+        let v: Value = serde_yaml::from_str(&yaml).unwrap();
+        SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+    }
+
+    async fn schedule_on(
+        client: MockNodeClient,
+        objects: Vec<SupportedResources>,
+    ) -> Result<(), SkateError> {
+        let conns = NodeClients {
+            clients: vec![Box::new(client)],
+        };
+        let mut state = ClusterState {
+            cluster_name: "test".to_string(),
+            nodes: vec![node_state("node-1")],
+        };
+        schedule_resources(&DefaultScheduler::new(), &conns, &mut state, objects, false).await
+    }
+
+    #[tokio::test]
+    async fn apply_fails_when_a_node_rejects_a_resource() {
+        let client = MockNodeClient::new("node-1").rejecting_apply("name: denied");
+        let res = schedule_on(client.clone(), vec![pod("allowed"), pod("denied")]).await;
+        let err = res
+            .expect_err("a rejected resource must fail apply")
+            .to_string();
+        assert!(err.contains("1 operation(s) failed"), "{err}");
+        assert!(err.contains("denied"), "{err}");
+        // the other resource was still applied
+        let applied = client
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "apply_resource")
+            .count();
+        assert_eq!(applied, 2);
+    }
+
+    #[tokio::test]
+    async fn apply_succeeds_when_every_resource_is_accepted() {
+        let client = MockNodeClient::new("node-1");
+        schedule_on(client.clone(), vec![pod("a"), pod("b")])
+            .await
+            .unwrap();
+        assert_eq!(client.calls().len(), 2);
     }
 
     #[tokio::test]

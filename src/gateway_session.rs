@@ -16,7 +16,7 @@
 //! let session = GatewaySession::new(transport, deployer_id);
 //!
 //! // collect everything (apply, delete, info, cordon, create job)
-//! let out = session.collect(Request::GetInfo).await?;
+//! let out = session.collect(Request::GetInfo {}).await?;
 //!
 //! // or stream (logs)
 //! session
@@ -292,7 +292,7 @@ mod tests {
     async fn sends_hello_and_one_request_then_closes_stdin() {
         let t = MockTransport::with_responses(&[ok()]);
         GatewaySession::new(&t, "deploy")
-            .collect(Request::Cordon)
+            .collect(Request::Cordon {})
             .await
             .unwrap();
         let calls = t.calls();
@@ -307,7 +307,7 @@ mod tests {
                 id: "deploy".into()
             }
         );
-        assert_eq!(request, Request::Cordon);
+        assert_eq!(request, Request::Cordon {});
     }
 
     #[tokio::test]
@@ -329,7 +329,7 @@ mod tests {
         let t = MockTransport::with_events(chunks);
         let mut seen = vec![];
         GatewaySession::new(&t, "deploy")
-            .run(Request::Cordon, &mut |o| seen.push(o))
+            .run(Request::Cordon {}, &mut |o| seen.push(o))
             .await
             .unwrap();
         assert_eq!(
@@ -350,7 +350,7 @@ mod tests {
             error: Some("namespace \"skate\" is reserved".into()),
         }]);
         let err = GatewaySession::new(&t, "deploy")
-            .collect(Request::Cordon)
+            .collect(Request::Cordon {})
             .await
             .unwrap_err();
         assert!(matches!(err, GatewayError::Failed(ref e) if e.contains("reserved")));
@@ -363,7 +363,7 @@ mod tests {
             ChannelEvent::Exit(1),
         ]);
         let err = GatewaySession::new(&t, "deploy")
-            .collect(Request::GetInfo)
+            .collect(Request::GetInfo {})
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -381,7 +381,7 @@ mod tests {
             ((protocol::MAX_FRAME as u32) + 1).to_be_bytes().to_vec(),
         )]);
         let err = GatewaySession::new(&t, "deploy")
-            .collect(Request::GetInfo)
+            .collect(Request::GetInfo {})
             .await
             .unwrap_err();
         assert!(err.to_string().contains("maximum size"));
@@ -393,7 +393,7 @@ mod tests {
         for id in ["", "a b", "x;rm -rf /", "-oProxy", "$(id)"] {
             assert!(
                 GatewaySession::new(&t, id)
-                    .collect(Request::Cordon)
+                    .collect(Request::Cordon {})
                     .await
                     .is_err()
             );

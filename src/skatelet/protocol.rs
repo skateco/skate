@@ -26,7 +26,9 @@ pub enum Request {
         name: Option<String>,
         namespace: Option<String>,
     },
-    GetInfo,
+    // Empty struct variants, not unit variants: serde ignores deny_unknown_fields on
+    // unit variants of internally tagged enums, so extra fields would be accepted.
+    GetInfo {},
     Logs {
         kind: String,
         name: String,
@@ -35,8 +37,8 @@ pub enum Request {
         #[serde(default)]
         tail: Option<u32>,
     },
-    Cordon,
-    Uncordon,
+    Cordon {},
+    Uncordon {},
     CreateJob {
         namespace: String,
         from: String,
@@ -131,6 +133,32 @@ pub fn check_hello(hello: &Hello) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_request_variant_rejects_extra_fields() {
+        for json in [
+            r#"{"operation":"apply","manifest":"x","prune":false,"extra":1}"#,
+            r#"{"operation":"delete","manifest":null,"kind":null,"name":null,"namespace":null,"extra":1}"#,
+            r#"{"operation":"get-info","extra":1}"#,
+            r#"{"operation":"logs","kind":"pod","name":"a","namespace":"b","follow":false,"extra":1}"#,
+            r#"{"operation":"cordon","extra":1}"#,
+            r#"{"operation":"uncordon","extra":1}"#,
+            r#"{"operation":"create-job","namespace":"a","from":"cronjob/b","name":"c","wait":false,"extra":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Request>(json).is_err(),
+                "accepted extra field: {json}"
+            );
+        }
+        // the plain forms still decode
+        for json in [
+            r#"{"operation":"get-info"}"#,
+            r#"{"operation":"cordon"}"#,
+            r#"{"operation":"uncordon"}"#,
+        ] {
+            serde_json::from_str::<Request>(json).unwrap();
+        }
+    }
     #[test]
     fn frame_round_trip() {
         let req = Request::Apply {

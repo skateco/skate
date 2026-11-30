@@ -269,7 +269,8 @@ async fn propagate_static_resources(
     // TODO - remove
     scheduler
         .schedule(all_conns, &mut filtered_state, all_manifests, false)
-        .await?;
+        .await?
+        .check()?;
 
     Ok(())
 }
@@ -365,7 +366,8 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
     let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
     scheduler
         .schedule(&conns, &mut state, resources, false)
-        .await?;
+        .await?
+        .check()?;
     Ok(())
 }
 

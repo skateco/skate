@@ -36,6 +36,39 @@ pub struct ScheduleResult {
     pub placements: Vec<ScheduledOperation>,
 }
 
+impl ScheduleResult {
+    /// The operations that failed: rejected by a node, unreachable, or unschedulable.
+    pub fn failures(&self) -> Vec<&ScheduledOperation> {
+        self.placements
+            .iter()
+            .filter(|p| p.error.is_some())
+            .collect()
+    }
+
+    /// `Err` naming each failed operation if any failed. Each failure has already been
+    /// printed as it happened, so this is only the summary that sets the exit code.
+    pub fn check(&self) -> Result<(), Box<dyn Error>> {
+        let failures = self.failures();
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let names = failures
+            .iter()
+            .map(|op| match &op.node {
+                Some(n) => format!(
+                    "{} {} on node {}",
+                    op.resource,
+                    op.resource.name(),
+                    n.node_name
+                ),
+                None => format!("{} {}", op.resource, op.resource.name()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(anyhow!("{} operation(s) failed: {}", failures.len(), names).into())
+    }
+}
+
 #[async_trait(? Send)]
 pub trait Scheduler {
     async fn schedule(

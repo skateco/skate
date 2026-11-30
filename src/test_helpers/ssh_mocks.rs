@@ -155,6 +155,9 @@ mod mock_transport {
         pub name: String,
         calls: Arc<Mutex<Vec<(String, String)>>>,
         admin_transport: Option<MockTransport>,
+        /// `apply_resource` fails, as a node's admission check would, for manifests
+        /// containing this text.
+        reject_apply: Option<String>,
     }
 
     impl MockNodeClient {
@@ -167,6 +170,12 @@ mod mock_transport {
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
             self.admin_transport = Some(t);
+            self
+        }
+
+        /// Rejects `apply_resource` for manifests containing `needle`.
+        pub fn rejecting_apply(mut self, needle: &str) -> Self {
+            self.reject_apply = Some(needle.to_string());
             self
         }
 
@@ -246,6 +255,15 @@ mod mock_transport {
         }
         async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource", manifest);
+            if let Some(needle) = &self.reject_apply
+                && manifest.contains(needle.as_str())
+            {
+                return Err(format!(
+                    "admission denied for {} (policy: /etc/skate/policy.yaml)",
+                    needle
+                )
+                .into());
+            }
             Ok(Default::default())
         }
         async fn apply_resource_admin(

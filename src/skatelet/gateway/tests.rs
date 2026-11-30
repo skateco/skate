@@ -336,11 +336,11 @@ async fn delete_rejects_bad_shapes_and_names() {
 async fn cordon_and_uncordon_toggle_the_marker() {
     let h = Harness::new().await;
     let marker = h.config.var_path.join("CORDON");
-    let s = h.run(&Request::Cordon).await;
+    let s = h.run(&Request::Cordon {}).await;
     s.assert_ok();
     assert_eq!(s.audit().operation, "cordon");
     assert!(marker.exists());
-    let s = h.run(&Request::Uncordon).await;
+    let s = h.run(&Request::Uncordon {}).await;
     s.assert_ok();
     assert_eq!(s.audit().operation, "uncordon");
     assert!(!marker.exists());
@@ -504,7 +504,7 @@ async fn logs_rejects_bad_kind_and_injected_names() {
 #[tokio::test]
 async fn get_info_returns_system_info() {
     let h = Harness::new().await;
-    let s = h.run(&Request::GetInfo).await;
+    let s = h.run(&Request::GetInfo {}).await;
     s.assert_ok();
     assert_eq!(s.audit().operation, "get-info");
     let info: SystemInfo = serde_json::from_str(s.stdout().trim()).unwrap();
@@ -611,7 +611,7 @@ async fn get_info_never_returns_secret_values() {
         db: test_db().await,
     };
     let h = Harness::new().await;
-    let s = run_with(&deps, &h.config, &session_bytes("ci", &Request::GetInfo)).await;
+    let s = run_with(&deps, &h.config, &session_bytes("ci", &Request::GetInfo {})).await;
     s.assert_ok();
     let out = s.stdout();
     assert!(!out.contains("hunter2"), "{}", out);
@@ -669,7 +669,7 @@ async fn version_mismatch_fails_before_reading_a_request() {
         },
     )
     .unwrap();
-    protocol::write_frame(&mut bytes, &Request::Cordon).unwrap();
+    protocol::write_frame(&mut bytes, &Request::Cordon {}).unwrap();
     let s = h.run_raw(&bytes).await;
     s.assert_rejected("protocol version mismatch");
     assert_eq!(s.audit().operation, "hello");
@@ -680,7 +680,7 @@ async fn version_mismatch_fails_before_reading_a_request() {
 async fn deployer_id_comes_from_the_hello() {
     let h = Harness::new().await;
     let s = h
-        .run_raw(&session_bytes("build-bot", &Request::Cordon))
+        .run_raw(&session_bytes("build-bot", &Request::Cordon {}))
         .await;
     assert!(s.success);
     assert_eq!(s.audit().deployer, "build-bot");
@@ -837,4 +837,41 @@ fn socket_activated_unit_files_contain_required_directives() {
             .any(|l| l.trim_start().starts_with(directive));
         assert!(!set, "{directive} must not be set");
     }
+}
+
+/// A socket connection that sends nothing gets a status frame naming the timeout and
+/// an audit record, instead of holding the gateway open.
+#[tokio::test]
+async fn silent_socket_session_times_out_waiting_for_hello() {
+    use std::os::unix::net::UnixStream;
+    let h = Harness::new().await;
+    let (_client, server) = UnixStream::pair().unwrap();
+    assert!(
+        set_receive_timeout(server.as_raw_fd(), std::time::Duration::from_millis(100)).unwrap()
+    );
+    let buf = SharedBuf::default();
+    let sink = FrameSink::new(buf.clone());
+    let mut audits = vec![];
+    let start = std::time::Instant::now();
+    let success = serve(
+        &h.deps,
+        &h.config,
+        &mut BufReader::new(server),
+        &sink,
+        &mut |r| audits.push(r),
+    )
+    .await;
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let s = Session {
+        success,
+        frames: buf.frames(),
+        audits,
+    };
+    s.assert_rejected("no hello received before the timeout");
+}
+
+#[test]
+fn receive_timeout_skips_non_sockets() {
+    let f = File::open("/dev/null").unwrap();
+    assert!(!set_receive_timeout(f.as_raw_fd(), SESSION_READ_TIMEOUT).unwrap());
 }

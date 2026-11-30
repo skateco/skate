@@ -21,6 +21,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -28,6 +29,49 @@ use std::process::Stdio;
 pub(crate) const RESERVED_NAMESPACES: &[&str] = &["skate"];
 
 pub(crate) const AUDIT_TARGET: &str = "skatelet-audit";
+
+/// Idle limit on each read of a socket session's input. The gateway reads only the
+/// hello and the request, which a client sends at once, so this bounds a connection
+/// that sends nothing without limiting how long a handler (or `logs -f`) runs: once
+/// the request is read, input is never read again. `gateway-client` has its own,
+/// shorter, hello timeout, so a deploy key sees its error first.
+pub(crate) const SESSION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Sets `SO_RCVTIMEO` on `fd` if it's a socket. Returns whether it was set: plain
+/// stdin (direct invocation, tests) is left alone.
+fn set_receive_timeout(fd: libc::c_int, timeout: std::time::Duration) -> std::io::Result<bool> {
+    let tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ENOTSOCK) {
+        return Ok(false);
+    }
+    Err(e)
+}
+
+/// The reason a hello read failed, naming a receive timeout plainly.
+fn hello_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            "no hello received before the timeout".to_string()
+        }
+        _ => format!("invalid hello: {}", e),
+    }
+}
 
 pub(crate) trait GatewayDeps:
     ApplyDeps + DeleteDeps + SystemDeps + CreateDeps + Clone
@@ -276,9 +320,9 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
         Request::Delete { .. } => Err(no_targets(
             "delete needs either a manifest or kind, name and namespace".to_string(),
         )),
-        Request::GetInfo => Ok(node_action(Action::GetInfo)),
-        Request::Cordon => Ok(node_action(Action::Cordon)),
-        Request::Uncordon => Ok(node_action(Action::Uncordon)),
+        Request::GetInfo {} => Ok(node_action(Action::GetInfo)),
+        Request::Cordon {} => Ok(node_action(Action::Cordon)),
+        Request::Uncordon {} => Ok(node_action(Action::Uncordon)),
         Request::Logs {
             kind,
             name,
@@ -585,13 +629,14 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
     let (hello, mut total): (Hello, usize) = match protocol::read_frame_counted(input) {
         Ok(v) => v,
         Err(e) => {
+            let error = hello_error(&e);
             audit(AuditRecord {
                 deployer: String::new(),
                 operation: "hello".to_string(),
                 targets: vec![],
-                outcome: Outcome::Rejected(format!("invalid hello: {}", e)),
+                outcome: Outcome::Rejected(error.clone()),
             });
-            return finish(false, Some(format!("invalid hello: {}", e)));
+            return finish(false, Some(error));
         }
     };
     if let Err(e) = protocol::check_hello(&hello) {
@@ -699,6 +744,7 @@ pub(crate) async fn gateway_stdio<D: GatewayDeps>(deps: D) -> anyhow::Result<()>
         }
     }
     let input = File::from(dup(libc::STDIN_FILENO)?);
+    set_receive_timeout(input.as_raw_fd(), SESSION_READ_TIMEOUT)?;
     let output = File::from(dup(libc::STDOUT_FILENO)?);
     dup2(&File::open("/dev/null")?, libc::STDIN_FILENO)?;
 

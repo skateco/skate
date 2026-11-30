@@ -22,7 +22,7 @@ fn request() -> impl Strategy<Value = Request> {
                 name,
                 namespace
             }),
-        Just(Request::GetInfo),
+        Just(Request::GetInfo {}),
         (text(), text(), text(), any::<bool>()).prop_map(|(kind, name, namespace, follow)| {
             Request::Logs {
                 kind,
@@ -32,8 +32,8 @@ fn request() -> impl Strategy<Value = Request> {
                 tail: None,
             }
         }),
-        Just(Request::Cordon),
-        Just(Request::Uncordon),
+        Just(Request::Cordon {}),
+        Just(Request::Uncordon {}),
         (text(), text(), text(), any::<bool>()).prop_map(|(namespace, from, name, wait)| {
             Request::CreateJob {
                 namespace,
