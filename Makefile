@@ -20,6 +20,10 @@ amd64:
 amd64-cross:
 	cross -v build --target=x86_64-unknown-linux-gnu  --release --locked
 
+.PHONY: linux-build
+linux-build:
+	./hack/lima-build
+
 .PHONY: lint
 lint:
 	cargo clippy

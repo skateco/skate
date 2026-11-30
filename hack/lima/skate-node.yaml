@@ -12,6 +12,7 @@ containerd:
   user: false
 networks:
   - vzNAT: true
+  - lima: user-v2
 provision:
   - mode: system
     script: |

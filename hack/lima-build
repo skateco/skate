@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+LIMA_BIN=${LIMA_BIN:-limactl}
+INSTANCE=skate-builder
+
+instance_exists() {
+  "$LIMA_BIN" list --json | python3 -c 'import json,sys; rows=(json.loads(line) for line in sys.stdin if line.strip()); sys.exit(0 if any(x.get("name")==sys.argv[1] for x in rows) else 1)' "$INSTANCE"
+}
+instance_status() {
+  "$LIMA_BIN" list --json | python3 -c 'import json,sys; rows=(json.loads(line) for line in sys.stdin if line.strip()); print(next((x.get("status", "") for x in rows if x.get("name")==sys.argv[1]), ""))' "$INSTANCE"
+}
+
+case "${1:-build}" in
+  stop)
+    if instance_exists && [ "$(instance_status)" = Running ]; then "$LIMA_BIN" stop "$INSTANCE"; fi
+    exit 0
+    ;;
+  delete)
+    if instance_exists; then "$LIMA_BIN" delete --force "$INSTANCE"; fi
+    exit 0
+    ;;
+  build) ;;
+  *) echo "Usage: $0 [build|stop|delete]" >&2; exit 2 ;;
+esac
+
+if ! instance_exists; then
+  rendered=$(mktemp -t skate-builder.XXXXXX.yaml)
+  trap 'rm -f "$rendered"' EXIT
+  REPO_PATH="$REPO_ROOT" TEMPLATE="$SCRIPT_DIR/lima/builder.yaml" OUTPUT="$rendered" python3 - <<'PY'
+import json, os, pathlib
+source = pathlib.Path(os.environ["TEMPLATE"]).read_text()
+path = json.dumps(os.environ["REPO_PATH"])
+pathlib.Path(os.environ["OUTPUT"]).write_text(source.replace("__REPO_PATH__", path[1:-1]))
+PY
+  "$LIMA_BIN" start --name "$INSTANCE" --tty=false "$rendered"
+else
+  status=$(instance_status)
+  if [ "$status" != Running ]; then "$LIMA_BIN" start "$INSTANCE"; fi
+fi
+
+"$LIMA_BIN" shell "$INSTANCE" -- bash -lc 'export PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$HOME/cargo-target"; cd /mnt/skate && cargo build --release --locked --bin skatelet --bin skate'
+mkdir -p "$REPO_ROOT/target/linux-aarch64"
+remote_home=$("$LIMA_BIN" shell "$INSTANCE" -- sh -lc 'printf %s "$HOME"')
+"$LIMA_BIN" copy "$INSTANCE:$remote_home/cargo-target/release/skatelet" "$REPO_ROOT/target/linux-aarch64/skatelet"
+"$LIMA_BIN" copy "$INSTANCE:$remote_home/cargo-target/release/skate" "$REPO_ROOT/target/linux-aarch64/skate"
+printf 'Linux binaries: %s\n' "$REPO_ROOT/target/linux-aarch64/skatelet" "$REPO_ROOT/target/linux-aarch64/skate"

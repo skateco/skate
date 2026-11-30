@@ -235,3 +235,21 @@ The gateway accepts one allowlisted request through a root-owned socket. **No
 deploy-path operation ever runs caller-controlled code as the deploy UID.** The
 `skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
 jobs there.
+
+## Test clusters
+
+For Linux builds on an Apple Silicon Mac, run `make linux-build`. This builds
+`skate` and `skatelet` in the persistent `skate-builder` Lima VM and copies them
+to `target/linux-aarch64/`. Stop it with `hack/lima-build stop`; the VM keeps its
+Rust build cache for later runs.
+
+To create a Lima test cluster, provide an SSH key and run:
+
+```sh
+SSH_PRIVATE_KEY=~/.ssh/id_ed25519 SSH_PUBLIC_KEY=~/.ssh/id_ed25519.pub DRIVER=lima DISTRO=ubuntu hack/clusterplz create
+DRIVER=lima hack/clusterplz skate
+```
+
+`skate` prompts for the `skateadmin` sudo password on each node. It defaults to
+`skate-test`; set `SKATEADMIN_PASSWORD` to change it. Remove the cluster with
+`DRIVER=lima hack/clusterplz remove`.
