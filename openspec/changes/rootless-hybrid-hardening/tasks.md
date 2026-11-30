@@ -2,17 +2,17 @@
 
 ## 1. Test VMs and spike: podman user-namespace support
 
-- [ ] 1.1 Add a Lima backend to hack/clusterplz (`DRIVER=lima DISTRO=ubuntu|fedora`). Ship a node template at hack/lima/skate-node.yaml with `vmType: vz`, `mounts: []`, a vzNAT network (fall back to `lima: shared` if vzNAT VMs can't reach each other), and a provisioned `skateadmin` user with password sudo and no NOPASSWD. Keep the multipass backend as the default. Verified by: `DRIVER=lima DISTRO=fedora hack/clusterplz create` brings up 2 nodes that can ping each other's IPs, `ssh skateadmin@<ip> sudo -n true` fails (password required), and `hack/clusterplz ips` lists both nodes.
+- [x] 1.1 Add a Lima backend to hack/clusterplz (`DRIVER=lima DISTRO=ubuntu|fedora`). Ship a node template at hack/lima/skate-node.yaml with `vmType: vz`, `mounts: []`, and two networks: vzNAT, which the host can reach (used as skate's `--host`), and `lima: user-v2`, which links the VMs to each other (`--peer-host`). vzNAT alone isolates VMs from each other. Also provision a `skateadmin` user with password sudo and no NOPASSWD. Keep the multipass backend as the default. Verified by: `DRIVER=lima DISTRO=fedora hack/clusterplz create` brings up 2 nodes that can ping each other's IPs, `ssh skateadmin@<ip> sudo -n true` fails (password required), and `hack/clusterplz ips` lists both nodes.
 - [ ] 1.2 On each target distro (Ubuntu 24.04 and Fedora 42/43 on the 1.1 VMs; FCOS stable via hack/coreos), check whether `podman kube play` honours `--userns=auto`, `hostUsers: false` and skatelet-set userns annotations. Record the results as a version table in design.md. Verified by: the table names the podman and kernel floor for each distro.
 - [ ] 1.3 Under `userns=auto`, test each allowed volume type (named volume, configMap, secret, emptyDir) and a granted hostPath via idmapped mount. Record read/write behaviour and host ownership afterwards in design.md. Verified by: the recorded results confirm hostPath ownership is unchanged.
 - [ ] 1.4 Settle the mechanism (flag, manifest field or annotation) and the podman version floor. Update design.md D1 and the risks section to match. Verified by: design.md has no remaining "spike" hedges.
 
 ## 2. Boundary validation and escaping (fixes a live injection risk)
 
-- [ ] 2.1 Add DNS-1123 validation for namespace and name, applied on the node to every resource before scheduling, templating or path construction. Verified by: unit tests cover newline, `/`, uppercase, whitespace and over-length names.
-- [ ] 2.2 Switch unit/timer templating to explicit systemd-safe escaping instead of handlebars' default HTML escaping. Verified by: unit tests render cron and service units with hostile values, and the output contains no injected directives.
-- [ ] 2.3 Remove the caller-controlled `--out` path from `skatelet ipvs sync`. Derive the path from the validated service name. Update the unit template. Verified by: a unit test asserts the derived path, and the existing ipvs tests pass.
-- [ ] 2.4 Mirror name validation in the client for early errors. Verified by: `skate apply` on a manifest with an invalid name fails before connecting, shown by a unit test on the planning path.
+- [x] 2.1 Add DNS-1123 validation for namespace and name, applied on the node to every resource before scheduling, templating or path construction. Verified by: unit tests cover newline, `/`, uppercase, whitespace and over-length names.
+- [x] 2.2 Switch unit/timer templating to explicit systemd-safe escaping instead of handlebars' default HTML escaping. Verified by: unit tests render cron and service units with hostile values, and the output contains no injected directives.
+- [x] 2.3 Remove the caller-controlled `--out` path from `skatelet ipvs sync`. Derive the path from the validated service name. Update the unit template. Verified by: a unit test asserts the derived path, and the existing ipvs tests pass.
+- [x] 2.4 Mirror name validation in the client for early errors. Verified by: `skate apply` on a manifest with an invalid name fails before connecting, shown by a unit test on the planning path.
 
 ## 3. Admission gate and policy (L1)
 

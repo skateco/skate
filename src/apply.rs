@@ -5,6 +5,7 @@ use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
 use crate::supported_resources::SupportedResources;
+use crate::validation::validate_resource_names;
 use anyhow::anyhow;
 use clap::Args;
 use itertools::{Either, Itertools};
@@ -55,20 +56,16 @@ impl<D: ApplyDeps> Apply<D> {
         resources: Vec<SupportedResources>,
         dry_run: bool,
     ) -> Result<(), SkateError> {
-        let cluster = config.active_cluster(config.current_context.clone())?;
-        let ssh_manager = deps.get();
-        let (conns, errors) = ssh_manager.cluster_connect(cluster).await;
-        if let Some(e) = errors {
-            for e in e.errors {
-                eprintln!("{} - {}", e.node_name, e.error)
-            }
-        };
-
-        if conns.is_none() {
-            return Err(anyhow!("failed to create cluster connections").into());
-        };
-
-        let objects: Vec<Result<_, _>> = resources.into_iter().map(|sr| sr.fixup()).collect();
+        // fix up and validate before connecting, so invalid manifests fail early
+        let objects: Vec<Result<_, _>> = resources
+            .into_iter()
+            .map(|sr| {
+                let sr = sr.fixup()?;
+                validate_resource_names(&sr)
+                    .map_err(|e| Box::<dyn Error>::from(format!("{}: {}", sr, e)))?;
+                Ok::<_, Box<dyn Error>>(sr)
+            })
+            .collect();
 
         // gather errors
         let (objects, errors): (Vec<_>, Vec<_>) = objects.into_iter().partition_map(|r| match r {
@@ -83,6 +80,19 @@ impl<D: ApplyDeps> Apply<D> {
 
             return Err(anyhow!("some resources were invalid").into());
         }
+
+        let cluster = config.active_cluster(config.current_context.clone())?;
+        let ssh_manager = deps.get();
+        let (conns, errors) = ssh_manager.cluster_connect(cluster).await;
+        if let Some(e) = errors {
+            for e in e.errors {
+                eprintln!("{} - {}", e.node_name, e.error)
+            }
+        };
+
+        if conns.is_none() {
+            return Err(anyhow!("failed to create cluster connections").into());
+        };
 
         let conns = conns.ok_or("no clients".to_string())?;
 
@@ -130,4 +140,106 @@ pub fn read_manifests(filenames: Vec<String>) -> Result<Vec<SupportedResources>,
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Cluster, Node};
+    use crate::test_helpers::ssh_mocks::MockSshManager;
+    use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec};
+    use k8s_openapi::api::core::v1::Service;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    struct TestDeps {}
+
+    // MockSshManager panics on connect, so any test that returns normally never connected
+    impl With<dyn SshManager> for TestDeps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(MockSshManager {})
+        }
+    }
+    impl RefreshDeps for TestDeps {}
+    impl ApplyDeps for TestDeps {}
+
+    fn config() -> Config {
+        Config {
+            current_context: Some("test".to_string()),
+            clusters: vec![Cluster {
+                name: "test".to_string(),
+                default_user: None,
+                default_key: None,
+                nodes: vec![Node {
+                    name: "node-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    subnet_cidr: "20.1.0.0/16".to_string(),
+                    ..Default::default()
+                }],
+            }],
+        }
+    }
+
+    fn meta(name: &str, ns: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(ns.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn cronjob(name: &str, ns: &str) -> SupportedResources {
+        SupportedResources::CronJob(CronJob {
+            metadata: meta(name, ns),
+            spec: Some(CronJobSpec {
+                schedule: "* * * * *".to_string(),
+                ..Default::default()
+            }),
+            status: None,
+        })
+    }
+
+    fn service(name: &str, ns: &str) -> SupportedResources {
+        SupportedResources::Service(Service {
+            metadata: meta(name, ns),
+            ..Default::default()
+        })
+    }
+
+    async fn apply(resources: Vec<SupportedResources>) -> Result<(), SkateError> {
+        Apply::<TestDeps>::apply_supported_resources(&TestDeps {}, &config(), resources, false)
+            .await
+    }
+
+    #[tokio::test]
+    async fn apply_invalid_names_fails_before_connecting() {
+        let cases = vec![
+            cronjob("backup\nExecStartPre=/bin/sh", "default"),
+            cronjob("backup", "Default"),
+            service("web/../../etc", "default"),
+            service("Web", "default"),
+            service("web app", "default"),
+            service(&"a".repeat(64), "default"),
+            service("web", &"a".repeat(64)),
+        ];
+        for case in cases {
+            let res = apply(vec![case.clone()]).await;
+            assert!(res.is_err(), "{:?} should fail", case);
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_invalid_name_among_valid_fails_before_connecting() {
+        let res = apply(vec![service("web", "default"), service("Web", "default")]).await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "implement me")]
+    async fn apply_valid_names_reaches_connect() {
+        let _ = apply(vec![
+            service("web", "default"),
+            cronjob("backup", "default"),
+        ])
+        .await;
+    }
 }

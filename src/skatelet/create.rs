@@ -4,6 +4,7 @@ use crate::controllers::cronjob::CronjobController;
 use crate::deps::{With, WithDB};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
+use crate::validation::validate_namespaced_name;
 
 #[derive(Debug, Args, Clone)]
 pub struct CreateArgs {
@@ -45,6 +46,8 @@ pub async fn create_job<D: CreateDeps>(
 ) -> Result<(), SkateError> {
     let from = args.from.clone();
     let (from_type, from_name) = from.split_once("/").ok_or("invalid --from".to_string())?;
+    validate_namespaced_name(from_name, &create_args.namespace)?;
+    validate_namespaced_name(&args.name, &create_args.namespace)?;
     if from_type == "cronjob" {
         create_job_cronjob(deps, create_args, args, from_name).await
     } else {

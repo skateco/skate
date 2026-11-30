@@ -34,6 +34,7 @@ pub mod sind;
 pub(crate) mod supported_resources;
 mod test_helpers;
 mod upgrade;
+mod validation;
 
 pub use skate::AllDeps;
 pub use skate::skate;

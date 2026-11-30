@@ -23,6 +23,7 @@ use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource::list_resources_by_namespace;
 use crate::spec;
 use crate::util::SkateLabels;
+use crate::validation::{validate_namespaced_name, validate_resource_names};
 use k8s_openapi::api::core::v1::Service as K8sService;
 use k8s_openapi::api::networking::v1::Ingress as K8sIngress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -72,6 +73,20 @@ impl<D: DeleteDeps> Deleter<D> {
         With::<dyn ShellExec>::get(&self.deps)
     }
     pub async fn delete(&self, args: DeleteArgs) -> Result<(), SkateError> {
+        match &args.command {
+            DeleteResourceCommands::StdinCommand(_) => {}
+            DeleteResourceCommands::Ingress(resource_args)
+            | DeleteResourceCommands::Cronjob(resource_args)
+            | DeleteResourceCommands::Secret(resource_args)
+            | DeleteResourceCommands::Deployment(resource_args)
+            | DeleteResourceCommands::Daemonset(resource_args)
+            | DeleteResourceCommands::Service(resource_args)
+            | DeleteResourceCommands::Clusterissuer(resource_args)
+            | DeleteResourceCommands::Namespace(resource_args) => {
+                validate_namespaced_name(&resource_args.name, &resource_args.namespace)?
+            }
+        }
+
         match &args.command {
             DeleteResourceCommands::Ingress(resource_args) => {
                 self.delete_ingress(args.clone(), resource_args.clone())
@@ -270,6 +285,8 @@ impl<D: DeleteDeps> Deleter<D> {
         object: &SupportedResources,
         grace_period: Option<usize>,
     ) -> Result<(), SkateError> {
+        validate_resource_names(object)?;
+
         match object {
             SupportedResources::Pod(p) => {
                 let ctrl = PodController::new(With::<dyn ShellExec>::get(&self.deps));

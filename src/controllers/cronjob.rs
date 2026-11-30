@@ -4,7 +4,7 @@ use crate::exec::ShellExec;
 use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::get_resource;
 use crate::template;
-use crate::util::{SkateLabels, get_skate_label_value, metadata_name};
+use crate::util::{NamespacedName, SkateLabels, get_skate_label_value, metadata_name};
 use anyhow::anyhow;
 use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::Pod;
@@ -53,24 +53,13 @@ impl CronjobController {
 
         self.run(&ns_name.name, &ns_name.namespace, true).await?;
 
-        let mut handlebars = template::new();
+        let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
+
         ////////////////////////////////////////////////////
         // template cron-pod.service to /var/lib/state/store/cronjob/<name>/systemd.service
         ////////////////////////////////////////////////////
 
-        handlebars
-            .register_template_string("unit", include_str!("../resources/cron-pod.service"))
-            .map_err(|e| anyhow!(e).context("failed to load service template file"))?;
-
-        let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
-
-        let json: Value = json!({
-            "description": &format!("{} Job", ns_name),
-            "timer": &format!("{}.timer", &unit_name),
-            "command": format!("skatelet create --namespace {} job --from cronjob/{} {} -w", ns_name.namespace, ns_name.name, ns_name.name),
-        });
-
-        let output = handlebars.render("unit", &json)?;
+        let output = render_cron_unit(&ns_name, &unit_name)?;
 
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -83,17 +72,7 @@ impl CronjobController {
         // template cron-pod.timer to /var/lib/state/store/cronjob/<name>/systemd.timer
         ////////////////////////////////////////////////////
 
-        handlebars
-            .register_template_string("timer", include_str!("../resources/cron-pod.timer"))
-            .map_err(|e| anyhow!(e).context("failed to load timer template file"))?;
-
-        let json: Value = json!({
-            "description": &format!("{} Timer", ns_name),
-            "target_unit": &format!("{}.service", &unit_name),
-            "on_calendar": systemd_timer_schedule,
-        });
-
-        let output = handlebars.render("timer", &json)?;
+        let output = render_cron_timer(&ns_name, &unit_name, &systemd_timer_schedule)?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -199,5 +178,97 @@ impl CronjobController {
 
         self.execer.exec_stdout("podman", &args, Some(pod_string))?;
         Ok(())
+    }
+}
+
+fn render_cron_unit(ns_name: &NamespacedName, unit_name: &str) -> Result<String, Box<dyn Error>> {
+    let mut handlebars = template::new_systemd();
+    handlebars
+        .register_template_string("unit", include_str!("../resources/cron-pod.service"))
+        .map_err(|e| anyhow!(e).context("failed to load service template file"))?;
+
+    let json: Value = json!({
+        "description": &format!("{} Job", ns_name),
+        "timer": &format!("{}.timer", unit_name),
+        "command": format!("skatelet create --namespace {} job --from cronjob/{} {} -w", ns_name.namespace, ns_name.name, ns_name.name),
+    });
+
+    Ok(handlebars.render("unit", &json)?)
+}
+
+fn render_cron_timer(
+    ns_name: &NamespacedName,
+    unit_name: &str,
+    on_calendar: &str,
+) -> Result<String, Box<dyn Error>> {
+    let mut handlebars = template::new_systemd();
+    handlebars
+        .register_template_string("timer", include_str!("../resources/cron-pod.timer"))
+        .map_err(|e| anyhow!(e).context("failed to load timer template file"))?;
+
+    let json: Value = json!({
+        "description": &format!("{} Timer", ns_name),
+        "target_unit": &format!("{}.service", unit_name),
+        "on_calendar": on_calendar,
+    });
+
+    Ok(handlebars.render("timer", &json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::unit_file::assert_no_injected_directives;
+
+    const HOSTILE: &str = "x\nExecStartPre=/bin/sh -c 'id' %n $HOME ; rm -rf /\\";
+
+    #[test]
+    fn cron_unit_renders_plain_values() {
+        let ns_name = NamespacedName::new("backup", "default");
+        let out = render_cron_unit(&ns_name, "skate-cronjob-backup.default").unwrap();
+        assert!(out.contains("Description=backup.default Job\n"), "{}", out);
+        assert!(
+            out.contains("Wants=skate-cronjob-backup.default.timer\n"),
+            "{}",
+            out
+        );
+        assert!(
+            out.contains(
+                "ExecStart=skatelet create --namespace default job --from cronjob/backup backup -w\n"
+            ),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
+    fn cron_unit_hostile_values_inject_nothing() {
+        let ns_name = NamespacedName::new(HOSTILE, HOSTILE);
+        let unit_name = format!("skate-cronjob-{}", ns_name);
+        let out = render_cron_unit(&ns_name, &unit_name).unwrap();
+        assert_no_injected_directives(&out, include_str!("../resources/cron-pod.service"));
+        // specifiers, env vars, quotes and command separators are escaped
+        assert!(out.contains(" %%n "), "{}", out);
+        assert!(!out.contains(" %n "), "{}", out);
+        assert!(out.contains(" $$HOME "), "{}", out);
+        assert!(out.contains(r"-c \'id\'"), "{}", out);
+        assert!(out.contains(r" \; "), "{}", out);
+        assert!(!out.contains(" ; "), "{}", out);
+    }
+
+    #[test]
+    fn cron_timer_hostile_values_inject_nothing() {
+        let ns_name = NamespacedName::new(HOSTILE, HOSTILE);
+        let unit_name = format!("skate-cronjob-{}", ns_name);
+        // the timezone comes from the manifest and ends up in OnCalendar
+        let on_calendar = "*-*-* *:*:00 UTC\nOnCalendar=minutely";
+        let out = render_cron_timer(&ns_name, &unit_name, on_calendar).unwrap();
+        assert_no_injected_directives(&out, include_str!("../resources/cron-pod.timer"));
+        assert_eq!(out.matches("OnCalendar=").count(), 2, "{}", out);
+        assert!(
+            out.lines().filter(|l| l.starts_with("OnCalendar=")).count() == 1,
+            "{}",
+            out
+        );
     }
 }

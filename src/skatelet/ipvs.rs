@@ -1,8 +1,10 @@
 use crate::deps::{With, WithDB};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
+use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource::{ResourceType, get_resource};
 use crate::util::NamespacedName;
+use crate::validation::parse_fqn;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use handlebars::Handlebars;
@@ -43,8 +45,6 @@ pub struct DisableIpArgs {
 
 #[derive(Clone, Debug, Args)]
 pub struct SyncArgs {
-    #[arg(long, long_help = "Name of the file to write keepalived config to.")]
-    out: String,
     svc_name: String,
     // TODO - put host into the manifest somehow
     host: String,
@@ -64,12 +64,15 @@ impl<D: IPVSDeps> IPVS<D> {
         }
     }
     fn disable_ips(&self, args: DisableIpArgs) -> Result<(), SkateError> {
-        Self::terminated_add(&args.host, &args.ips)
+        // args.host is the fqn of the deployment, and ends up in a file name
+        let name = parse_fqn("deployment", &args.host)?;
+        Self::terminated_add(&name.to_string(), &args.ips)
     }
 
     async fn sync(&self, args: SyncArgs) -> Result<(), SkateError> {
         // args.service_name is fqn like foo.bar
-        let name = NamespacedName::from(args.svc_name.as_str());
+        let name = parse_fqn("service", &args.svc_name)?;
+        let out = keepalived_conf_path(&name);
         let resource = get_resource(
             &self.deps.get_db(),
             &ResourceType::Service,
@@ -116,7 +119,7 @@ impl<D: IPVSDeps> IPVS<D> {
         let terminating = Self::terminated_list(&fqn.to_string())?;
 
         let something_changed = Self::hash_changed(&addrs, &terminating, &fqn.to_string())?
-            || !Path::new(&args.out).exists();
+            || !Path::new(&out).exists();
         // hashes match and output file exists
         if !something_changed {
             info!("no changes detected: {:?}", &addrs.into_iter().sorted());
@@ -168,7 +171,7 @@ impl<D: IPVSDeps> IPVS<D> {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                .open(args.out)?;
+                .open(&out)?;
             handlebars.render_to_write(
                 "keepalived",
                 &json!({
@@ -356,5 +359,70 @@ impl<D: IPVSDeps> IPVS<D> {
         }
 
         Ok(changed)
+    }
+}
+
+/// The keepalived config file for a service. Always derived from the validated service
+/// name, never supplied by the caller.
+fn keepalived_conf_path(svc_name: &NamespacedName) -> String {
+    format!("{}/keepalived/{}.conf", VAR_PATH, svc_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: Commands,
+    }
+
+    #[test]
+    fn keepalived_conf_path_is_derived_from_service_name() {
+        let name = parse_fqn("service", "web.default").unwrap();
+        assert_eq!(
+            keepalived_conf_path(&name),
+            "/var/lib/skate/keepalived/web.default.conf"
+        );
+    }
+
+    #[test]
+    fn sync_rejects_out_arg() {
+        let res = Cli::try_parse_from([
+            "ipvs",
+            "sync",
+            "web.default",
+            "10.30.0.2",
+            "--out",
+            "/etc/passwd",
+        ]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn sync_parses_without_out() {
+        let cli = Cli::try_parse_from(["ipvs", "sync", "web.default", "10.30.0.2"]).unwrap();
+        match cli.command {
+            Commands::Sync(args) => {
+                assert_eq!(args.svc_name, "web.default");
+                assert_eq!(args.host, "10.30.0.2");
+            }
+            _ => panic!("expected sync"),
+        }
+    }
+
+    #[test]
+    fn sync_service_names_must_be_valid() {
+        for bad in [
+            "web",
+            "../../etc/passwd.default",
+            "web.default/../../x",
+            "web\n.default",
+            "a.b.default",
+        ] {
+            assert!(parse_fqn("service", bad).is_err(), "{:?}", bad);
+        }
     }
 }

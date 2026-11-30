@@ -15,6 +15,7 @@ use crate::errors::SkateError;
 use crate::exec::ShellExec;
 use crate::skatelet::VAR_PATH;
 use crate::supported_resources::SupportedResources;
+use crate::validation::validate_resource_names;
 use std::io::Read;
 
 #[derive(Debug, Args)]
@@ -58,6 +59,8 @@ async fn apply_supported_resource<D: ApplyDeps>(
     deps: D,
     object: &SupportedResources,
 ) -> Result<(), SkateError> {
+    validate_resource_names(object)?;
+
     let execer = With::<dyn ShellExec>::get;
 
     match object {
