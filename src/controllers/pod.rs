@@ -57,9 +57,19 @@ impl PodController {
         // Remove the pod's DNS address and disable it from its owning deployment's
         // IPVS set before removing the pod. All commands use fixed argv.
         let pod_name = id;
-        let ips = self
+        // Best effort: pods without their own network (hostNetwork, e.g. coredns) have no
+        // infra container and no DNS entry, and a failed DNS cleanup mustn't stop the pod
+        // being removed (it would then block its own replacement).
+        let ips = match self
             .execer
-            .exec("skatelet", &["dns", "remove", "--pod-id", pod_name], None)?;
+            .exec("skatelet", &["dns", "remove", "--pod-id", pod_name], None)
+        {
+            Ok(ips) => ips,
+            Err(e) => {
+                eprintln!("warning: dns cleanup for pod {pod_name} failed: {e}");
+                String::new()
+            }
+        };
         let labels = self.execer.exec(
             "podman",
             &[
@@ -155,6 +165,21 @@ impl PodController {
 mod tests {
     use super::*;
     use crate::test_helpers::exec::RecordingExec;
+
+    #[test]
+    fn failed_dns_cleanup_does_not_stop_the_pod_delete() {
+        let execer = RecordingExec::with_responses(&[]).fail_on("skatelet dns remove");
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("dms-coredns-node-1.skate", None)
+            .unwrap();
+        let calls = execer.calls();
+        assert!(
+            calls.iter().any(|c| c.starts_with("podman pod stop")
+                || c.starts_with("podman pod rm")
+                || c.starts_with("podman pod kill")),
+            "{calls:?}"
+        );
+    }
 
     #[test]
     fn deleting_deployment_pod_disables_ips_and_starts_sync_without_shell() {
