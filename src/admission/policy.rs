@@ -15,7 +15,7 @@
 
 use crate::validation::dns1123_label;
 use anyhow::{Context, anyhow};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -27,7 +27,7 @@ const DEFAULT_POLICY: &str = include_str!("../resources/default-policy.yaml");
 
 /// A hostPath grant. Covers any path whose canonical form lies under the canonical
 /// form of `prefix`. A `read_only` grant covers read-only mounts only.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Hash)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HostPathGrant {
     pub prefix: String,
@@ -36,7 +36,7 @@ pub struct HostPathGrant {
 }
 
 /// The host privileges granted to a namespace. Everything defaults to not granted.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Hash)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
 pub struct Grants {
     /// `securityContext.privileged: true` on any container.
@@ -64,7 +64,7 @@ pub struct Grants {
     pub unmasked_proc_mount: bool,
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub version: u32,
@@ -104,7 +104,7 @@ impl Policy {
         Ok(policy)
     }
 
-    fn validate(&self) -> Result<(), anyhow::Error> {
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
         if self.version != POLICY_VERSION {
             return Err(anyhow!(
                 "unsupported version {}, expected {}",

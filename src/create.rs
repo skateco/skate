@@ -86,6 +86,7 @@ impl<D: CreateDeps> Create<D> {
             default_user: args.default_user,
             deploy_keys: vec![],
             name: args.name.clone(),
+            policy: None,
             nodes: vec![],
         };
 

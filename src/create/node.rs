@@ -384,6 +384,7 @@ mod tests {
             default_user: None,
             default_key: None,
             deploy_keys: vec![],
+            policy: None,
             nodes: vec![
                 Node {
                     name: "node-1".to_string(),
@@ -534,6 +535,7 @@ pod.cluster.skate:5053 {
             default_user: None,
             default_key: None,
             deploy_keys: vec![],
+            policy: None,
             nodes: vec![Node {
                 name: "node-1".to_string(),
                 peer_host: "10.0.0.1".to_string(),

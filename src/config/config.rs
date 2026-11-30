@@ -1,6 +1,8 @@
+use crate::admission::policy::Grants;
 use crate::errors::SkateError;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::{File, create_dir};
 use std::hash::Hash;
@@ -30,6 +32,9 @@ pub struct Cluster {
     pub default_key: Option<String>,
     #[serde(rename = "deploy_keys", default, skip_serializing_if = "Vec::is_empty")]
     pub deploy_keys: Vec<DeployKeyConfig>,
+    /// Additional admission grants, keyed by namespace. `skate` and `defaults` are reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<BTreeMap<String, Grants>>,
     pub nodes: Vec<Node>,
 }
 
@@ -153,9 +158,18 @@ mod tests {
         let cluster = &config.clusters[0];
         assert_eq!(cluster.admin_user, None);
         assert_eq!(cluster.admin_key, None);
+        assert_eq!(cluster.policy, None);
         assert!(cluster.deploy_keys.is_empty());
         assert_eq!(cluster.nodes[0].admin_user, None);
         assert_eq!(cluster.nodes[0].admin_key, None);
+    }
+
+    #[test]
+    fn cluster_policy_rejects_unknown_grant_fields() {
+        let err = serde_yaml::from_str::<Config>(
+            "clusters:\n- name: c\n  policy:\n    monitoring:\n      hostPath: []\n      allowEverything: true\n  nodes: []\n",
+        ).err().unwrap();
+        assert!(err.to_string().contains("allowEverything"), "{err}");
     }
 
     #[test]

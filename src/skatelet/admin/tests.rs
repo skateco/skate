@@ -237,6 +237,7 @@ fn spec(distribution: Distribution) -> NodeSpec {
         default_user: None,
         default_key: None,
         deploy_keys: vec![],
+        policy: None,
         nodes: vec![
             node.clone(),
             Node {
@@ -567,6 +568,32 @@ async fn setup_config_change_restarts_only_the_affected_service() {
     );
     let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
     assert_eq!(mutating, vec!["systemctl restart keepalived.service"]);
+}
+
+#[tokio::test]
+async fn setup_policy_change_is_written_and_reported_changed() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let mut wanted = spec(Distribution::Ubuntu);
+    wanted
+        .policy
+        .push_str("  hp-test:\n    hostPath:\n      - prefix: /var/lib/skate-test\n");
+    // The appended mapping belongs at the end of namespaces, after the shipped skate entry.
+    wanted.validate().unwrap();
+
+    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    assert!(
+        with(&results, Outcome::Changed)
+            .iter()
+            .any(|r| r.detail.contains("/etc/skate/policy.yaml")),
+        "{results:?}"
+    );
+    let installed = fs::read_to_string(root.path().join("etc/skate/policy.yaml")).unwrap();
+    let parsed = crate::admission::Policy::parse(&installed, "test").unwrap();
+    assert_eq!(
+        parsed.namespaces["hp-test"].host_path[0].prefix,
+        "/var/lib/skate-test"
+    );
 }
 
 #[tokio::test]

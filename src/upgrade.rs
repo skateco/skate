@@ -175,6 +175,7 @@ mod tests {
     fn cluster() -> Cluster {
         Cluster {
             name: "c".into(),
+            policy: None,
             nodes: vec![
                 Node {
                     name: "node-1".into(),
