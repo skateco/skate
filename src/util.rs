@@ -348,7 +348,7 @@ pub fn apply_play(
         args.push("--network=skate")
     }
 
-    let (program, args) = play_command(&args, Path::new("/run/systemd/system").exists());
+    let (program, args) = play_command(&args, execer.under_systemd());
     let result = execer.exec(program, &args, None)?;
 
     if !result.is_empty() {

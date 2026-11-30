@@ -17,6 +17,12 @@ pub trait ShellExec {
         args: &[&str],
         stdin: Option<String>,
     ) -> Result<(), Box<dyn Error>>;
+
+    /// Whether systemd is the init system (sd_booted(3)). Fakes default to false so
+    /// tests don't depend on the machine they run on.
+    fn under_systemd(&self) -> bool {
+        false
+    }
 }
 
 /// systemd sets this in every service it starts. Podman reads it as "I am the main
@@ -39,6 +45,10 @@ pub fn command(program: &str) -> process::Command {
 pub struct RealExec {}
 
 impl ShellExec for RealExec {
+    fn under_systemd(&self) -> bool {
+        std::path::Path::new("/run/systemd/system").exists()
+    }
+
     fn exec(
         &self,
         command: &str,
