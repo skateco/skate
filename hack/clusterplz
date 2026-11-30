@@ -15,6 +15,7 @@ DRIVER=${DRIVER:-multipass}
 DISTRO=${DISTRO:-ubuntu}
 LIMA_BIN=${LIMA_BIN:-limactl}
 SKATEADMIN_PASSWORD=${SKATEADMIN_PASSWORD:-skate-test}
+# SKATEADMIN_PASSWORD defaults to the throwaway test value "skate-test"; set it for any non-disposable nodes.
 
 while [[ $# -gt 0 ]]; do
     case $1 in
