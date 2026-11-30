@@ -1,3 +1,4 @@
+use crate::admission::Policy;
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use crate::util::apply_play;
@@ -14,8 +15,8 @@ impl PodController {
         PodController { execer }
     }
 
-    pub fn apply(&self, pod: &Pod) -> Result<(), Box<dyn Error>> {
-        apply_play(&self.execer, &SupportedResources::Pod(pod.clone()))
+    pub fn apply(&self, pod: &Pod, policy: &Policy) -> Result<(), Box<dyn Error>> {
+        apply_play(&self.execer, policy, &SupportedResources::Pod(pod.clone()))
     }
 
     pub fn delete(&self, pod: &Pod, grace_period: Option<usize>) -> Result<(), Box<dyn Error>> {

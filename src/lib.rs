@@ -1,3 +1,4 @@
+mod admission;
 mod apply;
 mod config;
 mod create;

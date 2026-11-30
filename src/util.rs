@@ -1,5 +1,6 @@
 pub(crate) mod linux;
 
+use crate::admission::{Policy, admit_resource};
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use anyhow::anyhow;
@@ -298,10 +299,15 @@ fn write_manifest_to_file(manifest: &str) -> Result<String, Box<dyn Error>> {
     Ok(file_path)
 }
 
+/// Plays `object` with `podman play kube`. Admission runs first, so a rejected pod never
+/// reaches podman.
 pub fn apply_play(
     execer: &Box<dyn ShellExec>,
+    policy: &Policy,
     object: &SupportedResources,
 ) -> Result<(), Box<dyn Error>> {
+    admit_resource(policy, object)?;
+
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
 
     let mut args = vec!["play", "kube", &file_path, "--start"];

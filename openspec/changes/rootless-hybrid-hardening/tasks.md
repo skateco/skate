@@ -16,11 +16,11 @@
 
 ## 3. Admission gate and policy (L1)
 
-- [ ] 3.1 Define the policy file format (version, defaults, per-namespace grants including hostPath prefixes with readOnly) and a loader that rejects unknown keys. Verified by: unit tests for valid, invalid and missing policy files.
-- [ ] 3.2 Implement default-deny classification over the field table in design.md D2, covering pod and container security contexts, volume types and the `io.podman.annotations.*` ban. Verified by: one unit test per field in the table, plus an unknown-field test.
-- [ ] 3.3 Implement grant matching, including hostPath canonicalisation (`..` and symlinks) and readOnly enforcement. Error messages name the namespace, the missing grants and the policy path. Verified by: unit tests for traversal, symlink, read-only and cross-namespace cases.
-- [ ] 3.4 Wire admission into every pod start path: `apply_play` (pods, deployments, daemonsets) and CronJob job creation. Verified by: tests show a rejected pod never reaches the podman exec mock on either path.
-- [ ] 3.5 Ship a default policy that grants the `skate` namespace exactly what ingress and coredns need. Verified by: a test admits manifests/ingress.yaml and manifests/coredns.yaml under the default policy and rejects them in any other namespace.
+- [x] 3.1 Define the policy file format (version, defaults, per-namespace grants including hostPath prefixes with readOnly) and a loader that rejects unknown keys. Verified by: unit tests for valid, invalid and missing policy files.
+- [x] 3.2 Implement default-deny classification over the field table in design.md D2, covering pod and container security contexts, volume types and the `io.podman.annotations.*` ban. Verified by: one unit test per field in the table, plus an unknown-field test.
+- [x] 3.3 Implement grant matching, including hostPath canonicalisation (`..` and symlinks) and readOnly enforcement. Error messages name the namespace, the missing grants and the policy path. Verified by: unit tests for traversal, symlink, read-only and cross-namespace cases.
+- [x] 3.4 Wire admission into every pod start path: `apply_play` (pods, deployments, daemonsets) and CronJob job creation. Verified by: tests show a rejected pod never reaches the podman exec mock on either path.
+- [x] 3.5 Ship a default policy that grants the `skate` namespace exactly what ingress and coredns need. Verified by: a test admits manifests/ingress.yaml and manifests/coredns.yaml under the default policy and rejects them in any other namespace.
 
 ## 4. User-namespace isolation (L1)
 

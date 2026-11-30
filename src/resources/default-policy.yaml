@@ -1,0 +1,16 @@
+# Default skate node admission policy.
+#
+# Grants the `skate` namespace exactly what manifests/ingress.yaml and
+# manifests/coredns.yaml need. Every other namespace gets `defaults`, which grant
+# no host privileges.
+version: 1
+defaults: {}
+namespaces:
+  skate:
+    # both daemonsets run with hostNetwork: true
+    hostNetwork: true
+    hostPath:
+      # coredns: reads and writes the addnhosts file
+      - prefix: /var/lib/skate/dns
+      # nginx-ingress: config, plus letsencrypt_storage below it
+      - prefix: /var/lib/skate/ingress

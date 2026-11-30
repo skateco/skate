@@ -1,13 +1,14 @@
+use crate::admission::{Policy, admit_pod, admit_resource, cronjob_pod};
 use crate::cron::cron_to_systemd;
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
 use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::get_resource;
+use crate::supported_resources::SupportedResources;
 use crate::template;
 use crate::util::{NamespacedName, SkateLabels, get_skate_label_value, metadata_name};
 use anyhow::anyhow;
 use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::error::Error;
@@ -25,9 +26,9 @@ impl CronjobController {
         CronjobController { db, execer }
     }
 
-    pub async fn apply(&self, cron_job: &CronJob) -> Result<(), Box<dyn Error>> {
-        // let cron_job_string = serde_yaml::to_string(cron_job)
-        //     .map_err(|e| anyhow!(e).context("failed to serialize manifest to yaml"))?;
+    pub async fn apply(&self, cron_job: &CronJob, policy: &Policy) -> Result<(), Box<dyn Error>> {
+        // admit the job's pod before storing anything or writing units
+        admit_resource(policy, &SupportedResources::CronJob(cron_job.clone()))?;
 
         let ns_name = metadata_name(cron_job);
 
@@ -51,7 +52,8 @@ impl CronjobController {
 
         let systemd_timer_schedule = cron_to_systemd(&spec.schedule, &timezone)?;
 
-        self.run(&ns_name.name, &ns_name.namespace, true).await?;
+        self.run(&ns_name.name, &ns_name.namespace, true, policy)
+            .await?;
 
         let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
 
@@ -142,7 +144,15 @@ impl CronjobController {
         Ok(())
     }
 
-    pub async fn run(&self, name: &str, ns: &str, wait: bool) -> Result<(), SkateError> {
+    /// Runs a job from the stored cronjob. The pod is admitted again here, since the policy
+    /// may have changed since the cronjob was applied.
+    pub async fn run(
+        &self,
+        name: &str,
+        ns: &str,
+        wait: bool,
+        policy: &Policy,
+    ) -> Result<(), SkateError> {
         let resource = get_resource(&self.db, &resource::ResourceType::CronJob, name, ns).await?;
         if resource.is_none() {
             return Err(anyhow!("failed to find cronjob").into());
@@ -154,15 +164,15 @@ impl CronjobController {
 
         let pod_template_spec = spec.job_template.spec.unwrap_or_default().template;
 
-        let mut pod = Pod {
-            spec: pod_template_spec.spec,
-            metadata: cronjob.metadata.clone(),
-            ..Default::default()
-        };
-
-        pod.metadata.name = Some(format!("crn-{}.{}", name, ns));
-        let mut_spec = pod.spec.as_mut().unwrap();
-        mut_spec.restart_policy = Some("Never".to_string());
+        let pod = cronjob_pod(
+            &cronjob.metadata,
+            &pod_template_spec,
+            &format!("crn-{}.{}", name, ns),
+        );
+        if pod.spec.is_none() {
+            return Err(anyhow!("cronjob has no pod spec").into());
+        }
+        admit_pod(policy, ns, &pod).map_err(|e| anyhow!(e))?;
 
         let pod_string = serde_yaml::to_string(&pod)
             .map_err(|e| anyhow!(e).context("failed to serialize manifest to string"))?;

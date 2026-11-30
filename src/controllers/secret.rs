@@ -1,3 +1,4 @@
+use crate::admission::Policy;
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use crate::util::{apply_play, metadata_name};
@@ -13,8 +14,12 @@ impl SecretController {
         SecretController { execer }
     }
 
-    pub fn apply(&self, secret: &Secret) -> Result<(), Box<dyn Error>> {
-        apply_play(&self.execer, &SupportedResources::Secret(secret.clone()))
+    pub fn apply(&self, secret: &Secret, policy: &Policy) -> Result<(), Box<dyn Error>> {
+        apply_play(
+            &self.execer,
+            policy,
+            &SupportedResources::Secret(secret.clone()),
+        )
     }
 
     pub fn delete(&self, secret: &Secret) -> Result<(), Box<dyn Error>> {

@@ -1,6 +1,8 @@
+use crate::admission::{Policy, admit_resource};
 use crate::controllers::pod::PodController;
 use crate::exec::ShellExec;
 use crate::skatelet::database::resource;
+use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, get_skate_label_value, metadata_name};
 use k8s_openapi::api::apps::v1::DaemonSet;
 use sqlx::SqlitePool;
@@ -21,7 +23,11 @@ impl DaemonSetController {
         }
     }
 
-    pub async fn apply(&self, ds: &DaemonSet) -> Result<(), Box<dyn Error>> {
+    /// Stores the daemonset. Its pod template is admitted first, so a template that
+    /// would be rejected when its pods start is rejected now instead.
+    pub async fn apply(&self, ds: &DaemonSet, policy: &Policy) -> Result<(), Box<dyn Error>> {
+        admit_resource(policy, &SupportedResources::DaemonSet(ds.clone()))?;
+
         let ns_name = metadata_name(ds);
         let hash = get_skate_label_value(&ds.metadata.labels, &SkateLabels::Hash)
             .unwrap_or("".to_string());

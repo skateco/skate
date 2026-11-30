@@ -1186,6 +1186,87 @@ mod tests {
     use std::cmp::max;
     use std::collections::BTreeMap;
 
+    fn fixed_up(yaml: &str) -> Vec<SupportedResources> {
+        serde_yaml::Deserializer::from_str(yaml)
+            .filter_map(|doc| {
+                let v = <serde_yaml::Value as serde::Deserialize>::deserialize(doc).unwrap();
+                if v.is_null() {
+                    return None;
+                }
+                Some(SupportedResources::try_from(&v).unwrap().fixup().unwrap())
+            })
+            .collect()
+    }
+
+    fn planned_pods(plan: ApplyPlan) -> Vec<SupportedResources> {
+        plan.actions
+            .into_values()
+            .flatten()
+            .filter(|op| op.operation == OpType::Create)
+            .map(|op| op.resource)
+            .filter(|r| matches!(r, SupportedResources::Pod(_)))
+            .collect()
+    }
+
+    // Pods the scheduler builds carry skate's own additions (skate.io/* and nodeselector/*
+    // labels, the io.skate annotation, nodeSelector, `.<namespace>` secret names). The
+    // node must admit them.
+    #[test]
+    fn scheduled_infra_pods_are_admitted_under_default_policy() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::embedded_default("/etc/skate/policy.yaml");
+        let other = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+        };
+        for yaml in [
+            include_str!("../manifests/ingress.yaml"),
+            include_str!("../manifests/coredns.yaml"),
+        ] {
+            for r in fixed_up(yaml) {
+                let SupportedResources::DaemonSet(ds) = r else {
+                    panic!("expected a daemonset")
+                };
+                let pods = planned_pods(DefaultScheduler::plan_daemonset(&state, &ds).unwrap());
+                assert_eq!(pods.len(), 2);
+                for pod in pods {
+                    let SupportedResources::Pod(p) = &pod else {
+                        unreachable!()
+                    };
+                    let labels = p.metadata.labels.clone().unwrap_or_default();
+                    assert!(labels.contains_key("nodeselector/skate.io/nodename"));
+                    admit_resource(&policy, &pod).unwrap();
+                    // the skate grant is what admits them
+                    assert!(admit_resource(&other, &pod).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_deployment_pods_are_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        for r in fixed_up(include_str!("../hack/test-deployment.yaml")) {
+            let SupportedResources::Deployment(d) = r else {
+                panic!("expected a deployment")
+            };
+            let pods = planned_pods(DefaultScheduler::plan_deployment(&state, &d).unwrap());
+            assert_eq!(pods.len(), 3);
+            for pod in pods {
+                admit_resource(&policy, &pod).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn identical_secret_is_unchanged_with_redacted_node_manifest() {
         let mut secret = Secret {

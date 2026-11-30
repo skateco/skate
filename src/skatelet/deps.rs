@@ -1,4 +1,5 @@
-use crate::deps::{With, WithDB};
+use crate::admission::{POLICY_PATH, Policy, load_node_policy};
+use crate::deps::{With, WithDB, WithPolicy};
 use crate::exec::{RealExec, ShellExec};
 use sqlx::SqlitePool;
 
@@ -9,6 +10,12 @@ pub struct SkateletDeps {
 impl WithDB for SkateletDeps {
     fn get_db(&self) -> SqlitePool {
         self.db.clone()
+    }
+}
+
+impl WithPolicy for SkateletDeps {
+    fn get_policy(&self) -> Result<Policy, anyhow::Error> {
+        load_node_policy(std::path::Path::new(POLICY_PATH))
     }
 }
 
