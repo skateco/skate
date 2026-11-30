@@ -11,6 +11,10 @@
 //! If sudo rejects it on a node, the user is told which node and asked again. It never
 //! goes into a command line, the environment, a file, a log or printed output.
 //!
+//! With the global `--sudo-password-stdin` flag the password is instead read once, at
+//! startup, as the first line of stdin (see [`read_stdin_password`]), and a rejected
+//! password is an error rather than a new prompt, since stdin can't be re-read.
+//!
 //! Provisioning, upgrades and peer changes stage files in the admin's home, then run one
 //! elevation that verifies and installs them and runs `skatelet admin setup`.
 
@@ -21,6 +25,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::io::Read;
+use std::sync::OnceLock;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -50,9 +56,91 @@ const STDIN_GUARD_MESSAGE: &str = "skate: sudo did not read the password";
 /// Password attempts per admin call before giving up.
 const MAX_PASSWORD_ATTEMPTS: usize = 3;
 
+/// The longest sudo password line accepted on stdin, in bytes.
+const MAX_STDIN_PASSWORD_LEN: usize = 4096;
+
 /// Asks the user for the sudo password.
 pub trait PasswordPrompt: Send + Sync {
     fn prompt(&self, message: &str) -> anyhow::Result<Zeroizing<String>>;
+
+    /// Whether a rejected password can be asked for again. When false, a password sudo
+    /// rejects fails the admin call.
+    fn can_retry(&self) -> bool {
+        true
+    }
+}
+
+/// The password read from stdin by `--sudo-password-stdin`, once per process.
+static STDIN_PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
+
+/// Reads the sudo password as the first line of `r`, one byte at a time so nothing past
+/// the line is consumed (eg a manifest for `skate apply -f -`). A trailing `\r` is
+/// dropped; a missing final newline is accepted.
+pub fn read_password_line<R: Read>(mut r: R) -> anyhow::Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(Vec::with_capacity(128));
+    let mut byte = Zeroizing::new([0u8; 1]);
+    let mut saw_newline = false;
+    loop {
+        let n = match r.read(&mut byte[..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => bail!("failed to read the sudo password from stdin: {}", e),
+        };
+        if n == 0 {
+            break;
+        }
+        if byte[0] == b'\n' {
+            saw_newline = true;
+            break;
+        }
+        if line.len() >= MAX_STDIN_PASSWORD_LEN {
+            bail!(
+                "the sudo password on stdin is longer than {} bytes",
+                MAX_STDIN_PASSWORD_LEN
+            );
+        }
+        line.push(byte[0]);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.is_empty() && !saw_newline {
+        bail!("--sudo-password-stdin: no sudo password on stdin");
+    }
+    let password = std::str::from_utf8(&line)
+        .map_err(|_| anyhow!("the sudo password on stdin is not valid UTF-8"))?;
+    Ok(Zeroizing::new(password.to_string()))
+}
+
+/// Reads the sudo password from stdin for this process (`--sudo-password-stdin`). Call
+/// once, before anything else reads stdin; later admin sessions use it instead of
+/// prompting.
+pub fn read_stdin_password() -> anyhow::Result<()> {
+    if STDIN_PASSWORD.get().is_some() {
+        return Ok(());
+    }
+    // unbuffered: std's Stdin would buffer, and keep a copy of, more than the line
+    use std::os::fd::AsFd;
+    let fd = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| anyhow!("failed to open stdin: {}", e))?;
+    let password = read_password_line(std::fs::File::from(fd))?;
+    let _ = STDIN_PASSWORD.set(password);
+    Ok(())
+}
+
+/// A password supplied up front (`--sudo-password-stdin`): never re-prompted.
+pub struct SuppliedPassword(Zeroizing<String>);
+
+impl PasswordPrompt for SuppliedPassword {
+    fn prompt(&self, _message: &str) -> anyhow::Result<Zeroizing<String>> {
+        Ok(self.0.clone())
+    }
+
+    fn can_retry(&self) -> bool {
+        false
+    }
 }
 
 /// Prompts on the local terminal, without echo. Fails without a terminal, so admin
@@ -81,14 +169,35 @@ pub struct AdminSession {
 
 impl Default for AdminSession {
     fn default() -> Self {
-        Self::interactive()
+        Self::for_cli()
     }
 }
 
 impl AdminSession {
+    /// The session for a CLI command: the password from stdin if `--sudo-password-stdin`
+    /// read one, otherwise prompted on the terminal.
+    pub fn for_cli() -> Self {
+        Self::with_password(STDIN_PASSWORD.get().cloned())
+    }
+
+    /// Uses `password` if given, without re-prompting; otherwise prompts on the
+    /// terminal.
+    pub fn with_password(password: Option<Zeroizing<String>>) -> Self {
+        match password {
+            Some(p) => Self::with_prompt(Box::new(SuppliedPassword(p))),
+            None => Self::interactive(),
+        }
+    }
+
     /// Prompts on the terminal when a password is first needed.
     pub fn interactive() -> Self {
         Self::with_prompt(Box::new(TerminalPrompt))
+    }
+
+    /// Whether a password sudo rejects is asked for again.
+    #[cfg(test)]
+    pub fn reprompts(&self) -> bool {
+        self.prompt.can_retry()
     }
 
     pub fn with_prompt(prompt: Box<dyn PasswordPrompt>) -> Self {
@@ -285,6 +394,13 @@ impl ClusterAdmin<'_> {
                 .await
                 .map_err(|e| anyhow!("{}: {:#}", node_name, e))?;
             if out.exit_status == Some(1) && sudo_wrong_password(&out.stderr) {
+                if !self.session.prompt.can_retry() {
+                    return Err(anyhow!(
+                        "{}: sudo rejected the password given with --sudo-password-stdin; nothing on the node was changed",
+                        node_name
+                    )
+                    .into());
+                }
                 eprintln!(
                     "{}: sudo rejected the password; nothing on the node was changed",
                     node_name
@@ -1385,6 +1501,81 @@ mod tests {
         assert_eq!(n1_calls[1].stdin, line(PASSWORD));
         // n2 reuses the corrected password without asking
         assert_eq!(n2.inner.calls()[0].stdin, line(PASSWORD));
+    }
+
+    #[test]
+    fn stdin_password_is_the_first_line_of_the_reader() {
+        let mut r = std::io::Cursor::new(format!("{PASSWORD}\n{MANIFEST}").into_bytes());
+        let pw = read_password_line(&mut r).unwrap();
+        assert_eq!(pw.as_str(), PASSWORD);
+        // the rest is left for the command
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, MANIFEST);
+
+        for (input, want) in [
+            ("pw\r\n", "pw"),
+            ("pw", "pw"),
+            ("\n", ""),
+            ("pw\nsecond\n", "pw"),
+        ] {
+            let pw = read_password_line(input.as_bytes()).unwrap();
+            assert_eq!(pw.as_str(), want, "{input:?}");
+        }
+        let err = read_password_line(&b""[..]).unwrap_err().to_string();
+        assert!(err.contains("no sudo password on stdin"), "{err}");
+        let long = "x".repeat(MAX_STDIN_PASSWORD_LEN + 1);
+        assert!(read_password_line(long.as_bytes()).is_err());
+        assert!(read_password_line(&b"\xff\xfe\n"[..]).is_err());
+    }
+
+    #[tokio::test]
+    async fn supplied_password_is_sent_on_stdin_without_prompting() {
+        let pw = read_password_line(format!("{PASSWORD}\n").as_bytes()).unwrap();
+        let session = AdminSession::with_password(Some(pw));
+        assert!(!session.reprompts());
+        let t = Recording::with(vec![ok(""), ok("applied\n")]);
+        admin_apply(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap();
+        assert_password_only_first_on_stdin(&t, PASSWORD);
+    }
+
+    #[tokio::test]
+    async fn supplied_password_rejected_by_sudo_fails_without_retrying() {
+        let session = AdminSession::with_password(Some(Zeroizing::new("bad-pw".to_string())));
+        let t = scripted(vec![sudo_rejects_password()]);
+        let err = admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n1: sudo rejected the password given with --sudo-password-stdin"),
+            "{err}"
+        );
+        assert!(err.contains("nothing on the node was changed"), "{err}");
+        assert!(!err.contains("bad-pw"), "{err}");
+        let calls = t.inner.calls();
+        // one elevation, then the unstage: no second attempt
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.command.starts_with("sudo"))
+                .count(),
+            1
+        );
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[5].command, format!("rm -rf -- {STAGE_DIR}"));
+    }
+
+    #[test]
+    fn without_a_supplied_password_the_session_prompts_interactively() {
+        let session = AdminSession::with_password(None);
+        assert!(session.reprompts());
+        assert!(AdminSession::interactive().reprompts());
+        // and the scripted (interactive-style) prompt is asked again after a rejection,
+        // see `admin_provision_wrong_password_is_reported_and_reprompted`
+        assert!(ScriptedPrompt::new(&[]).session().reprompts());
     }
 
     #[tokio::test]

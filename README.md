@@ -254,6 +254,33 @@ deploy-path operation ever runs caller-controlled code as the deploy UID.** The
 `skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
 jobs there.
 
+## The sudo password
+
+Admin operations (`create node`, `upgrade node`, `apply`/`delete` in the `skate`
+namespace, `rollout`, `cluster reschedule`) elevate with `sudo -k -S` on the admin
+account, so it needs a sudo password; `NOPASSWD` sudo is refused. By default Skate
+prompts for it on the terminal once per command and asks again if sudo rejects it.
+
+For automation, the global `--sudo-password-stdin` flag reads the password instead as
+the first line of stdin:
+
+```shell
+printf '%s\n' "$PW" | skate create node --sudo-password-stdin --name node-1 ...
+```
+
+Stdin is read once, when the command starts, and anything after the first line is left
+for the command, so `skate apply -f -` takes the password line followed by the
+manifests. A password sudo rejects is an error, not a new prompt. Don't pass the
+password on the command line or in the environment.
+
+`sind create` does this for its nodes. It configures the `sind` cluster with
+`admin_user: skate`, `default_user: skate-deploy`, and `admin_key` and `default_key` both set
+to `--ssh-private-key`
+(the deploy key comes from its `.pub`), and pipes the sudo password to
+`skate create node --sudo-password-stdin`. The password is the first line of
+`--sudo-password-file`, or by default `skate-test`, the test-only password the sind
+images set.
+
 ## Test clusters
 
 For Linux builds on an Apple Silicon Mac, run `make linux-build`. This builds

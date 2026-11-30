@@ -76,7 +76,7 @@ impl<D: UpgradeDeps> Upgrade<D> {
         // The same elevation as provisioning: the staged binary is verified against its
         // checksum before it is installed, then setup converges the node to its
         // regenerated spec, which is a no-op if nothing else changed.
-        let session = AdminSession::interactive();
+        let session = AdminSession::for_cli();
         converge_node(
             conn.as_ref(),
             session.cluster(&cluster.name),
@@ -117,20 +117,58 @@ pub(crate) async fn skatelet_binary(
     }
     let (version, url) = skatelet_release_url(platform).await?;
     println!("downloading skatelet version {} from {}", version, url);
-    let archive = reqwest::get(&url)
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    Ok(skatelet_from_archive(&archive)?)
+    let archive = download_release_archive(&url).await?;
+    Ok(skatelet_from_archive(&archive).map_err(|e| anyhow!("{}: {:#}", url, e))?)
 }
 
-/// Extracts `skatelet` from a release `.tar.gz`.
+/// Downloads a release archive. A non-success status, or an HTML page where an archive
+/// was expected, is an error naming the URL and the status.
+async fn download_release_archive(url: &str) -> anyhow::Result<Vec<u8>> {
+    let resp = reqwest::get(url)
+        .await
+        .map_err(|e| anyhow!("failed to download {}: {}", url, e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("failed to download {}: HTTP {}", url, status);
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    if content_type.starts_with("text/html") {
+        bail!(
+            "failed to download {}: HTTP {} returned an HTML page ({}), not a release archive",
+            url,
+            status,
+            content_type
+        );
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| anyhow!("failed to download {}: HTTP {}: {}", url, status, e))?;
+    Ok(body.to_vec())
+}
+
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Extracts `skatelet` from a release archive: a tar, gzipped or not. Releases are
+/// named `.tar.gz` but have been plain tars (`tar -cvf`).
 fn skatelet_from_archive(archive: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let limit = MAX_SKATELET_SIZE + 64 * 1024;
     let mut tar = vec![];
-    flate2::read::GzDecoder::new(archive)
-        .take(MAX_SKATELET_SIZE + 64 * 1024)
-        .read_to_end(&mut tar)?;
+    if archive.starts_with(&GZIP_MAGIC) {
+        flate2::read::GzDecoder::new(archive)
+            .take(limit)
+            .read_to_end(&mut tar)
+            .map_err(|e| anyhow!("invalid release archive: {}", e))?;
+    } else if archive.len() >= 512 && &archive[257..262] == b"ustar" {
+        tar.extend_from_slice(&archive[..archive.len().min(limit as usize)]);
+    } else {
+        bail!("invalid release archive: neither a tar nor a gzipped tar");
+    }
     let mut rest = &tar[..];
     // ustar: 512-byte headers, each followed by its data padded to 512 bytes
     while rest.len() >= 512 {
@@ -329,5 +367,65 @@ mod tests {
         let archive = tar_gz(&[("skatelet-other", b"x")]);
         assert!(skatelet_from_archive(&archive).is_err());
         assert!(skatelet_from_archive(b"not gzip").is_err());
+    }
+
+    /// Releases are built with `tar -cvf`, so the `.tar.gz` asset is a plain tar.
+    #[test]
+    fn skatelet_is_extracted_from_uncompressed_release_tar() {
+        let archive = tar_gz(&[("skatelet", b"\x7fELF binary")]);
+        let mut tar = vec![];
+        flate2::read::GzDecoder::new(&archive[..])
+            .read_to_end(&mut tar)
+            .unwrap();
+        assert_eq!(skatelet_from_archive(&tar).unwrap(), b"\x7fELF binary");
+        let err = skatelet_from_archive(b"<!DOCTYPE html><html>Not Found</html>")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("neither a tar nor a gzipped tar"), "{err}");
+    }
+
+    /// Serves one HTTP response on a local port and returns its URL.
+    async fn serve_once(response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        format!("http://{addr}/skatelet-x86_64-unknown-linux-gnu.tar.gz")
+    }
+
+    #[tokio::test]
+    async fn download_error_names_the_url_and_status() {
+        let url = serve_once(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
+        )
+        .await;
+        let err = download_release_archive(&url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&url), "{err}");
+        assert!(err.contains("404"), "{err}");
+        assert!(!err.contains("gzip"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_of_an_html_page_is_an_error() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>",
+        )
+        .await;
+        let err = download_release_archive(&url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&url), "{err}");
+        assert!(err.contains("200"), "{err}");
+        assert!(err.contains("HTML page"), "{err}");
     }
 }

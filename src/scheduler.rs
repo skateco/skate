@@ -204,10 +204,10 @@ pub(crate) async fn remove_on_node(
 }
 
 impl DefaultScheduler {
-    /// A scheduler with its own admin session, prompting on the terminal if an admin-path
-    /// resource is scheduled.
+    /// A scheduler with its own admin session, which asks for the sudo password (see
+    /// `AdminSession::for_cli`) if an admin-path resource is scheduled.
     pub fn new() -> Self {
-        Self::with_admin_session(Arc::new(AdminSession::interactive()))
+        Self::with_admin_session(Arc::new(AdminSession::for_cli()))
     }
 
     /// A scheduler sharing `admin` with the rest of the command, so the sudo password is

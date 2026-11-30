@@ -138,7 +138,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     config.persist(Some(args.config.skateconfig.clone()))?;
 
     let binary = skatelet_binary(&info.platform, args.skatelet_binary.as_deref()).await?;
-    let session = Arc::new(AdminSession::interactive());
+    let session = Arc::new(AdminSession::for_cli());
     let admin = session.cluster(&cluster.name);
     conn.admin_provision(admin, Some(&binary), &spec_json)
         .await?;

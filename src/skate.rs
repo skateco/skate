@@ -40,6 +40,12 @@ struct Cli {
         long_help = "Increase verbosity. Use multiple times, up to a max of -vvv for more verbosity. Levels are 'info', 'debug', and 'trace'. Default is 'off'.",
     )]
     verbose: u8,
+    #[arg(
+        long,
+        global = true,
+        long_help = "Read the sudo password for admin operations as the first line of stdin, instead of prompting on a terminal. Stdin is read once, at startup; anything after the first line is left for the command (eg `apply -f -`). A password sudo rejects is an error, not a new prompt."
+    )]
+    sudo_password_stdin: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,6 +128,10 @@ impl AllDeps for SkateDeps {}
 
 async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateError> {
     config::ensure_config();
+
+    if args.sudo_password_stdin {
+        crate::admin_session::read_stdin_password()?;
+    }
 
     match args.command {
         Commands::Create(args) => {
@@ -320,6 +330,7 @@ mod tests {
             deps,
             Cli {
                 verbose: 0,
+                sudo_password_stdin: false,
                 command: Refresh(RefreshArgs {
                     json: false,
                     config: ConfigFileArgs {
@@ -330,6 +341,43 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn sudo_password_stdin_is_an_opt_in_on_every_admin_command() {
+        use clap::Parser;
+        let commands: [&[&str]; 7] = [
+            &[
+                "create",
+                "node",
+                "--name",
+                "n",
+                "--host",
+                "h",
+                "--subnet-cidr",
+                "20.1.0.0/16",
+            ],
+            &["upgrade", "node", "n"],
+            &["apply", "-f", "x.yaml"],
+            &["delete", "deployment", "d", "--namespace", "skate"],
+            &["rollout", "restart", "deployment/d"],
+            &["cluster", "reschedule"],
+            &["refresh"],
+        ];
+        for argv in commands {
+            let without = Cli::try_parse_from([&["skate"], argv].concat());
+            let without = without.unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(!without.sudo_password_stdin, "{argv:?}");
+            let with = Cli::try_parse_from([&["skate"], argv, &["--sudo-password-stdin"]].concat())
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(with.sudo_password_stdin, "{argv:?}");
+            // it takes no value: the password never goes on the command line
+            assert!(
+                Cli::try_parse_from([&["skate"], argv, &["--sudo-password-stdin=pw"]].concat())
+                    .is_err(),
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]

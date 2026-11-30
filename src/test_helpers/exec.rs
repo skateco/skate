@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub struct RecordingExec {
     calls: Arc<Mutex<Vec<String>>>,
+    stdins: Arc<Mutex<Vec<Option<String>>>>,
     responses: Arc<Mutex<VecDeque<String>>>,
     failing: Arc<Mutex<Vec<String>>>,
 }
@@ -20,9 +21,15 @@ impl RecordingExec {
     pub fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+
+    /// The stdin given to each `exec_stdout` call, in order.
+    pub fn stdins(&self) -> Vec<Option<String>> {
+        self.stdins.lock().unwrap().clone()
+    }
     pub fn with_responses(responses: &[&str]) -> Self {
         Self {
             calls: Arc::default(),
+            stdins: Arc::default(),
             responses: Arc::new(Mutex::new(
                 responses.iter().map(|s| s.to_string()).collect(),
             )),
@@ -75,9 +82,10 @@ impl ShellExec for RecordingExec {
         &self,
         command: &str,
         args: &[&str],
-        _stdin: Option<String>,
+        stdin: Option<String>,
     ) -> Result<(), Box<dyn Error>> {
         self.record(command, args);
+        self.stdins.lock().unwrap().push(stdin);
         Ok(())
     }
 }

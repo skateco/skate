@@ -118,7 +118,8 @@ impl RealExec {
                 .take()
                 .ok_or_else(|| anyhow!("Failed to open stdin"))?;
 
-            let input = input.into_bytes();
+            // may carry a secret (eg a sudo password): zeroised once written
+            let input = zeroize::Zeroizing::new(input.into_bytes());
 
             child_stdin
                 .write_all(&input)
