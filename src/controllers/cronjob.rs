@@ -172,14 +172,22 @@ impl CronjobController {
         if pod.spec.is_none() {
             return Err(anyhow!("cronjob has no pod spec").into());
         }
-        admit_pod(policy, ns, &pod).map_err(|e| anyhow!(e))?;
+        let userns = admit_pod(policy, ns, &pod).map_err(|e| anyhow!(e))?;
 
         let pod_string = serde_yaml::to_string(&pod)
             .map_err(|e| anyhow!(e).context("failed to serialize manifest to string"))?;
 
         // pod spec should be in VAR_PATH/cronjob/foo.bar/pod.yaml
 
-        let args = &["kube", "play", "--replace", "--network", "skate", "-"];
+        let args = &[
+            "kube",
+            "play",
+            "--replace",
+            userns.podman_arg(),
+            "--network",
+            "skate",
+            "-",
+        ];
         let args = if wait {
             [args.to_vec(), vec!["-w"]].concat()
         } else {
@@ -228,6 +236,8 @@ fn render_cron_timer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::deps::test_db;
+    use crate::test_helpers::exec::RecordingExec;
     use crate::test_helpers::unit_file::assert_no_injected_directives;
 
     const HOSTILE: &str = "x\nExecStartPre=/bin/sh -c 'id' %n $HOME ; rm -rf /\\";
@@ -279,6 +289,80 @@ mod tests {
             out.lines().filter(|l| l.starts_with("OnCalendar=")).count() == 1,
             "{}",
             out
+        );
+    }
+
+    const POLICY: &str = "/etc/skate/policy.yaml";
+
+    /// Stores cronjob `backup` in namespace `web` with `spec` (YAML) appended to its pod
+    /// spec, runs it and returns the podman call.
+    async fn run_job(policy: &Policy, spec: &str) -> Result<String, SkateError> {
+        let cronjob: CronJob = serde_yaml::from_str(&format!(
+            r#"
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+  namespace: web
+spec:
+  schedule: "0 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: backup
+            image: busybox
+{}
+"#,
+            spec
+        ))
+        .unwrap();
+        let db = test_db().await;
+        resource::upsert_resource(
+            &db,
+            &resource::Resource {
+                name: "backup".to_string(),
+                namespace: "web".to_string(),
+                resource_type: resource::ResourceType::CronJob,
+                manifest: serde_json::to_value(&cronjob).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let exec = RecordingExec::default();
+        let controller = CronjobController::new(db, Box::new(exec.clone()));
+        controller.run("backup", "web", true, policy).await?;
+        let calls = exec.podman_calls();
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        Ok(calls[0].clone())
+    }
+
+    #[tokio::test]
+    async fn cronjob_run_plays_with_userns_auto() {
+        let call = run_job(&Policy::defaults_only(POLICY), "").await.unwrap();
+        assert_eq!(
+            call,
+            "podman kube play --replace --userns=auto --network skate - -w"
+        );
+    }
+
+    #[tokio::test]
+    async fn granted_cronjob_run_plays_with_userns_host() {
+        let policy = Policy::parse(
+            "version: 1\nnamespaces:\n  web:\n    hostPID: true\n",
+            POLICY,
+        )
+        .unwrap();
+        let call = run_job(&policy, "          hostPID: true").await.unwrap();
+        assert!(call.contains(" --userns=host "), "{}", call);
+        // the same job without the grant never reaches podman
+        assert!(
+            run_job(&Policy::defaults_only(POLICY), "          hostPID: true")
+                .await
+                .is_err()
         );
     }
 }

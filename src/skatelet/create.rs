@@ -162,7 +162,7 @@ spec:
         let calls = deps.exec.podman_calls();
         assert_eq!(
             calls,
-            vec!["podman kube play --replace --network skate -".to_string()]
+            vec!["podman kube play --replace --userns=auto --network skate -".to_string()]
         );
     }
 }

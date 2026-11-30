@@ -165,6 +165,7 @@ async fn e2e_test() {
     test_cronjob().await.expect("failed to test cronjob");
     test_secret().await.expect("failed to test secret");
     test_ingress().await.expect("failed to test ingresses");
+    test_userns().await.expect("failed to test user namespaces");
     test_delete_namespace()
         .await
         .expect("failed to delete namspace");
@@ -509,6 +510,66 @@ async fn test_ingress() -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+/// Parses the `uid=` and `uid_map=` lines the test-userns pod writes. Returns the
+/// container UID and the host UID container UID 0 maps to.
+fn parse_userns_output(logs: &str) -> Result<(u32, u64), anyhow::Error> {
+    let field = |key: &str| {
+        logs.lines()
+            .find_map(|l| l.split_once(key).map(|(_, v)| v.trim().to_string()))
+            .ok_or_else(|| anyhow!("no {} line in logs: {}", key, logs))
+    };
+    let uid = field("uid=")?.parse::<u32>()?;
+    let map = field("uid_map=")?;
+    let map: Vec<u64> = map
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    match map.as_slice() {
+        [0, outside, _] => Ok((uid, *outside)),
+        _ => Err(anyhow!("unexpected uid_map {:?}", map)),
+    }
+}
+
+async fn test_userns() -> Result<(), anyhow::Error> {
+    let root = env::var("CARGO_MANIFEST_DIR")?;
+
+    skate_stdout(
+        "apply",
+        &["-f", &format!("{root}/tests/manifests/test-userns.yaml")],
+    )
+    .await?;
+
+    let (uid, host_uid) = retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-userns", "daemonset/userns"]).await?;
+        println!("{}", stdout);
+        parse_userns_output(&stdout)
+    })
+    .await?;
+
+    // root inside the container...
+    assert_eq!(uid, 0);
+    // ...is an unprivileged host UID, above the regular user range (not the identity
+    // map `0 0 4294967295` of the host user namespace)
+    assert_ne!(host_uid, 0);
+    assert!(
+        host_uid >= 65536,
+        "container root maps to host UID {}",
+        host_uid
+    );
+
+    skate_stdout("delete", &["namespace", "test-userns"]).await?;
+    Ok(())
+}
+
+#[test]
+fn parses_userns_output() {
+    let logs = "2026-11-30T10:00:00Z userns-id uid=0\n2026-11-30T10:00:00Z userns-id uid_map=0 231072 1024\n";
+    assert_eq!(parse_userns_output(logs).unwrap(), (0, 231072));
+    let host = "uid=0\nuid_map=0 0 4294967295\n";
+    assert_eq!(parse_userns_output(host).unwrap(), (0, 0));
+    assert!(parse_userns_output("uid=0\n").is_err());
 }
 
 async fn test_delete_namespace() -> Result<(), anyhow::Error> {

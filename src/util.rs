@@ -300,17 +300,21 @@ fn write_manifest_to_file(manifest: &str) -> Result<String, Box<dyn Error>> {
 }
 
 /// Plays `object` with `podman play kube`. Admission runs first, so a rejected pod never
-/// reaches podman.
+/// reaches podman, and picks the pod's `--userns` mode (design.md D1). Objects that start
+/// no pod (eg a Secret) are played without `--userns`.
 pub fn apply_play(
     execer: &Box<dyn ShellExec>,
     policy: &Policy,
     object: &SupportedResources,
 ) -> Result<(), Box<dyn Error>> {
-    admit_resource(policy, object)?;
+    let userns = admit_resource(policy, object)?;
 
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
 
     let mut args = vec!["play", "kube", &file_path, "--start"];
+    if let Some(userns) = userns {
+        args.push(userns.podman_arg());
+    }
     if !object.host_network() {
         args.push("--network=skate")
     }
@@ -462,5 +466,155 @@ mod tests {
     fn test_skate_labels_serialize() {
         assert_eq!("skate.io/name", SkateLabels::Name.to_string());
         assert_eq!("skate.io/daemonset", SkateLabels::Daemonset.to_string());
+    }
+
+    mod apply_play {
+        use crate::admission::Policy;
+        use crate::exec::ShellExec;
+        use crate::supported_resources::SupportedResources;
+        use crate::test_helpers::exec::RecordingExec;
+        use crate::util::apply_play;
+        use k8s_openapi::api::core::v1::{Pod, Secret};
+
+        const POLICY: &str = "/etc/skate/policy.yaml";
+
+        /// A pod in namespace `web`, `spec` (YAML) appended to its spec.
+        fn pod(spec: &str) -> SupportedResources {
+            let yaml = format!(
+                r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app.web
+  namespace: web
+  labels:
+    skate.io/name: app
+    skate.io/namespace: web
+spec:
+  containers:
+  - name: app
+    image: busybox
+{}
+"#,
+                spec
+            );
+            SupportedResources::Pod(serde_yaml::from_str::<Pod>(&yaml).unwrap())
+        }
+
+        fn host_path_pod(read_only: bool) -> SupportedResources {
+            pod(&format!(
+                r#"
+    volumeMounts:
+    - {{name: data, mountPath: /data, readOnly: {}}}
+  volumes:
+  - {{name: data, hostPath: {{path: /var/lib/skate-test/data}}}}
+"#,
+                read_only
+            ))
+        }
+
+        fn web_policy(grant: &str) -> Policy {
+            Policy::parse(
+                &format!("version: 1\nnamespaces:\n  web:\n{}\n", grant),
+                POLICY,
+            )
+            .unwrap()
+        }
+
+        /// The single podman call apply_play made, without the generated manifest path.
+        fn play(policy: &Policy, object: &SupportedResources) -> Vec<String> {
+            let exec = RecordingExec::default();
+            let execer: Box<dyn ShellExec> = Box::new(exec.clone());
+            apply_play(&execer, policy, object).unwrap();
+            let calls = exec.podman_calls();
+            assert_eq!(calls.len(), 1, "{:?}", calls);
+            calls[0]
+                .split(' ')
+                .filter(|a| !a.starts_with("/tmp/skate-"))
+                .map(String::from)
+                .collect()
+        }
+
+        #[test]
+        fn ungranted_pod_plays_with_userns_auto() {
+            assert_eq!(
+                play(&Policy::defaults_only(POLICY), &pod("")),
+                [
+                    "podman",
+                    "play",
+                    "kube",
+                    "--start",
+                    "--userns=auto",
+                    "--network=skate"
+                ]
+            );
+        }
+
+        #[test]
+        fn read_only_host_path_grant_plays_with_userns_auto() {
+            let policy = web_policy(
+                "    hostPath:\n    - prefix: /var/lib/skate-test\n      readOnly: true",
+            );
+            let args = play(&policy, &host_path_pod(true));
+            assert!(args.contains(&"--userns=auto".to_string()), "{:?}", args);
+            assert!(!args.contains(&"--userns=host".to_string()), "{:?}", args);
+        }
+
+        #[test]
+        fn read_write_host_path_grant_plays_with_userns_host() {
+            let policy = web_policy("    hostPath:\n    - prefix: /var/lib/skate-test");
+            let args = play(&policy, &host_path_pod(false));
+            assert!(args.contains(&"--userns=host".to_string()), "{:?}", args);
+            assert!(!args.contains(&"--userns=auto".to_string()), "{:?}", args);
+            // a read-only mount under the same read-write grant keeps isolation
+            let args = play(&policy, &host_path_pod(true));
+            assert!(args.contains(&"--userns=auto".to_string()), "{:?}", args);
+        }
+
+        #[test]
+        fn host_network_grant_plays_with_userns_host() {
+            let policy = web_policy("    hostNetwork: true");
+            assert_eq!(
+                play(&policy, &pod("  hostNetwork: true")),
+                ["podman", "play", "kube", "--start", "--userns=host"]
+            );
+        }
+
+        #[test]
+        fn rejected_pod_is_never_played() {
+            let exec = RecordingExec::default();
+            let execer: Box<dyn ShellExec> = Box::new(exec.clone());
+            let r = apply_play(
+                &execer,
+                &Policy::defaults_only(POLICY),
+                &pod("  hostNetwork: true"),
+            );
+            assert!(r.is_err());
+            assert!(exec.podman_calls().is_empty());
+        }
+
+        #[test]
+        fn secret_plays_without_userns() {
+            let secret: Secret = serde_yaml::from_str(
+                r#"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: creds.web
+  namespace: web
+data:
+  password: aHVudGVyMg==
+"#,
+            )
+            .unwrap();
+            let args = play(
+                &Policy::defaults_only(POLICY),
+                &SupportedResources::Secret(secret),
+            );
+            assert_eq!(
+                args,
+                ["podman", "play", "kube", "--start", "--network=skate"]
+            );
+        }
     }
 }

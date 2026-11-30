@@ -7,6 +7,8 @@
 // 3. secrets.rs: Secret references must stay within the pod's namespace, and
 //    imagePullSecrets is rejected.
 // 4. here: subtract the namespace's grants; anything left over rejects the pod.
+// 5. here: pick the pod's user namespace mode (design.md D1) from the same
+//    classification, so the gate and the mode can't disagree.
 
 mod classify;
 mod fields;
@@ -61,6 +63,54 @@ impl Display for AdmissionError {
 
 impl std::error::Error for AdmissionError {}
 
+/// The user namespace a pod is played in, passed to `podman kube play` as `--userns`.
+/// See design.md D1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsernsMode {
+    /// A private user namespace: container root maps to an unprivileged host UID.
+    Auto,
+    /// The host user namespace: container root is host root.
+    Host,
+}
+
+impl UsernsMode {
+    pub fn podman_arg(&self) -> &'static str {
+        match self {
+            UsernsMode::Auto => "--userns=auto",
+            UsernsMode::Host => "--userns=host",
+        }
+    }
+
+    /// `Host` if the pod needs any host-identity privilege, else `Auto`. Only called on
+    /// an admitted pod, so every privilege in `needed` is granted.
+    ///
+    /// A read-only hostPath stays on `Auto`: a plain bind mount never changes host
+    /// ownership, and an unprivileged UID can still read world-readable files. A
+    /// read-write hostPath needs `Host` to write root-owned files. `hostUsers: true` is
+    /// an explicit request for the host user namespace.
+    fn for_privileges(needed: &[Privilege]) -> Self {
+        let host = needed.iter().any(|p| match p {
+            Privilege::Privileged
+            | Privilege::HostNetwork
+            | Privilege::HostPID
+            | Privilege::HostIPC
+            | Privilege::HostUsers => true,
+            Privilege::HostPath { writable, .. } => *writable,
+            Privilege::Capability(_)
+            | Privilege::Sysctl(_)
+            | Privilege::Seccomp(_)
+            | Privilege::AppArmor(_)
+            | Privilege::SELinuxOptions
+            | Privilege::UnmaskedProcMount => false,
+        });
+        if host {
+            UsernsMode::Host
+        } else {
+            UsernsMode::Auto
+        }
+    }
+}
+
 fn covered(grants: &Grants, p: &Privilege) -> bool {
     match p {
         Privilege::Privileged => grants.privileged,
@@ -93,8 +143,12 @@ fn covered(grants: &Grants, p: &Privilege) -> bool {
 }
 
 /// Admits `pod` as a pod of `namespace`. The pod's own namespace fields, if set, must
-/// match.
-pub fn admit_pod(policy: &Policy, namespace: &str, pod: &Pod) -> Result<(), AdmissionError> {
+/// match. Returns the user namespace mode the pod must be played with.
+pub fn admit_pod(
+    policy: &Policy,
+    namespace: &str,
+    pod: &Pod,
+) -> Result<UsernsMode, AdmissionError> {
     let mut violations = vec![];
 
     match serde_json::to_value(pod) {
@@ -130,12 +184,13 @@ pub fn admit_pod(policy: &Policy, namespace: &str, pod: &Pod) -> Result<(), Admi
     let grants = policy.grants_for(namespace);
     let missing: Vec<_> = classification
         .needed
-        .into_iter()
+        .iter()
         .filter(|p| !covered(grants, p))
+        .cloned()
         .collect();
 
     if missing.is_empty() && violations.is_empty() {
-        return Ok(());
+        return Ok(UsernsMode::for_privileges(&classification.needed));
     }
     Err(AdmissionError {
         pod: meta.name.clone().unwrap_or_default(),
@@ -174,14 +229,17 @@ pub fn cronjob_pod(metadata: &ObjectMeta, template: &PodTemplateSpec, name: &str
 }
 
 /// Admits every pod `resource` would start: the pod itself, or the pod template of a
-/// deployment, daemonset or cronjob. Other resources start no pods and always pass.
+/// deployment, daemonset or cronjob. Returns the user namespace mode of the pod it
+/// starts. Other resources start no pods, always pass and return `None`.
 /// Expects `validate_resource_names` to have passed.
 pub fn admit_resource(
     policy: &Policy,
     resource: &SupportedResources,
-) -> Result<(), AdmissionError> {
+) -> Result<Option<UsernsMode>, AdmissionError> {
     match resource {
-        SupportedResources::Pod(p) => admit_pod(policy, &p.metadata.namespaced_name().namespace, p),
+        SupportedResources::Pod(p) => {
+            admit_pod(policy, &p.metadata.namespaced_name().namespace, p).map(Some)
+        }
         SupportedResources::Deployment(d) => {
             let ns = d.metadata.namespaced_name();
             let template = d
@@ -189,7 +247,7 @@ pub fn admit_resource(
                 .as_ref()
                 .map(|s| s.template.clone())
                 .unwrap_or_default();
-            admit_pod(policy, &ns.namespace, &template_pod(&template, &ns.name))
+            admit_pod(policy, &ns.namespace, &template_pod(&template, &ns.name)).map(Some)
         }
         SupportedResources::DaemonSet(d) => {
             let ns = d.metadata.namespaced_name();
@@ -198,7 +256,7 @@ pub fn admit_resource(
                 .as_ref()
                 .map(|s| s.template.clone())
                 .unwrap_or_default();
-            admit_pod(policy, &ns.namespace, &template_pod(&template, &ns.name))
+            admit_pod(policy, &ns.namespace, &template_pod(&template, &ns.name)).map(Some)
         }
         SupportedResources::CronJob(c) => {
             let ns = c.metadata.namespaced_name();
@@ -216,12 +274,13 @@ pub fn admit_resource(
                 &ns.namespace,
                 &cronjob_pod(&c.metadata, &template, &pod_name),
             )
+            .map(Some)
         }
         SupportedResources::Ingress(_)
         | SupportedResources::Secret(_)
         | SupportedResources::Service(_)
         | SupportedResources::ClusterIssuer(_)
-        | SupportedResources::Namespace(_) => Ok(()),
+        | SupportedResources::Namespace(_) => Ok(None),
     }
 }
 

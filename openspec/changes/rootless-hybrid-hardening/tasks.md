@@ -25,11 +25,11 @@
 
 ## 4. User-namespace isolation (L1)
 
-- [ ] 4.1 Apply the mechanism chosen in 1.4: `userns=auto` by default, `userns=host` only for admitted pods with host-identity grants, on both pod start paths. Verified by: unit tests assert the podman arguments for granted and ungranted pods, including CronJob runs.
-- [ ] 4.2 Raise the podman version floor and check the kernel in node validation. Verified by: `validate_podman_version` tests reject versions below the new floor, with an error naming the installed and minimum versions.
-- [ ] 4.3 Add a non-overlapping subuid/subgid allocation for `containers` to node setup. Verified by: a unit test on the allocation function using existing `/etc/subuid` content.
+- [x] 4.1 Apply the mechanism chosen in 1.4: `userns=auto` by default, `userns=host` only for admitted pods with host-identity grants, on both pod start paths. Verified by: unit tests assert the podman arguments for granted and ungranted pods, including CronJob runs.
+- [x] 4.2 Raise the podman version floor and check the kernel in node validation. Verified by: `validate_podman_version` tests reject versions below the new floor, with an error naming the installed and minimum versions.
+- [x] 4.3 Add a non-overlapping subuid/subgid allocation for `containers` to node setup. Verified by: a unit test on the allocation function using existing `/etc/subuid` content.
 - [ ] 4.4 Extend the e2e test so a pod writes `id -u` from inside a container, and assert the host UID is non-zero and unprivileged. Verified by: the e2e test passes on a sind or clusterplz cluster.
-- [ ] 4.5 Document isolation, the default policy, how to add grants, and the breaking volume-ownership note in README.md (or the docs it links to). Verified by: the documented grant example is admitted by the gate test fixtures.
+- [x] 4.5 Document isolation, the default policy, how to add grants, and the breaking volume-ownership note in README.md (or the docs it links to). Verified by: the documented grant example is admitted by the gate test fixtures.
 
 ## 5. Secret redaction
 

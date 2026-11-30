@@ -76,6 +76,86 @@ For pods (which affects deployments, daemonsets and cronjobs), see [podman kube 
 For other resources, I'll add some documentation soon.
 Check [./hack/](./hack/) for examples of what's been tested.
 
+## Workload isolation
+
+Skate runs pods with rootful podman, but each pod gets its own user namespace by
+default (`podman kube play --userns=auto`). Root inside a container maps to an
+unprivileged host UID taken from the `containers` user's range in `/etc/subuid` and
+`/etc/subgid`, and no two pods share a range. `skate create node` creates the
+`containers` user and allocates that range (1,000,000 IDs, above every existing entry).
+
+### Host privileges need a grant
+
+Each node checks every pod against an admission policy before it starts it. A pod that
+asks for a host privilege its namespace isn't granted is rejected, and the error names
+the missing grant and the policy file.
+
+A pod runs in the host user namespace (`--userns=host`, container root is host root)
+only when it is admitted and asks for at least one of:
+
+- `securityContext.privileged: true` on any container
+- `hostNetwork`, `hostPID` or `hostIPC`
+- `hostUsers: true`
+- a `hostPath` mounted read-write (including `DirectoryOrCreate`/`FileOrCreate`)
+
+Everything else, including a pod whose only host privilege is a read-only `hostPath`,
+runs with `--userns=auto`. Capabilities, sysctls and seccomp/AppArmor/SELinux overrides
+need grants too, but don't by themselves give host identity. Skate never uses `:U` or
+idmapped mounts, so mounting a host path never changes the ownership of host files.
+
+### The policy
+
+The policy is `/etc/skate/policy.yaml` on each node, owned by root. If the file is
+missing, the node uses the built-in default
+([src/resources/default-policy.yaml](./src/resources/default-policy.yaml)): the `skate`
+namespace gets `hostNetwork` and the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
+host paths that coredns and the ingress need, and every other namespace gets nothing.
+
+To grant a namespace host privileges, write the whole policy (keep the `skate` entry) to
+`/etc/skate/policy.yaml` on every node. A namespace's entry replaces `defaults`; it
+isn't merged with it.
+
+<!-- policy-example: tested by src/admission/tests.rs -->
+```yaml
+version: 1
+defaults: {}
+namespaces:
+  skate:
+    hostNetwork: true
+    hostPath:
+      - prefix: /var/lib/skate/dns
+      - prefix: /var/lib/skate/ingress
+  # node-exporter style monitoring: reads /proc, keeps its own user namespace
+  monitoring:
+    hostPath:
+      - prefix: /proc
+        readOnly: true
+  # writes backups to the host, so runs as host root
+  backup:
+    hostPath:
+      - prefix: /srv/backups
+```
+
+Other grants: `privileged`, `hostPID`, `hostIPC`, `hostUsers`, `capabilities` (eg
+`[NET_ADMIN]`), `sysctls` (eg `[net.core.somaxconn]`), `seccompUnconfined`,
+`appArmorUnconfined`, `seLinuxOptions` and `unmaskedProcMount`. A `hostPath` grant
+covers every path under its `prefix`; with `readOnly: true` it covers read-only mounts
+only. Podman annotations (`io.podman.annotations.*` and similar) are always rejected.
+
+### Breaking change: existing data
+
+Under `--userns=auto`, container root can't write files owned by host root. Named
+volumes podman creates for a pod are owned by that pod's mapped UID and work, but data
+written by older skate versions, and root-owned host paths, isn't writable by isolated
+pods. Existing clusters must be recreated; there is no in-place migration.
+
+### Minimum versions
+
+Nodes need podman 4.9.3 or newer and Linux kernel 6.8 or newer (the tested Ubuntu 24.04
+baseline). `skate create node` checks the kernel and any installed podman before it
+changes anything on the node; a podman it installs itself is checked right after. Either
+check fails with the installed and minimum versions.
+
 
 ## Developing
 

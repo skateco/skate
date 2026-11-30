@@ -840,3 +840,134 @@ fn image_pull_secrets_rejected() {
     assert!(v.contains("podman kube play"), "{}", v);
     assert!(v.contains("on each node"), "{}", v);
 }
+
+#[test]
+fn userns_mode_follows_host_identity_privileges() {
+    let all = policy(
+        r#"
+version: 1
+namespaces:
+  web:
+    privileged: true
+    hostNetwork: true
+    hostPID: true
+    hostIPC: true
+    hostUsers: true
+    capabilities: [NET_ADMIN]
+    sysctls: [net.core.somaxconn]
+    seccompUnconfined: true
+    hostPath:
+    - prefix: /var/lib/skate-test
+"#,
+    );
+    let mode = |p: &Pod| admit_pod(&all, "web", p).unwrap();
+
+    // no host privileges: private userns, whatever the namespace's grants
+    assert_eq!(mode(&pod("")), UsernsMode::Auto);
+    assert_eq!(
+        admit_pod(&no_grants(), "web", &pod("")).unwrap(),
+        UsernsMode::Auto
+    );
+
+    for spec in [
+        "hostNetwork: true",
+        "hostPID: true",
+        "hostIPC: true",
+        "hostUsers: true",
+    ] {
+        assert_eq!(mode(&pod(spec)), UsernsMode::Host, "{}", spec);
+    }
+    assert_eq!(
+        mode(&with_container_sc("privileged: true")),
+        UsernsMode::Host
+    );
+    assert_eq!(
+        mode(&with_init_container_sc("privileged: true")),
+        UsernsMode::Host
+    );
+    assert_eq!(
+        mode(&host_path_pod("/var/lib/skate-test/data", false)),
+        UsernsMode::Host
+    );
+
+    // granted, but not host identity
+    assert_eq!(
+        mode(&host_path_pod("/var/lib/skate-test/data", true)),
+        UsernsMode::Auto
+    );
+    assert_eq!(
+        mode(&with_container_sc("capabilities: {add: [NET_ADMIN]}")),
+        UsernsMode::Auto
+    );
+    assert_eq!(
+        mode(&with_container_sc("seccompProfile: {type: Unconfined}")),
+        UsernsMode::Auto
+    );
+    assert_eq!(
+        mode(&pod(
+            "securityContext: {sysctls: [{name: net.core.somaxconn, value: '1024'}]}"
+        )),
+        UsernsMode::Auto
+    );
+}
+
+#[test]
+fn admit_resource_returns_userns_mode_of_started_pod() {
+    let infra = Policy::embedded_default(POLICY);
+    for (name, yaml) in INFRA {
+        for r in load_manifest(yaml, None) {
+            let mode = admit_resource(&infra, &r).unwrap();
+            if matches!(r, SupportedResources::DaemonSet(_)) {
+                // ingress and coredns run with hostNetwork
+                assert_eq!(mode, Some(UsernsMode::Host), "{}", name);
+            }
+        }
+    }
+    let secret = SupportedResources::Secret(Default::default());
+    assert_eq!(admit_resource(&no_grants(), &secret).unwrap(), None);
+}
+
+// --- the README's policy example ----------------------------------------------------------
+
+/// The YAML block after the `policy-example` marker in README.md.
+fn readme_policy() -> Policy {
+    let readme = include_str!("../../README.md");
+    let (_, rest) = readme
+        .split_once("<!-- policy-example")
+        .expect("README.md has a policy-example marker");
+    let (_, rest) = rest.split_once("```yaml\n").expect("yaml block");
+    let (yaml, _) = rest.split_once("```").expect("end of yaml block");
+    Policy::parse(yaml, "README.md").unwrap()
+}
+
+fn in_namespace(mut p: Pod, ns: &str) -> Pod {
+    p.metadata.namespace = Some(ns.to_string());
+    p.metadata.labels = None;
+    p
+}
+
+#[test]
+fn readme_policy_example_is_admitted() {
+    let p = readme_policy();
+
+    // monitoring: read-only /proc keeps its own user namespace, writes are refused
+    let ro = in_namespace(host_path_pod("/proc", true), "monitoring");
+    assert_eq!(admit_pod(&p, "monitoring", &ro).unwrap(), UsernsMode::Auto);
+    let rw = in_namespace(host_path_pod("/proc", false), "monitoring");
+    assert!(admit_pod(&p, "monitoring", &rw).is_err());
+
+    // backup: read-write /srv/backups runs as host root
+    let backup = in_namespace(host_path_pod("/srv/backups/db", false), "backup");
+    assert_eq!(admit_pod(&p, "backup", &backup).unwrap(), UsernsMode::Host);
+
+    // other namespaces get the empty defaults
+    assert!(admit_pod(&p, "web", &host_path_pod("/proc", true)).is_err());
+    assert_eq!(admit_pod(&p, "web", &pod("")).unwrap(), UsernsMode::Auto);
+
+    // and it keeps skate's own infra working, like the built-in default
+    for (name, yaml) in INFRA {
+        for r in load_manifest(yaml, None) {
+            admit_resource(&p, &r).unwrap_or_else(|e| panic!("{}: {}", name, e));
+        }
+    }
+}

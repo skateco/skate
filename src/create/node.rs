@@ -32,7 +32,15 @@ const INGRESS_MANIFEST: &str = include_str!("../../manifests/ingress.yaml");
 
 const CONTAINERS_CONF: &str = include_str!("../resources/containers.conf");
 
-const PODMAN_VERSION_SEMVER_REQUEST: &str = ">=3.0.0";
+// The floor tested for userns=auto (design.md D1): Ubuntu 24.04 ships podman 4.9.3 on
+// kernel 6.8. Older versions are unsupported rather than known broken.
+const PODMAN_VERSION_SEMVER_REQUEST: &str = ">=4.9.3";
+const MIN_KERNEL_VERSION: (u32, u32) = (6, 8);
+
+/// The user that owns the subuid/subgid range podman's `--userns=auto` allocates from.
+const USERNS_USER: &str = "containers";
+/// Size of the `containers` range. Podman gives each auto pod 1024 IDs by default.
+const USERNS_RANGE_SIZE: u64 = 1_000_000;
 
 #[derive(Debug, Args, Validate)]
 pub struct CreateNodeArgs {
@@ -196,8 +204,6 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     config.replace_cluster(&cluster)?;
 
-    config.persist(Some(args.config.skateconfig.clone()))?;
-
     let conn = deps
         .get()
         .node_connect(&cluster, &node)
@@ -208,6 +214,16 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         .await?;
 
     println!("{:}", &info.platform);
+
+    // Check the runtime floor before changing anything, on the node or in the config.
+    // A podman that isn't installed yet is checked after installing it.
+    let kernel = conn.execute("uname -r", false).await?;
+    validate_kernel_version(kernel.trim())?;
+    if let Some(version) = info.podman_version.as_ref() {
+        validate_podman_version(version)?;
+    }
+
+    config.persist(Some(args.config.skateconfig.clone()))?;
 
     match info.skatelet_version.as_ref() {
         None => {
@@ -237,8 +253,6 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     match info.podman_version.as_ref() {
         Some(version) => {
-            validate_podman_version(version)?;
-
             println!(
                 "podman version {} already installed {} ",
                 version, CHECKBOX_EMOJI
@@ -269,8 +283,15 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
                 )
                 .into());
             }
+
+            let version = conn
+                .execute("podman --version | awk '{print $NF}'", false)
+                .await?;
+            validate_podman_version(version.trim())?;
         }
     }
+
+    setup_userns_ranges(conn.as_ref()).await?;
 
     // enable the restart service
     conn.execute_stdout("sudo systemctl enable podman-restart.service && sudo systemctl start podman-restart.service", true, true).await?;
@@ -369,24 +390,124 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     Ok(())
 }
 
-fn validate_podman_version(version: &str) -> Result<(), Box<dyn Error>> {
+fn validate_podman_version(installed: &str) -> Result<(), Box<dyn Error>> {
     // HACK since I can't get the request to make semver accept the rc
     // TODO - check later if the request can be formulated to do this
-    let version = version.split('-').collect_vec();
-    let version = version.get(0).unwrap();
+    let version = installed.split('-').next().unwrap_or_default();
 
     let req = VersionReq::parse(PODMAN_VERSION_SEMVER_REQUEST).unwrap();
-    let version = Version::parse(version).unwrap();
+    let version = Version::parse(version).map_err(|e| {
+        anyhow!(
+            "failed to parse installed podman version {:?} (minimum {}): {}",
+            installed,
+            PODMAN_VERSION_SEMVER_REQUEST,
+            e
+        )
+    })?;
 
     if !req.matches(&version) {
         return Err(anyhow!(
-                    "podman version {} does not match constraint {}, see https://podman.io/docs/installation",
-                    version,
-                    PODMAN_VERSION_SEMVER_REQUEST
-                )
-            .into());
+            "installed podman version {} is below the minimum {}, see https://podman.io/docs/installation",
+            installed,
+            PODMAN_VERSION_SEMVER_REQUEST
+        )
+        .into());
     }
     Ok(())
+}
+
+/// Checks `uname -r` output (eg `6.8.0-142-generic`) against `MIN_KERNEL_VERSION`.
+fn validate_kernel_version(installed: &str) -> Result<(), Box<dyn Error>> {
+    let (min_major, min_minor) = MIN_KERNEL_VERSION;
+    let parse_err = || {
+        anyhow!(
+            "failed to parse installed kernel version {:?} (minimum {}.{})",
+            installed,
+            min_major,
+            min_minor
+        )
+    };
+    let release = installed
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .unwrap_or_default();
+    let mut parts = release.split('.').map(str::parse::<u32>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return Err(parse_err().into());
+    };
+
+    if (major, minor) < MIN_KERNEL_VERSION {
+        return Err(anyhow!(
+            "installed kernel version {} is below the minimum {}.{}",
+            installed,
+            min_major,
+            min_minor
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Ensures the `containers` user exists and owns a subuid and subgid range for podman's
+/// `--userns=auto` (design.md D1).
+async fn setup_userns_ranges(conn: &dyn NodeClient) -> Result<(), Box<dyn Error>> {
+    conn.execute_stdout(
+        &format!(
+            "id -u {USERNS_USER} >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin {USERNS_USER}"
+        ),
+        true,
+        true,
+    )
+    .await?;
+
+    for file in ["/etc/subuid", "/etc/subgid"] {
+        let existing = conn
+            .execute(&format!("sudo cat {file} 2>/dev/null || true"), false)
+            .await?;
+        if let Some(entry) = userns_range_entry(&existing, USERNS_USER, USERNS_RANGE_SIZE) {
+            conn.execute_stdout(
+                &format!("echo '{entry}' | sudo tee -a {file} >/dev/null"),
+                true,
+                true,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The line to append to an `/etc/subuid` or `/etc/subgid` file (`existing`) so that
+/// `user` owns at least `size` IDs, or `None` if it already does. The new range starts
+/// above every existing range, so it overlaps none of them.
+///
+/// Lines are `name:start:count`; blank lines, comments and malformed lines are skipped.
+pub fn userns_range_entry(existing: &str, user: &str, size: u64) -> Option<String> {
+    // the start podman's own useradd setup uses on most distros
+    const FIRST_ID: u64 = 100_000;
+
+    let ranges: Vec<(&str, u64, u64)> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            let (name, start, count) = (f.next()?, f.next()?, f.next()?);
+            Some((name, start.parse().ok()?, count.parse().ok()?))
+        })
+        .collect();
+
+    if ranges
+        .iter()
+        .any(|(name, _, count)| *name == user && *count >= size)
+    {
+        return None;
+    }
+
+    let start = ranges
+        .iter()
+        .map(|(_, start, count)| start.saturating_add(*count))
+        .fold(FIRST_ID, u64::max);
+    Some(format!("{user}:{start}:{size}"))
 }
 
 fn get_coredns_image() -> Result<(String, ImageTagFormat), Box<dyn Error>> {
@@ -832,7 +953,10 @@ async fn sync_peers(
 #[cfg(test)]
 mod tests {
     use crate::config::{Cluster, Node};
-    use crate::create::node::{template_coredns_manifest, validate_podman_version};
+    use crate::create::node::{
+        template_coredns_manifest, userns_range_entry, validate_kernel_version,
+        validate_podman_version,
+    };
     use k8s_openapi::api::apps::v1::DaemonSet;
 
     #[test]
@@ -949,10 +1073,16 @@ pod.cluster.skate:5053 {
     fn test_validate_podman_version() {
         let table = [
             ("2.9.9", false),
-            ("3.0.0", true),
-            ("4.0.0", true),
+            ("3.0.0", false),
+            ("4.3.1", false),
+            ("4.9.2", false),
+            ("4.9.3", true),
+            ("4.9.4", true),
             ("5.0.0", true),
+            ("5.8.1", true),
             ("5.0.0-rc99", true),
+            ("", false),
+            ("not-a-version", false),
         ];
 
         for (input, expected) in table {
@@ -960,5 +1090,92 @@ pod.cluster.skate:5053 {
             let got = got.is_ok();
             assert_eq!(got, expected, "input: {}", input);
         }
+    }
+
+    #[test]
+    fn podman_version_error_names_installed_and_minimum() {
+        let msg = validate_podman_version("4.3.1").unwrap_err().to_string();
+        assert!(msg.contains("4.3.1"), "{}", msg);
+        assert!(msg.contains("4.9.3"), "{}", msg);
+    }
+
+    #[test]
+    fn test_validate_kernel_version() {
+        let table = [
+            ("5.15.0-91-generic", false),
+            ("6.1.0-18-amd64", false),
+            ("6.7.12", false),
+            ("6.8", true),
+            ("6.8.0-142-generic", true),
+            ("6.8.0-1012-raspi", true),
+            ("6.19.10-300.fc44.aarch64", true),
+            ("6.10.0+rpt-rpi-v8", true),
+            ("7.0.0", true),
+            ("", false),
+            ("6", false),
+            ("garbage", false),
+        ];
+        for (input, expected) in table {
+            assert_eq!(
+                validate_kernel_version(input).is_ok(),
+                expected,
+                "input: {}",
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn kernel_version_error_names_installed_and_minimum() {
+        let msg = validate_kernel_version("5.15.0-91-generic")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("5.15.0-91-generic"), "{}", msg);
+        assert!(msg.contains("6.8"), "{}", msg);
+    }
+
+    #[test]
+    fn userns_range_allocated_above_existing_ranges() {
+        // Ubuntu default user plus a lima user
+        let existing = "ubuntu:100000:65536\nlima:165536:65536\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:231072:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_allocated_above_out_of_order_ranges() {
+        let existing = "# comment\n\nlima:524288:65536\nubuntu:100000:65536\nbad line\nx:y:z\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:589824:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_on_empty_file_starts_at_100000() {
+        assert_eq!(
+            userns_range_entry("", "containers", 1_000_000),
+            Some("containers:100000:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_existing_sufficient_range_kept() {
+        let existing = "ubuntu:100000:65536\ncontainers:200000:1000000\n";
+        assert_eq!(userns_range_entry(existing, "containers", 1_000_000), None);
+        // a larger range is also fine
+        let existing = "containers:200000:2000000\n";
+        assert_eq!(userns_range_entry(existing, "containers", 1_000_000), None);
+    }
+
+    #[test]
+    fn userns_range_too_small_existing_range_extended() {
+        let existing = "ubuntu:100000:65536\ncontainers:165536:65536\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:231072:1000000".to_string())
+        );
     }
 }
