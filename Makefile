@@ -5,7 +5,7 @@ SHELL := /bin/bash
 
 # sind images for the e2e targets; CI points these at the branch image when it changed
 SIND_IMAGE ?= ghcr.io/skateco/sind
-SIND_FEDORA_IMAGE ?= ghcr.io/skateco/sind:fedora
+SIND_FEDORA_IMAGE ?= ghcr.io/skateco/sind:latest-fedora
 
 default: aarch64
 
