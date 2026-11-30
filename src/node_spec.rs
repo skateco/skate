@@ -96,6 +96,12 @@ pub struct NodeSpec {
     /// Format version, currently [`NODE_SPEC_VERSION`].
     pub version: u32,
     pub node_name: String,
+    /// This node's host-network address.
+    #[serde(default)]
+    pub host: String,
+    /// This node's peer-network address. Empty only for older serialized specs.
+    #[serde(default)]
+    pub peer_host: String,
     pub distribution: Distribution,
     pub packages: Packages,
     pub kernel_security: KernelSecurity,
@@ -305,6 +311,8 @@ impl NodeSpec {
         let spec = NodeSpec {
             version: NODE_SPEC_VERSION,
             node_name: node.name.clone(),
+            host: node.host.clone(),
+            peer_host: node.peer_host.clone(),
             distribution: platform.distribution.clone(),
             packages: Packages {
                 manager,
@@ -417,6 +425,9 @@ impl NodeSpec {
             );
         }
         host_segment("node_name", &self.node_name)?;
+        if !self.peer_host.is_empty() && !RE_IP.is_match(&self.peer_host) {
+            bail!("peer_host must be a valid IPv4 address");
+        }
         let (expect_manager, valid) = match self.distribution {
             Distribution::Debian | Distribution::Raspbian | Distribution::Ubuntu => {
                 (PackageManager::Apt, true)

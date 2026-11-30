@@ -1,6 +1,8 @@
 {
   "version": 1,
   "node_name": "node-1",
+  "host": "node-1.example",
+  "peer_host": "192.168.1.11",
   "distribution": "Fedora",
   "packages": {
     "manager": "dnf",

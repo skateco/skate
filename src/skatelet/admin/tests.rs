@@ -353,6 +353,10 @@ async fn converge_twice(distribution: Distribution) -> (TempDir, FakeNode) {
 async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
     let (root, node) = converge_twice(Distribution::Ubuntu).await;
     let r = root.path();
+    assert_eq!(
+        fs::read_to_string(r.join("var/lib/skate/peer_host")).unwrap(),
+        ""
+    );
 
     let subuid = fs::read_to_string(r.join("etc/subuid")).unwrap();
     assert_eq!(
@@ -498,6 +502,29 @@ async fn setup_peers_are_stored_once() {
         ),
         ("node-2", "10.0.0.2", "20.2.0.0/16")
     );
+}
+
+#[tokio::test]
+async fn setup_persists_dual_nic_peer_host_idempotently() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.host = "192.168.64.42".into();
+    spec.peer_host = "192.168.104.1".into();
+
+    run(root.path(), &node, &spec, false).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.path().join("var/lib/skate/peer_host")).unwrap(),
+        "192.168.104.1"
+    );
+
+    node.clear_calls();
+    let before = tree(root.path());
+    let second = run(root.path(), &node, &spec, false).await.unwrap();
+    assert!(second.iter().all(|r| r.outcome == Outcome::Unchanged));
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert!(mutating.is_empty(), "second run ran {:?}", mutating);
+    assert_eq!(tree(root.path()), before);
 }
 
 #[tokio::test]

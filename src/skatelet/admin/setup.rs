@@ -41,6 +41,19 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     )? {
         h.needs_restart("keepalived.service", Restart::Required);
     }
+    if h.ensure_file(
+        "peer host",
+        "/var/lib/skate/peer_host",
+        if spec.host == spec.peer_host {
+            b""
+        } else {
+            spec.peer_host.as_bytes()
+        },
+        0o644,
+        ROOT,
+    )? {
+        h.needs_restart("skate-routes.service", Restart::Required);
+    }
     containers(h, spec)?;
     peers(h, spec, opts).await?;
     images(h, spec)?;

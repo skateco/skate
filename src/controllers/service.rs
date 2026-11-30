@@ -17,6 +17,10 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
+/// Service VIP range advertised by keepalived and used by IPVS.
+pub const SERVICE_VIP_CIDR: &str = "10.30.0.0/16";
+const SERVICE_VIP_START: &str = "10.30.0.1";
+
 pub struct ServiceController {
     db: SqlitePool,
     execer: Box<dyn ShellExec>,
@@ -68,10 +72,9 @@ impl ServiceController {
         upsert_resource(&self.db, &object).await?;
 
         // install systemd service and timer
-        // cidr is 10.30.0.0/16
         // we just keep incrementing
         // reserve 10.30.0.1 for the empty lvs we have in the root keepalived conf to make it start
-        let service_subnet_start = "10.30.0.1";
+        let service_subnet_start = SERVICE_VIP_START;
 
         let lock_path = format!("{}/keepalived/service-ips.lock", self.skate_var_path);
         let ips_path = format!("{}/keepalived/service-ips", self.skate_var_path);
