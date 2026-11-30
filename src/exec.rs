@@ -19,6 +19,22 @@ pub trait ShellExec {
     ) -> Result<(), Box<dyn Error>>;
 }
 
+/// systemd sets this in every service it starts. Podman reads it as "I am the main
+/// process of a systemd unit" and then leaves conmon in the caller's cgroup instead of
+/// moving it to its own `libpod-conmon-*.scope`. Under the socket-activated
+/// `skate-gateway@.service` that cgroup is the per-connection unit, so when the gateway
+/// exits systemd kills conmon and the containers it supervises stop seconds after
+/// `podman kube play` started them (state `StoppedByUser`, exit code 0).
+const SYSTEMD_INVOCATION_ID: &str = "INVOCATION_ID";
+
+/// Builds a `Command` for `program` that never passes the caller's systemd unit identity
+/// on, so long-lived processes it starts (conmon, containers) outlive the caller's unit.
+pub fn command(program: &str) -> process::Command {
+    let mut cmd = process::Command::new(program);
+    cmd.env_remove(SYSTEMD_INVOCATION_ID);
+    cmd
+}
+
 #[derive(Clone)]
 pub struct RealExec {}
 
@@ -29,7 +45,8 @@ impl ShellExec for RealExec {
         args: &[&str],
         stdin: Option<String>,
     ) -> Result<String, Box<dyn Error>> {
-        let mut cmd = &mut process::Command::new(command);
+        let mut binding = crate::exec::command(command);
+        let mut cmd = &mut binding;
 
         cmd = cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -65,7 +82,7 @@ impl ShellExec for RealExec {
         args: &[&str],
         stdin: Option<String>,
     ) -> Result<(), Box<dyn Error>> {
-        let mut binding = process::Command::new(command);
+        let mut binding = crate::exec::command(command);
         let mut cmd = binding
             .args(args)
             .stdout(Stdio::inherit())
@@ -129,6 +146,19 @@ mod tests {
         let result = execer.exec("cat", &[], Some("Hello, World!".to_string()));
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "Hello, World!");
+    }
+
+    #[test]
+    fn command_drops_systemd_invocation_id() {
+        // Regression: with INVOCATION_ID inherited from skate-gateway@.service, podman kept
+        // conmon in the gateway unit's cgroup and the containers died with the connection.
+        let cmd = command("podman");
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new("INVOCATION_ID"), None)),
+            "{:?}",
+            envs
+        );
     }
 
     #[test]

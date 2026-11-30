@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// Namespaces only the admin path (`sudo skatelet ...`) may write to.
 pub(crate) const RESERVED_NAMESPACES: &[&str] = &["skate"];
@@ -367,7 +367,7 @@ fn stream_commands(program: &str, argvs: Vec<Vec<String>>, sink: &FrameSink) -> 
     let mut pumps = vec![];
     let mut errors = vec![];
     for argv in argvs {
-        match Command::new(program)
+        match crate::exec::command(program)
             .args(&argv)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
