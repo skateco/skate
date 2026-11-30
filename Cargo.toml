@@ -50,6 +50,9 @@ time = { version="0.3.47", features = ["serde"]}
 env_logger = "0.11.8"
 rand = "0.10.2"
 libc = "0.2.191"
+sha2 = "=0.10.8"
+zeroize = "=1.8.1"
+flate2 = "=1.0.31"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 

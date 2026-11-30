@@ -167,6 +167,8 @@ mod tests {
             current_context: Some("test".to_string()),
             clusters: vec![Cluster {
                 name: "test".to_string(),
+                admin_user: None,
+                admin_key: None,
                 default_user: None,
                 default_key: None,
                 nodes: vec![Node {

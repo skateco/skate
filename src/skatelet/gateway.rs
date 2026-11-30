@@ -687,6 +687,17 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
 /// protocol, then points fd 0 at /dev/null so nothing a handler spawns can read the
 /// request stream; fds 1 and 2 are captured into frames while a handler runs.
 pub(crate) async fn gateway_stdio<D: GatewayDeps>(deps: D) -> anyhow::Result<()> {
+    if let Some((uid, groups)) = socket_peer_credentials(libc::STDIN_FILENO)? {
+        if !peer_is_allowed(uid, &groups) {
+            log_audit(AuditRecord {
+                deployer: format!("uid:{}", uid),
+                operation: "peer-credentials".into(),
+                targets: vec![],
+                outcome: Outcome::Rejected("peer is not root or a member of skate-deploy".into()),
+            });
+            anyhow::bail!("gateway peer is not authorized");
+        }
+    }
     let input = File::from(dup(libc::STDIN_FILENO)?);
     let output = File::from(dup(libc::STDOUT_FILENO)?);
     dup2(&File::open("/dev/null")?, libc::STDIN_FILENO)?;
@@ -702,6 +713,98 @@ pub(crate) async fn gateway_stdio<D: GatewayDeps>(deps: D) -> anyhow::Result<()>
     .await;
     // the outcome is carried by the status frame and the audit record
     Ok(())
+}
+
+/// Returns `None` for ordinary stdin (unit tests and direct invocation), and the
+/// connected Unix socket peer's uid plus supplementary group ids for socket activation.
+#[cfg(target_os = "linux")]
+fn socket_peer_credentials(fd: libc::c_int) -> anyhow::Result<Option<(u32, Vec<u32>)>> {
+    #[repr(C)]
+    struct PeerCred {
+        pid: libc::pid_t,
+        uid: libc::uid_t,
+        gid: libc::gid_t,
+    }
+    let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut address_len = std::mem::size_of_val(&address) as libc::socklen_t;
+    if unsafe {
+        libc::getsockname(
+            fd,
+            &mut address as *mut _ as *mut libc::sockaddr,
+            &mut address_len,
+        )
+    } == -1
+    {
+        let e = std::io::Error::last_os_error();
+        if matches!(e.raw_os_error(), Some(libc::ENOTSOCK) | Some(libc::EBADF)) {
+            return Ok(None);
+        }
+        return Err(e.into());
+    }
+    if address.ss_family as libc::c_int != libc::AF_UNIX {
+        return Ok(None);
+    }
+    let mut cred: PeerCred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    // Linux SO_PEERCRED is 17; libc omits the Linux symbol on non-Linux targets.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            17,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let passwd = unsafe { libc::getpwuid(cred.uid) };
+    if passwd.is_null() {
+        return Ok(Some((cred.uid as u32, vec![cred.gid as u32])));
+    }
+    let user_name = unsafe { std::ffi::CStr::from_ptr((*passwd).pw_name) };
+    let mut count: libc::c_int = 0;
+    unsafe {
+        libc::getgrouplist(
+            user_name.as_ptr(),
+            cred.gid,
+            std::ptr::null_mut(),
+            &mut count,
+        );
+    }
+    let mut groups = vec![0 as libc::gid_t; count.max(1) as usize];
+    if unsafe {
+        libc::getgrouplist(
+            user_name.as_ptr(),
+            cred.gid,
+            groups.as_mut_ptr(),
+            &mut count,
+        )
+    } < 0
+    {
+        groups.truncate(count.max(0) as usize);
+    } else {
+        groups.truncate(count as usize);
+    }
+    Ok(Some((
+        cred.uid as u32,
+        groups.into_iter().map(|g| g as u32).collect(),
+    )))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn socket_peer_credentials(_fd: libc::c_int) -> anyhow::Result<Option<(u32, Vec<u32>)>> {
+    Ok(None)
+}
+
+fn peer_is_allowed(uid: u32, groups: &[u32]) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let name = std::ffi::CString::new("skate-deploy").unwrap();
+    let entry = unsafe { libc::getgrnam(name.as_ptr()) };
+    !entry.is_null() && groups.contains(&(unsafe { (*entry).gr_gid } as u32))
 }
 
 #[cfg(test)]

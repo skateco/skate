@@ -4,8 +4,6 @@ use crate::admission::{Policy, admit_resource};
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use anyhow::anyhow;
-use base64::Engine;
-use base64::engine::general_purpose;
 use chrono::{DateTime, Local};
 use deunicode::deunicode_char;
 use fs2::FileExt;
@@ -358,14 +356,6 @@ where
         Some(s) => format!("{}", s),
         None => "-".to_string(),
     }
-}
-
-pub fn transfer_file_cmd(contents: &str, remote_path: &str) -> String {
-    format!(
-        "sudo bash -c -eu 'echo {}| base64 --decode > {}'",
-        general_purpose::STANDARD.encode(contents),
-        remote_path
-    )
 }
 
 pub static RE_CIDR: Lazy<Regex> =

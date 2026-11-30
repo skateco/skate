@@ -52,7 +52,7 @@ impl<D: UpgradeDeps> Upgrade<D> {
             .find(|n| n.name == args.name)
             .ok_or("failed to find node".to_string())?;
 
-        let conn = ssh_mgr.node_connect(cluster, node).await?;
+        let conn = ssh_mgr.node_connect_admin(cluster, node).await?;
 
         let si = conn.get_node_bootstrap_info().await?;
 

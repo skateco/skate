@@ -1,4 +1,5 @@
 use crate::errors::SkateError;
+use crate::skatelet::admin::{AdminArgs, admin};
 use crate::skatelet::apply;
 use crate::skatelet::apply::{ApplyArgs, ApplyDeps};
 use crate::skatelet::cordon::{CordonArgs, UncordonArgs, cordon, uncordon};
@@ -60,6 +61,8 @@ enum Commands {
     Uncordon(UncordonArgs),
     Routes(RoutesArgs),
     Peers(PeersArgs),
+    #[command(about = "Node administration (runs as root through the admin path)")]
+    Admin(AdminArgs),
 }
 
 #[derive(Debug, Args)]
@@ -119,6 +122,12 @@ pub async fn skatelet() -> Result<(), SkateError> {
     if let Commands::GatewayClient(args) = &args.command {
         return gateway_client(&args.id).map_err(Into::into);
     }
+    // Setup creates the skate directories and the database itself, and runs before
+    // rsyslog is configured, so it skips the shared database and logger setup.
+    let args = match args.command {
+        Commands::Admin(args) => return admin(args).await.map_err(Into::into),
+        command => Cli { command },
+    };
 
     let db_path =
         env::var("SKATELET_DB_PATH").unwrap_or_else(|_| "/var/lib/skate/db.sqlite".to_string());
@@ -150,7 +159,7 @@ pub async fn skatelet() -> Result<(), SkateError> {
 
     let result = match args.command {
         Commands::Gateway => gateway_stdio(deps).await.map_err(Into::into),
-        Commands::GatewayClient(_) => unreachable!("handled before setup"),
+        Commands::GatewayClient(_) | Commands::Admin(_) => unreachable!("handled before setup"),
         Commands::Apply(args) => apply::apply(deps, args).await,
         Commands::System(args) => system(deps, args).await,
         Commands::Delete(args) => {

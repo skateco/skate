@@ -80,6 +80,8 @@ impl<D: CreateDeps> Create<D> {
         let mut config = Config::load(Some(args.skateconfig.clone()))?;
 
         let cluster = Cluster {
+            admin_user: None,
+            admin_key: None,
             default_key: args.default_key,
             default_user: args.default_user,
             name: args.name.clone(),

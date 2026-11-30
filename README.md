@@ -215,3 +215,23 @@ docker run --privileged --rm tonistiigi/binfmt --install amd64
 sudo apt-get install -y gcc make libssl-dev pkg-config protobuf-compiler
 ```
 
+# Node access
+
+Skate uses separate credentials for routine deployment and node administration. The
+cluster's `default-user` and `default-key` are the deploy SSH credentials; per-node
+`user` and `key` override them. `admin-user` and `admin-key` select the administrator
+SSH account and key, with optional per-node `admin-user` and `admin-key` overrides.
+Older configuration files remain valid. If no admin credential is configured, Skate
+falls back to the deploy credential and prints a warning.
+
+Provision deploy public keys in the `skate-deploy` account's `authorized_keys` with
+this forced-command format (the node setup generates it):
+
+```text
+restrict,command="skatelet gateway-client --id <name>" <key>
+```
+
+The gateway accepts one allowlisted request through a root-owned socket. **No
+deploy-path operation ever runs caller-controlled code as the deploy UID.** The
+`skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
+jobs there.

@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod apply;
 mod skatelet;
 

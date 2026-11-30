@@ -1,0 +1,561 @@
+//! Convergence tests for `admin setup` against a temp dir root and a fake node that
+//! keeps package, unit, user and podman state.
+
+use super::host::{Host, Outcome, StepResult};
+use super::setup::{SetupOptions, setup};
+use crate::config::{Cluster, Node};
+use crate::exec::ShellExec;
+use crate::node_spec::NodeSpec;
+use crate::skate::{Distribution, Platform};
+use crate::test_helpers::tempdir::TempDir;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct State {
+    calls: Vec<String>,
+    packages: BTreeSet<String>,
+    enabled: BTreeSet<String>,
+    active: BTreeSet<String>,
+    images: BTreeSet<String>,
+    backend: String,
+    selinux: String,
+}
+
+/// A `ShellExec` standing in for the node's package manager, systemd, podman and
+/// account tools. `useradd` appends to the root's `etc/passwd`.
+#[derive(Clone)]
+struct FakeNode {
+    root: PathBuf,
+    state: Arc<Mutex<State>>,
+}
+
+impl FakeNode {
+    fn new(root: &Path, state: State) -> Self {
+        FakeNode {
+            root: root.to_path_buf(),
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    fn clear_calls(&self) {
+        self.state.lock().unwrap().calls.clear();
+    }
+
+    fn run(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push([vec![cmd], args.to_vec()].concat().join(" "));
+        let has = |set: &BTreeSet<String>, v: &str| set.contains(v);
+        match (cmd, args) {
+            ("dpkg-query", [_, _, p]) if has(&s.packages, p) => Ok("install ok installed".into()),
+            ("rpm", ["-q", p]) if has(&s.packages, p) => Ok(format!("{p}-1.0")),
+            ("apt-get", ["update"]) => Ok("".into()),
+            (
+                "env",
+                [
+                    "DEBIAN_FRONTEND=noninteractive",
+                    "apt-get",
+                    "install",
+                    "-y",
+                    pkgs @ ..,
+                ],
+            )
+            | ("dnf", ["-y", "install", pkgs @ ..]) => {
+                s.packages.extend(pkgs.iter().map(|p| p.to_string()));
+                Ok("".into())
+            }
+            (
+                "env",
+                [
+                    "DEBIAN_FRONTEND=noninteractive",
+                    "apt-get",
+                    "purge",
+                    "-y",
+                    p,
+                ],
+            ) => {
+                s.packages.remove(*p);
+                Ok("".into())
+            }
+            ("podman", _) if !has(&s.packages, "podman") => Err("podman: not found".into()),
+            ("podman", ["--version"]) => Ok("podman version 5.2.1".into()),
+            ("podman", ["info", ..]) => Ok(s.backend.clone()),
+            ("podman", ["system", "reset", "-f"]) => {
+                s.backend = "netavark".into();
+                Ok("".into())
+            }
+            ("podman", ["image", "exists", i]) if has(&s.images, i) => Ok("".into()),
+            ("podman", ["pull", i]) => {
+                s.images.insert(i.to_string());
+                Ok("".into())
+            }
+            ("useradd", [.., name]) => {
+                let passwd = self.root.join("etc/passwd");
+                let mut c = fs::read_to_string(&passwd).unwrap();
+                c.push_str(&format!(
+                    "{name}:x:{}:{}::/:/usr/sbin/nologin\n",
+                    uid(),
+                    gid()
+                ));
+                fs::write(passwd, c).unwrap();
+                Ok("".into())
+            }
+            ("systemctl", ["is-enabled", u]) if has(&s.enabled, u) => Ok("enabled".into()),
+            ("systemctl", ["is-active", u]) if has(&s.active, u) => Ok("active".into()),
+            ("systemctl", ["enable", u]) => {
+                s.enabled.insert(u.to_string());
+                Ok("".into())
+            }
+            ("systemctl", ["start" | "restart", u]) => {
+                s.active.insert(u.to_string());
+                Ok("".into())
+            }
+            ("systemctl", ["disable", "--now", u]) => {
+                s.enabled.remove(*u);
+                s.active.remove(*u);
+                Ok("".into())
+            }
+            ("systemctl", ["daemon-reload"]) => Ok("".into()),
+            ("getenforce", []) => Ok(s.selinux.clone()),
+            ("setenforce", ["0"]) => {
+                s.selinux = "Permissive".into();
+                Ok("".into())
+            }
+            ("aa-teardown", []) => Ok("".into()),
+            _ => Err(format!("exit status 1: {cmd} {}", args.join(" "))),
+        }
+    }
+}
+
+impl ShellExec for FakeNode {
+    fn exec(
+        &self,
+        command: &str,
+        args: &[&str],
+        _: Option<String>,
+    ) -> Result<String, Box<dyn Error>> {
+        self.run(command, args).map_err(Into::into)
+    }
+    fn exec_stdout(
+        &self,
+        command: &str,
+        args: &[&str],
+        _: Option<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.run(command, args).map(|_| ()).map_err(Into::into)
+    }
+}
+
+fn uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+fn gid() -> u32 {
+    unsafe { libc::getegid() }
+}
+
+const EXISTING_SUBUID: &str = "ubuntu:100000:65536\n";
+
+/// A root with the base files a fresh node has. `root` and `adm` map to the test's own
+/// uid and gid so ownership can be set without privileges.
+fn fresh_root(distribution: &Distribution) -> TempDir {
+    let dir = TempDir::new();
+    let w = |p: &str, c: &str| {
+        let p = dir.path().join(p);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, c).unwrap();
+    };
+    w(
+        "etc/passwd",
+        &format!("root:x:{}:{}::/root:/bin/sh\n", uid(), gid()),
+    );
+    w(
+        "etc/group",
+        &format!("root:x:{}:\nadm:x:{}:\n", gid(), gid()),
+    );
+    w("etc/subuid", EXISTING_SUBUID);
+    w("etc/subgid", EXISTING_SUBUID);
+    w(
+        "etc/containers/registries.conf",
+        "# registries\n#short-name-mode = \"enforcing\"\n",
+    );
+    if *distribution == Distribution::Fedora {
+        w(
+            "etc/selinux/config",
+            "SELINUXTYPE=targeted\nSELINUX=enforcing\n",
+        );
+    }
+    dir
+}
+
+fn fresh_state(distribution: &Distribution) -> State {
+    let mut s = State {
+        backend: "cni".into(),
+        ..Default::default()
+    };
+    match distribution {
+        Distribution::Fedora => {
+            s.selinux = "Enforcing".into();
+            s.enabled.insert("firewalld.service".into());
+            s.active.insert("firewalld.service".into());
+        }
+        _ => {
+            s.packages.insert("apparmor".into());
+            s.enabled.insert("apparmor.service".into());
+            s.active.insert("apparmor.service".into());
+        }
+    }
+    s
+}
+
+fn spec(distribution: Distribution) -> NodeSpec {
+    let node = Node {
+        name: "node-1".into(),
+        host: "10.0.0.1".into(),
+        peer_host: "10.0.0.1".into(),
+        subnet_cidr: "20.1.0.0/16".into(),
+        ..Default::default()
+    };
+    let cluster = Cluster {
+        name: "c".into(),
+        admin_user: None,
+        admin_key: None,
+        default_user: None,
+        default_key: None,
+        nodes: vec![
+            node.clone(),
+            Node {
+                name: "node-2".into(),
+                host: "10.0.0.2".into(),
+                peer_host: "10.0.0.2".into(),
+                subnet_cidr: "20.2.0.0/16".into(),
+                ..Default::default()
+            },
+        ],
+    };
+    NodeSpec::generate(
+        &cluster,
+        &node,
+        &Platform {
+            arch: "x86_64".into(),
+            distribution,
+        },
+    )
+    .unwrap()
+}
+
+async fn run(
+    root: &Path,
+    node: &FakeNode,
+    spec: &NodeSpec,
+    dry_run: bool,
+) -> anyhow::Result<Vec<StepResult>> {
+    let mut host = Host::new(root, node, dry_run).quiet();
+    let opts = SetupOptions {
+        db_path: root.join("var/lib/skate/db.sqlite"),
+    };
+    setup(&mut host, spec, &opts).await?;
+    Ok(host.results().to_vec())
+}
+
+/// Every file and directory under `root` with its mode and content.
+fn tree(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            let rel = p.strip_prefix(root).unwrap().to_path_buf();
+            if meta.is_dir() {
+                stack.push(p);
+                out.insert(rel, (meta.mode(), vec![]));
+            } else {
+                out.insert(rel, (meta.mode(), fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+fn read_only(call: &str) -> bool {
+    [
+        "dpkg-query ",
+        "rpm -q ",
+        "systemctl is-enabled ",
+        "systemctl is-active ",
+        "podman --version",
+        "podman info ",
+        "podman image exists ",
+        "getenforce",
+    ]
+    .iter()
+    .any(|p| call.starts_with(p))
+}
+
+fn with(results: &[StepResult], outcome: Outcome) -> Vec<&StepResult> {
+    results.iter().filter(|r| r.outcome == outcome).collect()
+}
+
+async fn converge_twice(distribution: Distribution) -> (TempDir, FakeNode) {
+    let root = fresh_root(&distribution);
+    let node = FakeNode::new(root.path(), fresh_state(&distribution));
+    let spec = spec(distribution);
+
+    let first = run(root.path(), &node, &spec, false).await.unwrap();
+    assert!(!with(&first, Outcome::Changed).is_empty());
+    assert!(
+        with(&first, Outcome::Warning).is_empty(),
+        "{:?}",
+        with(&first, Outcome::Warning)
+    );
+    assert!(
+        node.calls()
+            .iter()
+            .any(|c| c.starts_with("systemctl start "))
+    );
+
+    node.clear_calls();
+    let before = tree(root.path());
+    let second = run(root.path(), &node, &spec, false).await.unwrap();
+    let not_unchanged: Vec<_> = second
+        .iter()
+        .filter(|r| r.outcome != Outcome::Unchanged)
+        .collect();
+    assert!(
+        not_unchanged.is_empty(),
+        "second run changed: {:?}",
+        not_unchanged
+    );
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert!(mutating.is_empty(), "second run ran {:?}", mutating);
+    assert_eq!(tree(root.path()), before);
+    (root, node)
+}
+
+#[tokio::test]
+async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let r = root.path();
+
+    let subuid = fs::read_to_string(r.join("etc/subuid")).unwrap();
+    assert_eq!(
+        subuid,
+        format!("{EXISTING_SUBUID}containers:165536:1000000\n")
+    );
+    assert_eq!(fs::read_to_string(r.join("etc/subgid")).unwrap(), subuid);
+
+    let policy = r.join("etc/skate/policy.yaml");
+    assert_eq!(fs::metadata(&policy).unwrap().mode() & 0o7777, 0o644);
+    assert_eq!(
+        fs::metadata(r.join("etc/skate")).unwrap().mode() & 0o7777,
+        0o755
+    );
+    crate::admission::load_node_policy(&policy).unwrap();
+
+    for f in [
+        "etc/containers/containers.conf",
+        "etc/containers/networks/skate.json",
+        "etc/containers/oci/hooks.d/skatelet-poststart.json",
+        "etc/containers/oci/hooks.d/skatelet-poststop.json",
+        "etc/systemd/resolved.conf.d/skate.conf",
+        "etc/dnsmasq.d/skate.conf",
+        "etc/rsyslog.d/10-skate.conf",
+        "etc/keepalived/keepalived.conf",
+        "etc/systemd/system/skate-routes.service",
+        "var/log/skate.log",
+        "var/lib/skate/ingress/letsencrypt_storage",
+        "var/lib/skate/dns",
+        "var/lib/rsyslog",
+    ] {
+        assert!(r.join(f).exists(), "{f} missing");
+    }
+    let registries = fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap();
+    assert!(registries.starts_with("unqualified-search-registries = [\"docker.io\"]\n"));
+    // Ubuntu leaves short-name-mode alone
+    assert!(registries.contains("#short-name-mode = \"enforcing\""));
+
+    let s = node.state.lock().unwrap();
+    assert!(s.packages.contains("podman") && s.packages.contains("keepalived"));
+    assert!(!s.packages.contains("apparmor"));
+    assert!(!s.enabled.contains("apparmor.service"));
+    for u in [
+        "podman-restart.service",
+        "keepalived.service",
+        "skate-routes.service",
+    ] {
+        assert!(s.enabled.contains(u) && s.active.contains(u), "{u}");
+    }
+    assert_eq!(s.backend, "netavark");
+    assert!(s.images.iter().any(|i| i.contains("coredns")));
+    let passwd = fs::read_to_string(r.join("etc/passwd")).unwrap();
+    assert!(passwd.contains("\ncontainers:") && passwd.contains("\nsyslog:"));
+}
+
+#[tokio::test]
+async fn setup_fedora_converges_then_second_run_changes_nothing() {
+    let (root, node) = converge_twice(Distribution::Fedora).await;
+    let r = root.path();
+    assert_eq!(
+        fs::read_to_string(r.join("etc/selinux/config")).unwrap(),
+        "SELINUXTYPE=targeted\nSELINUX=permissive\n"
+    );
+    let registries = fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap();
+    assert!(
+        registries.contains("\nshort-name-mode=\"permissive\"\n"),
+        "{registries}"
+    );
+    let s = node.state.lock().unwrap();
+    assert_eq!(s.selinux, "Permissive");
+    assert!(!s.enabled.contains("firewalld.service") && !s.active.contains("firewalld.service"));
+}
+
+#[tokio::test]
+async fn setup_peers_are_stored_once() {
+    let (root, _node) = converge_twice(Distribution::Ubuntu).await;
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(root.path().join("var/lib/skate/db.sqlite")),
+    )
+    .await
+    .unwrap();
+    let peers = crate::skatelet::database::peer::list_peers(&db)
+        .await
+        .unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(
+        (
+            peers[0].node_name.as_str(),
+            peers[0].host.as_str(),
+            peers[0].subnet_cidr.as_str()
+        ),
+        ("node-2", "10.0.0.2", "20.2.0.0/16")
+    );
+}
+
+#[tokio::test]
+async fn setup_dry_run_on_fresh_node_plans_and_touches_nothing() {
+    for distribution in [Distribution::Ubuntu, Distribution::Fedora] {
+        let root = fresh_root(&distribution);
+        let node = FakeNode::new(root.path(), fresh_state(&distribution));
+        let before = tree(root.path());
+
+        let results = run(root.path(), &node, &spec(distribution), true)
+            .await
+            .unwrap();
+
+        assert_eq!(tree(root.path()), before, "dry run modified the root");
+        let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+        assert!(mutating.is_empty(), "dry run ran {:?}", mutating);
+        assert!(with(&results, Outcome::Changed).is_empty());
+        let planned: Vec<_> = with(&results, Outcome::Planned)
+            .iter()
+            .map(|r| format!("{}: {}", r.step, r.detail))
+            .collect();
+        for expect in [
+            "packages: install podman keepalived",
+            "peers: set peers: node-2",
+            "policy: write /etc/skate/policy.yaml (missing)",
+            "units: enable skate-routes.service",
+        ] {
+            assert!(
+                planned.iter().any(|p| p == expect),
+                "{expect} not in {planned:#?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn setup_dry_run_after_converging_plans_nothing() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let results = run(root.path(), &node, &spec(Distribution::Ubuntu), true)
+        .await
+        .unwrap();
+    assert!(
+        results.iter().all(|r| r.outcome == Outcome::Unchanged),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn setup_config_change_restarts_only_the_affected_service() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.keepalived_conf.push_str("# changed\n");
+
+    let results = run(root.path(), &node, &spec, false).await.unwrap();
+
+    let changed: Vec<_> = with(&results, Outcome::Changed)
+        .iter()
+        .map(|r| r.detail.clone())
+        .collect();
+    assert_eq!(
+        changed,
+        vec![
+            "write /etc/keepalived/keepalived.conf (content)".to_string(),
+            "restart keepalived.service".to_string()
+        ]
+    );
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert_eq!(mutating, vec!["systemctl restart keepalived.service"]);
+}
+
+#[tokio::test]
+async fn setup_repairs_drifted_file_mode() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let policy = root.path().join("etc/skate/policy.yaml");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o666)).unwrap();
+    node.clear_calls();
+
+    let results = run(root.path(), &node, &spec(Distribution::Ubuntu), false)
+        .await
+        .unwrap();
+
+    assert_eq!(fs::metadata(&policy).unwrap().mode() & 0o7777, 0o644);
+    let changed: Vec<_> = with(&results, Outcome::Changed)
+        .iter()
+        .map(|r| r.detail.clone())
+        .collect();
+    assert_eq!(
+        changed,
+        vec!["write /etc/skate/policy.yaml (mode)".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn setup_invalid_spec_changes_nothing() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let before = tree(root.path());
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.skate_dirs.push("../../etc".into());
+
+    let err = run(root.path(), &node, &spec, false).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("skate_dirs"), "{err:#}");
+    assert!(node.calls().is_empty());
+    assert_eq!(tree(root.path()), before);
+}
+
+#[tokio::test]
+async fn setup_old_podman_fails() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let mut state = fresh_state(&Distribution::Ubuntu);
+    state.packages.insert("podman".into());
+    let node = FakeNode::new(root.path(), state);
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.packages.podman_version = ">=9.0.0".into();
+    let err = run(root.path(), &node, &spec, false).await.unwrap_err();
+    assert!(err.to_string().contains("below the minimum"), "{err:#}");
+}

@@ -224,6 +224,15 @@ mod mock_transport {
             self.record("install_skatelet", "");
             Ok(())
         }
+        async fn admin_provision(
+            &self,
+            _binary: &[u8],
+            spec_json: &[u8],
+            _password: &zeroize::Zeroizing<String>,
+        ) -> Result<(), Box<dyn Error>> {
+            self.record("admin_provision", &String::from_utf8_lossy(spec_json));
+            Ok(())
+        }
         async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource", manifest);
             Ok(Default::default())

@@ -3,10 +3,10 @@
 //! A relay only. It reads the client's hello, replaces its id with the key-bound
 //! `--id`, forwards it, then copies bytes unchanged in both directions. It never
 //! execs or touches files based on input. Until the gateway socket exists (group 7) it
-//! talks to a `skatelet gateway` child process.
+//! connects to the socket-activated root gateway.
 use crate::skatelet::protocol::{self, Hello};
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
 
 /// Relays one session. Returns once the gateway's output has been fully copied to the
@@ -47,22 +47,15 @@ where
     Ok(upstream)
 }
 
+pub(crate) const GATEWAY_SOCKET: &str = "/run/skate/gateway.sock";
+
 pub(crate) fn gateway_client(id: &str) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut child = Command::new(exe)
-        .arg("gateway")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let gateway_in = child.stdin.take().expect("piped stdin");
-    let gateway_out = child.stdout.take().expect("piped stdout");
-    let relayed = relay(id, io::stdin(), io::stdout(), gateway_in, gateway_out);
-    let status = child.wait()?;
-    relayed?;
-    if !status.success() {
-        anyhow::bail!("gateway exited with {}", status);
-    }
+    let gateway = UnixStream::connect(GATEWAY_SOCKET)?;
+    let gateway_out = gateway.try_clone()?;
+    let upstream = relay(id, io::stdin(), io::stdout(), gateway, gateway_out)?;
+    upstream
+        .join()
+        .map_err(|_| anyhow::anyhow!("gateway relay thread panicked"))??;
     Ok(())
 }
 
@@ -171,5 +164,69 @@ mod tests {
             .is_err()
         );
         assert!(to_gateway.0.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use crate::skatelet::gateway_io::tests::SharedBuf;
+    use crate::skatelet::protocol::{Response, VERSION};
+    use std::io::Cursor;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn relay_round_trips_over_a_real_unix_stream_pair() {
+        let mut outbound = vec![];
+        protocol::write_frame(
+            &mut outbound,
+            &Hello {
+                version: VERSION,
+                id: "ignored".into(),
+            },
+        )
+        .unwrap();
+        outbound.extend_from_slice(b"opaque request bytes");
+        let (client_side, mut server_side) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Hello = protocol::read_frame(&mut server_side).unwrap();
+            assert_eq!(hello.id, "socket-bound");
+            let mut request = [0u8; 20];
+            server_side.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"opaque request bytes");
+            let mut reply = Vec::new();
+            protocol::write_frame(
+                &mut reply,
+                &Response::Status {
+                    success: true,
+                    error: None,
+                },
+            )
+            .unwrap();
+            server_side.write_all(&reply).unwrap();
+        });
+        let gateway_out = client_side.try_clone().unwrap();
+        let client_out = SharedBuf::default();
+        relay(
+            "socket-bound",
+            Cursor::new(outbound),
+            client_out.clone(),
+            client_side,
+            gateway_out,
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap();
+        server.join().unwrap();
+        let mut reply = &client_out.0.lock().unwrap()[..];
+        let frame: Response = protocol::read_frame(&mut reply).unwrap();
+        assert_eq!(
+            frame,
+            Response::Status {
+                success: true,
+                error: None
+            }
+        );
     }
 }

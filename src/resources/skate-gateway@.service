@@ -1,0 +1,28 @@
+[Unit]
+Description=Skate deploy gateway connection
+
+[Service]
+ExecStart=/usr/local/bin/skatelet gateway
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+Group=root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Skate state, including pod manifests, cordon markers, and resource data.
+ReadWritePaths=/var/lib/skate
+# CronJob and IPVS monitor units are generated/removed by admitted handlers.
+ReadWritePaths=/etc/systemd/system
+# Rootful Podman persists container and image state here.
+ReadWritePaths=/var/lib/containers
+# Netavark/Podman runtime state is created here.
+ReadWritePaths=/run/containers
+# IPVS monitor state and derived synchronization files live under /run.
+ReadWritePaths=/run
+# apply_play writes a temporary rendered manifest before invoking Podman.
+ReadWritePaths=/tmp

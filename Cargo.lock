@@ -3495,6 +3495,7 @@ dependencies = [
  "deunicode",
  "dialoguer",
  "env_logger",
+ "flate2",
  "fs2",
  "futures",
  "handlebars",
@@ -3513,6 +3514,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "shadow-rs",
  "shellexpand",
  "sqlx",
@@ -3526,6 +3528,7 @@ dependencies = [
  "tokio",
  "uuid",
  "validator",
+ "zeroize",
 ]
 
 [[package]]

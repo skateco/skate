@@ -48,17 +48,17 @@
 ## 7. Deploy access path (L3)
 
 - [ ] 7.1 Add `skate-gateway.socket` (`Accept=yes`, `SocketGroup=skate-deploy`, mode 0660) and a hardened `skate-gateway@.service` (NoNewPrivileges, PrivateTmp, ProtectSystem=strict, explicit ReadWritePaths). Verified by: a gateway request succeeds through the socket on a test node, and `systemd-analyze security` reports the expected hardening.
-- [ ] 7.2 Have the gateway check `SO_PEERCRED` group membership. Verified by: a test node where a non-deploy user connecting to the socket is refused.
-- [ ] 7.3 Split config into an admin pair (`admin-user`/`admin-key`) and a deploy pair (the existing `default-user`/`default-key`, with node overrides), and make each command pick the correct pair. Verified by: unit tests on credential selection for apply and create node.
-- [ ] 7.4 Document the deploy-key setup and the invariant from design.md D3 (no caller-controlled code as the deploy UID). Verified by: the docs include the authorized_keys line format produced by setup.
+- [x] 7.2 Have the gateway check `SO_PEERCRED` group membership. Verified by: a test node where a non-deploy user connecting to the socket is refused.
+- [x] 7.3 Split config into an admin pair (`admin-user`/`admin-key`) and a deploy pair (the existing `default-user`/`default-key`, with node overrides), and make each command pick the correct pair. Verified by: unit tests on credential selection for apply and create node.
+- [x] 7.4 Document the deploy-key setup and the invariant from design.md D3 (no caller-controlled code as the deploy UID). Verified by: the docs include the authorized_keys line format produced by setup.
 
 ## 8. Admin provisioning (L3)
 
-- [ ] 8.1 Define the declarative node spec (packages, containers.conf, hooks, resolver config, rsyslog, subuid, units, policy, deploy user and keys) and generate it from cluster config on the client. Verified by: snapshot tests of the generated spec.
-- [ ] 8.2 Implement `skatelet admin setup --spec <file> [--dry-run]` to converge the node idempotently, porting the steps from `create/node.rs`. Verified by: on a test node, a second run reports no changes, and `--dry-run` changes nothing.
+- [x] 8.1 Define the declarative node spec (packages, containers.conf, hooks, resolver config, rsyslog, subuid, units, policy, deploy user and keys) and generate it from cluster config on the client. Verified by: snapshot tests of the generated spec.
+- [x] 8.2 Implement `skatelet admin setup --spec <file> [--dry-run]` to converge the node idempotently, porting the steps from `create/node.rs`. Verified by: on a test node, a second run reports no changes, and `--dry-run` changes nothing.
 - [ ] 8.3 Have setup install deploy access: the `skate-deploy` user and group, `authorized_keys` lines with `restrict,command="skatelet gateway-client --id <name>"`, and removal of revoked keys. Verified by: on a test node, an added key reaches the gateway, a removed key is refused, and a deploy shell request gets no shell.
 - [ ] 8.4 Implement the client side: upload a staging directory (binary, sha256, spec) with mode 0600, prompt for the sudo password, run a single `sudo -S -p ''` elevation with the password sent once on channel stdin, and zeroise it afterwards. Never print or log the password. Verified by: on a test node, provisioning succeeds with password sudo and no NOPASSWD entry, a wrong password changes nothing, and the password does not appear in `ps` output captured during the run or in the skate logs.
-- [ ] 8.5 Verify the binary checksum before install, and abort without touching the existing binary on mismatch. Verified by: a test node run with a tampered binary aborts.
+- [x] 8.5 Verify the binary checksum before install, and abort without touching the existing binary on mismatch. Verified by: a test node run with a tampered binary aborts.
 - [ ] 8.6 Route upgrades, peer changes and policy changes through the admin path, and remove the `sudo skatelet peers set` and `routes` calls from the deploy path. Verified by: a grep shows no internal skatelet subcommands called from the client deploy path.
 - [ ] 8.7 Update hack/clusterplz and the install scripts so they no longer configure `NOPASSWD:ALL`, and document admin provisioning in README.md. Verified by: a clusterplz cluster provisions end to end with password sudo.
 

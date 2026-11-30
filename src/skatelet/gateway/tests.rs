@@ -791,3 +791,43 @@ async fn create_job_into_skate_is_rejected() {
     assert_eq!(s.audit().operation, "create-job");
     assert_eq!(s.audit().targets[0], "job/skate/backup");
 }
+
+#[test]
+fn peer_credential_policy_allows_root_and_deploy_group_only() {
+    assert!(peer_is_allowed(0, &[]));
+    let name = std::ffi::CString::new("skate-deploy").unwrap();
+    let group = unsafe { libc::getgrnam(name.as_ptr()) };
+    if !group.is_null() {
+        let gid = unsafe { (*group).gr_gid as u32 };
+        assert!(peer_is_allowed(1000, &[gid]));
+        assert!(!peer_is_allowed(1000, &[gid.wrapping_add(1)]));
+    }
+    assert!(!peer_is_allowed(1000, &[]));
+}
+
+#[test]
+fn socket_activated_unit_files_contain_required_directives() {
+    let socket = include_str!("../../resources/skate-gateway.socket");
+    let service = include_str!("../../resources/skate-gateway@.service");
+    for directive in [
+        "ListenStream=/run/skate/gateway.sock",
+        "Accept=yes",
+        "SocketGroup=skate-deploy",
+        "SocketMode=0660",
+    ] {
+        assert!(socket.contains(directive));
+    }
+    for directive in [
+        "ExecStart=/usr/local/bin/skatelet gateway",
+        "StandardInput=socket",
+        "StandardOutput=socket",
+        "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "RestrictSUIDSGID=yes",
+        "LockPersonality=yes",
+    ] {
+        assert!(service.contains(directive));
+    }
+}

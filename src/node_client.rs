@@ -27,6 +27,7 @@ use std::fmt::{Debug, Formatter};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 // TODO - move this to a config file
 const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
@@ -46,9 +47,19 @@ pub trait NodeClient: Send + Sync {
         secret_values: SecretValues,
     ) -> Result<HostInfo, Box<dyn Error>>;
     /// Admin path: host info for provisioning and upgrades. Works before skatelet is
-    /// installed, in which case `skatelet_version` and `system_info` are `None`.
+    /// installed, in which case `skatelet_version` is `None`. Runs without sudo, so
+    /// `system_info` is always `None`.
     async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>>;
     async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>>;
+    /// Admin path: stages the skatelet binary and the node spec, then runs one
+    /// password-authenticated sudo elevation that verifies and installs the binary and
+    /// runs `skatelet admin setup`. See `admin_session`.
+    async fn admin_provision(
+        &self,
+        binary: &[u8],
+        spec_json: &[u8],
+        password: &Zeroizing<String>,
+    ) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
     /// Admin path: `sudo skatelet apply -`, for the admin-only `skate` namespace.
     async fn apply_resource_admin(
@@ -117,6 +128,8 @@ pub struct RealSsh {
     /// The SSH user, sent as the deployer id on gateway sessions.
     pub user: String,
     pub client: Client,
+    /// Separate administrator SSH session used only by admin operations.
+    pub admin_client: Option<Client>,
 }
 
 struct SshExecChannel(russh::Channel<russh::client::Msg>);
@@ -357,6 +370,41 @@ pub(crate) async fn admin_remove_by_manifest(
     admin_result("remove resource", out)
 }
 
+/// The latest skatelet release for `platform`: its version and archive URL.
+pub(crate) async fn skatelet_release_url(
+    platform: &Platform,
+) -> Result<(Version, String), Box<dyn Error>> {
+    let github_client = github::Client::new();
+    let resp = github_client.get_latest_release().await?;
+
+    let version = match resp.version() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR: failed to get skatelet version: {}", e);
+            eprintln!(
+                "ERROR: falling back to version {}",
+                FALLBACK_SKATELET_VERSION
+            );
+            Version::parse(FALLBACK_SKATELET_VERSION.strip_prefix('v').unwrap())?
+        }
+    };
+
+    let download_url = match resp.find_skatelet_archive(platform) {
+        Some(url) => url,
+        None => {
+            eprintln!("ERROR: failed to find skatelet archive for platform");
+            eprintln!("ERROR: falling back to blind url download");
+
+            let (dl_arch, dl_os, dl_gnu) = platform.arch_as_linux_target_triple();
+            format!(
+                "https://github.com/skateco/skate/releases/download/v{version}/skatelet-{dl_arch}-{dl_os}-{dl_gnu}.tar.gz"
+            )
+        }
+    };
+
+    Ok((version, download_url))
+}
+
 impl Debug for RealSsh {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("SshClient")
@@ -418,16 +466,22 @@ impl HostInfo {
 }
 
 impl RealSsh {
-    /// Admin path: host info via a shell script that runs `sudo skatelet system info`.
-    /// Tolerates skatelet not being installed yet.
-    async fn admin_host_info(
-        &self,
-        include_secret_values: bool,
-    ) -> Result<HostInfo, Box<dyn Error>> {
-        let system_info_command = if include_secret_values {
-            "sudo skatelet system info --include-secret-values"
-        } else {
-            "sudo skatelet system info"
+    fn admin_transport(&self) -> Self {
+        let mut transport = self.clone();
+        if let Some(client) = &self.admin_client {
+            transport.client = client.clone();
+        }
+        transport
+    }
+
+    /// Admin path: host info via a shell script. With `system_info` set it also runs
+    /// `sudo skatelet system info` (`Some(true)` includes Secret values); with `None` it
+    /// runs nothing under sudo. Tolerates skatelet not being installed yet.
+    async fn admin_host_info(&self, system_info: Option<bool>) -> Result<HostInfo, Box<dyn Error>> {
+        let system_info_command = match system_info {
+            Some(true) => "sudo skatelet system info --include-secret-values",
+            Some(false) => "sudo skatelet system info",
+            None => "true",
         };
         let command = r#"
 hostname > /tmp/hostname-$$ &
@@ -526,7 +580,10 @@ echo ovs="$(cat /tmp/ovs-$$)";
             })
         }
 
-        if host_info.skatelet_version.is_some() && host_info.system_info.is_none() {
+        if system_info.is_some()
+            && host_info.skatelet_version.is_some()
+            && host_info.system_info.is_none()
+        {
             return Err(anyhow!(
                 "skatelet installed ({}) but failed to return system info",
                 host_info.skatelet_version.unwrap()
@@ -644,6 +701,7 @@ impl NodeClient for RealSsh {
             node_name: node.name.clone(),
             user: node.user.clone().unwrap_or_default(),
             client: ssh_client,
+            admin_client: None,
         })
     }
 
@@ -653,43 +711,16 @@ impl NodeClient for RealSsh {
     ) -> Result<HostInfo, Box<dyn Error>> {
         match secret_values {
             SecretValues::Redacted => gateway_host_info(self, &self.user, &self.node_name).await,
-            SecretValues::Include => self.admin_host_info(true).await,
+            SecretValues::Include => self.admin_transport().admin_host_info(Some(true)).await,
         }
     }
 
     async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
-        self.admin_host_info(false).await
+        self.admin_transport().admin_host_info(None).await
     }
 
     async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>> {
-        let github_client = github::Client::new();
-
-        let resp = github_client.get_latest_release().await?;
-
-        let version = match resp.version() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("ERROR: failed to get skatelet version: {}", e);
-                eprintln!(
-                    "ERROR: falling back to version {}",
-                    FALLBACK_SKATELET_VERSION
-                );
-                Version::parse(FALLBACK_SKATELET_VERSION.strip_prefix('v').unwrap())?
-            }
-        };
-
-        let download_url = match resp.find_skatelet_archive(&platform) {
-            Some(url) => url,
-            None => {
-                eprintln!("ERROR: failed to find skatelet archive for platform");
-                eprintln!("ERROR: falling back to blind url download");
-
-                let (dl_arch, dl_os, dl_gnu) = platform.arch_as_linux_target_triple();
-                format!(
-                    "https://github.com/skateco/skate/releases/download/v{version}/skatelet-{dl_arch}-{dl_os}-{dl_gnu}.tar.gz"
-                )
-            }
-        };
+        let (version, download_url) = skatelet_release_url(&platform).await?;
 
         println!("installing skatelet version {}", version);
 
@@ -701,6 +732,22 @@ impl NodeClient for RealSsh {
 
         Ok(())
     }
+    async fn admin_provision(
+        &self,
+        binary: &[u8],
+        spec_json: &[u8],
+        password: &Zeroizing<String>,
+    ) -> Result<(), Box<dyn Error>> {
+        crate::admin_session::admin_provision(
+            &self.admin_transport(),
+            &self.node_name,
+            binary,
+            spec_json,
+            password,
+        )
+        .await
+    }
+
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
         gateway_apply(self, &self.user, manifest).await
     }
@@ -708,7 +755,7 @@ impl NodeClient for RealSsh {
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        admin_apply(self, manifest).await
+        admin_apply(&self.admin_transport(), manifest).await
     }
     async fn remove_resource(
         &self,
@@ -736,7 +783,7 @@ impl NodeClient for RealSsh {
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        admin_remove_by_manifest(self, manifest).await
+        admin_remove_by_manifest(&self.admin_transport(), manifest).await
     }
     async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>> {
         gateway_cordon(self, &self.user, cordon).await
@@ -908,7 +955,30 @@ impl Node {
             port: self.port.or(Some(22)),
             user: self.user.clone().or(cluster.default_user.clone()),
             key: self.key.clone().or(cluster.default_key.clone()),
+            admin_user: self.admin_user.clone(),
+            admin_key: self.admin_key.clone(),
         }
+    }
+
+    pub(crate) fn with_cluster_admin_defaults(&self, cluster: &Cluster) -> (Node, bool) {
+        let mut selected = self.clone();
+        let has_admin = self.admin_user.is_some()
+            || self.admin_key.is_some()
+            || cluster.admin_user.is_some()
+            || cluster.admin_key.is_some();
+        selected.user = self
+            .admin_user
+            .clone()
+            .or(cluster.admin_user.clone())
+            .or_else(|| self.user.clone())
+            .or(cluster.default_user.clone());
+        selected.key = self
+            .admin_key
+            .clone()
+            .or(cluster.admin_key.clone())
+            .or_else(|| self.key.clone())
+            .or(cluster.default_key.clone());
+        (selected, has_admin)
     }
 }
 
@@ -957,6 +1027,37 @@ mod tests {
 
     const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
 
+    #[test]
+    fn admin_credential_selection_prefers_node_then_cluster_and_falls_back_to_deploy() {
+        let cluster = Cluster {
+            name: "c".into(),
+            admin_user: Some("admin".into()),
+            admin_key: Some("/admin".into()),
+            default_user: Some("deploy".into()),
+            default_key: Some("/deploy".into()),
+            nodes: vec![],
+        };
+        let node = Node {
+            name: "n".into(),
+            admin_user: Some("node-admin".into()),
+            admin_key: None,
+            ..Default::default()
+        };
+        let (selected, configured) = node.with_cluster_admin_defaults(&cluster);
+        assert!(configured);
+        assert_eq!(selected.user.as_deref(), Some("node-admin"));
+        assert_eq!(selected.key.as_deref(), Some("/admin"));
+        let plain = Cluster {
+            admin_user: None,
+            admin_key: None,
+            ..cluster
+        };
+        let (selected, configured) = Node::default().with_cluster_admin_defaults(&plain);
+        assert!(!configured);
+        assert_eq!(selected.user.as_deref(), Some("deploy"));
+        assert_eq!(selected.key.as_deref(), Some("/deploy"));
+    }
+
     fn ok() -> Response {
         Response::Status {
             success: true,
@@ -976,7 +1077,7 @@ mod tests {
     fn sent_request(t: &MockTransport) -> Request {
         let calls = t.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].command, "sudo skatelet gateway-client --id deploy");
+        assert_eq!(calls[0].command, "skatelet gateway-client --id deploy");
         assert!(calls[0].stdin_closed);
         let (hello, request) = calls[0].frames();
         assert_eq!(

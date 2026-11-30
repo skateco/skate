@@ -1,9 +1,11 @@
+mod admin_session;
 mod admission;
 mod apply;
 mod config;
 mod create;
 mod delete;
 mod node_client;
+mod node_spec;
 mod refresh;
 mod scheduler;
 mod skate;

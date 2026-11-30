@@ -16,6 +16,10 @@ pub struct Config {
 #[derive(Serialize, Deserialize, Hash, Clone)]
 pub struct Cluster {
     pub name: String,
+    #[serde(default)]
+    pub admin_user: Option<String>,
+    #[serde(default)]
+    pub admin_key: Option<String>,
     pub default_user: Option<String>,
     pub default_key: Option<String>,
     pub nodes: Vec<Node>,
@@ -37,6 +41,10 @@ pub struct Node {
     pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_key: Option<String>,
 }
 
 impl Config {
@@ -122,6 +130,24 @@ pub fn ensure_config() -> Result<(), SkateError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_cluster_config_defaults_admin_credentials_to_none() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  default-user: deploy\n  nodes:\n  - name: n\n    host: 127.0.0.1\n    subnet_cidr: 10.0.0.0/24\n",
+        )
+        .unwrap();
+        let cluster = &config.clusters[0];
+        assert_eq!(cluster.admin_user, None);
+        assert_eq!(cluster.admin_key, None);
+        assert_eq!(cluster.nodes[0].admin_user, None);
+        assert_eq!(cluster.nodes[0].admin_key, None);
+    }
 }
 
 impl Config {

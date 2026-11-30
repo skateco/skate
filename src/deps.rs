@@ -40,7 +40,7 @@ impl With<dyn ShellExec> for SkateDeps {
 }
 
 #[async_trait]
-pub trait SshManager {
+pub trait SshManager: Sync {
     async fn node_connect(
         &self,
         cluster: &Cluster,
@@ -50,6 +50,19 @@ pub trait SshManager {
         &self,
         cluster: &Cluster,
     ) -> (Option<NodeClients>, Option<NodeClientErrors>);
+    async fn node_connect_admin(
+        &self,
+        cluster: &Cluster,
+        node: &Node,
+    ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+        self.node_connect(cluster, node).await
+    }
+    async fn cluster_connect_admin(
+        &self,
+        cluster: &Cluster,
+    ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+        self.cluster_connect(cluster).await
+    }
 }
 
 pub struct RealSshManager {}
@@ -61,6 +74,35 @@ impl RealSshManager {
     ) -> Result<Box<dyn NodeClient>, NodeClientError> {
         let node = node.with_cluster_defaults(cluster);
         match RealSsh::connect(&node).await {
+            Ok(mut c) => {
+                let (admin_node, configured) = node.with_cluster_admin_defaults(cluster);
+                if configured {
+                    c.admin_client = Some(RealSsh::connect(&admin_node).await?.client);
+                } else {
+                    eprintln!(
+                        "warning: no admin credential configured for cluster {}; falling back to deploy credential",
+                        cluster.name
+                    );
+                    c.admin_client = Some(c.client.clone());
+                }
+                Ok(Box::new(c))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn _node_connect_admin(
+        cluster: &Cluster,
+        node: &Node,
+    ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+        let (admin, configured) = node.with_cluster_admin_defaults(cluster);
+        if !configured {
+            eprintln!(
+                "warning: no admin credential configured for cluster {}; falling back to deploy credential",
+                cluster.name
+            );
+        }
+        match RealSsh::connect(&admin).await {
             Ok(c) => Ok(Box::new(c)),
             Err(e) => Err(e),
         }
@@ -105,6 +147,41 @@ impl SshManager for RealSshManager {
             match errs.len() {
                 0 => None,
                 _ => Some(NodeClientErrors { errors: errs }),
+            },
+        )
+    }
+    async fn node_connect_admin(
+        &self,
+        cluster: &Cluster,
+        node: &Node,
+    ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+        Self::_node_connect_admin(cluster, node).await
+    }
+    async fn cluster_connect_admin(
+        &self,
+        cluster: &Cluster,
+    ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+        let fut: FuturesUnordered<_> = cluster
+            .nodes
+            .iter()
+            .map(|n| Self::_node_connect_admin(cluster, n))
+            .collect();
+        let results: Vec<_> = fut.collect().await;
+        let (clients, errs): (Vec<_>, Vec<NodeClientError>) =
+            results.into_iter().partition_map(|r| match r {
+                Ok(c) => Either::Left(c),
+                Err(e) => Either::Right(e),
+            });
+        (
+            if clients.is_empty() {
+                None
+            } else {
+                Some(NodeClients { clients })
+            },
+            if errs.is_empty() {
+                None
+            } else {
+                Some(NodeClientErrors { errors: errs })
             },
         )
     }

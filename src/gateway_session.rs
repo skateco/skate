@@ -33,7 +33,7 @@
 //! refused, version mismatch at the relay, a crash) becomes [`GatewayError::Transport`]
 //! with whatever the remote process wrote to the channel's stderr.
 //!
-//! The session still runs `sudo skatelet gateway-client` until the deploy path gets its
+//! The session still runs `skatelet gateway-client` until the deploy path gets its
 //! forced command and socket (group 7); the command is in one place, [`gateway_command`].
 use crate::skatelet::protocol::{self, Hello, Request, Response};
 use async_trait::async_trait;
@@ -120,9 +120,8 @@ fn valid_deployer_id(id: &str) -> bool {
 }
 
 /// The remote command for a deploy session.
-// TODO(group 7): drop sudo once the forced command and gateway socket exist.
 pub fn gateway_command(deployer_id: &str) -> String {
-    format!("sudo skatelet gateway-client --id {}", deployer_id)
+    format!("skatelet gateway-client --id {}", deployer_id)
 }
 
 /// The bytes a session writes to the channel: a hello frame then the request frame.
@@ -298,7 +297,7 @@ mod tests {
             .unwrap();
         let calls = t.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].command, "sudo skatelet gateway-client --id deploy");
+        assert_eq!(calls[0].command, "skatelet gateway-client --id deploy");
         assert!(calls[0].stdin_closed);
         let (hello, request) = calls[0].frames();
         assert_eq!(
