@@ -29,6 +29,7 @@ fn request() -> impl Strategy<Value = Request> {
                 name,
                 namespace,
                 follow,
+                tail: None,
             }
         }),
         Just(Request::Cordon),

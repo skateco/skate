@@ -109,10 +109,17 @@ enum Action {
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed(DeleteArgs),
     GetInfo,
-    Logs { source: LogSource, follow: bool },
+    Logs {
+        source: LogSource,
+        follow: bool,
+        tail: Option<u32>,
+    },
     Cordon,
     Uncordon,
-    CreateJob { namespace: String, job: JobArgs },
+    CreateJob {
+        namespace: String,
+        job: JobArgs,
+    },
 }
 
 struct Prepared {
@@ -277,6 +284,7 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
             name,
             namespace,
             follow,
+            tail,
         } => {
             dns1123_label("namespace", &namespace).map_err(|e| no_targets(e.to_string()))?;
             let source = match kind.as_str() {
@@ -299,7 +307,11 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
                 _ => return Err(no_targets(format!("unsupported kind for logs: {:?}", kind))),
             };
             Ok(Prepared {
-                action: Action::Logs { source, follow },
+                action: Action::Logs {
+                    source,
+                    follow,
+                    tail,
+                },
                 targets: vec![format!("{}/{}/{}", kind, namespace, name)],
                 namespaces: BTreeSet::from([namespace]),
             })
@@ -391,12 +403,16 @@ fn stream_commands(program: &str, argvs: Vec<Vec<String>>, sink: &FrameSink) -> 
     }
 }
 
-fn podman_logs_argv(follow: bool, pod: &str) -> Vec<String> {
+fn podman_logs_argv(follow: bool, tail: Option<u32>, pod: &str) -> Vec<String> {
     let mut argv: Vec<String> = ["pod", "logs", "--names", "--timestamps"]
         .map(String::from)
         .to_vec();
     if follow {
         argv.push("--follow".to_string());
+    }
+    if let Some(tail) = tail {
+        argv.push("--tail".to_string());
+        argv.push(tail.to_string());
     }
     argv.push("--".to_string());
     argv.push(pod.to_string());
@@ -408,12 +424,15 @@ fn run_logs<D: GatewayDeps>(
     config: &GatewayConfig,
     source: LogSource,
     follow: bool,
+    tail: Option<u32>,
     sink: &FrameSink,
 ) -> Result<(), String> {
     match source {
-        LogSource::Pod(pod) => {
-            stream_commands(&config.podman, vec![podman_logs_argv(follow, &pod)], sink)
-        }
+        LogSource::Pod(pod) => stream_commands(
+            &config.podman,
+            vec![podman_logs_argv(follow, tail, &pod)],
+            sink,
+        ),
         LogSource::Owned {
             kind,
             name,
@@ -441,7 +460,7 @@ fn run_logs<D: GatewayDeps>(
                 .lines()
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
-                .map(|id| podman_logs_argv(follow, id))
+                .map(|id| podman_logs_argv(follow, tail, id))
                 .collect();
             if argvs.is_empty() {
                 let _ = sink.output(
@@ -503,7 +522,11 @@ async fn dispatch<D: GatewayDeps>(
             sink.output(Stream::Stdout, format!("{}\n", json))
                 .map_err(|e| e.to_string())
         }
-        Action::Logs { source, follow } => run_logs(deps, config, source, follow, sink),
+        Action::Logs {
+            source,
+            follow,
+            tail,
+        } => run_logs(deps, config, source, follow, tail, sink),
         Action::Cordon => cordon_at(&config.var_path).map_err(|e| e.to_string()),
         Action::Uncordon => uncordon_at(&config.var_path).map_err(|e| e.to_string()),
         Action::CreateJob { namespace, job } => {

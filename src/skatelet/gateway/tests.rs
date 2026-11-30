@@ -407,6 +407,7 @@ async fn logs_pod_runs_fixed_argv_and_streams_output() {
             name: "dpl-app-1".into(),
             namespace: "web".into(),
             follow: true,
+            tail: None,
         })
         .await;
     s.assert_ok();
@@ -428,6 +429,7 @@ async fn logs_cronjob_reads_its_unit_journal() {
             name: "backup".into(),
             namespace: "web".into(),
             follow: false,
+            tail: None,
         })
         .await;
     s.assert_ok();
@@ -446,6 +448,7 @@ async fn logs_deployment_lists_pods_by_label_without_a_shell() {
             name: "app".into(),
             namespace: "web".into(),
             follow: false,
+            tail: None,
         })
         .await;
     s.assert_ok();
@@ -468,6 +471,7 @@ async fn logs_failure_is_reported() {
             name: "app".into(),
             namespace: "web".into(),
             follow: false,
+            tail: None,
         })
         .await;
     assert!(!s.success);
@@ -488,6 +492,7 @@ async fn logs_rejects_bad_kind_and_injected_names() {
                 name: name.into(),
                 namespace: "web".into(),
                 follow: false,
+                tail: None,
             })
             .await;
         assert!(!s.success, "{} {}", kind, name);

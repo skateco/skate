@@ -32,6 +32,8 @@ pub enum Request {
         name: String,
         namespace: String,
         follow: bool,
+        #[serde(default)]
+        tail: Option<u32>,
     },
     Cordon,
     Uncordon,
