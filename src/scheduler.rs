@@ -8,6 +8,7 @@ mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
 
+use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
 use crate::skatelet::database::resource::ResourceType;
@@ -28,6 +29,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct ScheduleResult {
@@ -47,6 +49,9 @@ pub trait Scheduler {
 
 pub struct DefaultScheduler {
     pod_scheduler: PodScheduler,
+    /// Credentials for admin-path operations (`needs_admin_path`). The password is only
+    /// prompted when one is first needed.
+    admin: Arc<AdminSession>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,8 +132,6 @@ pub struct NodeSelection {
 /// Whether a resource touches a namespace the gateway reserves for admin operations
 /// (`skate`: coredns, ingress, the ClusterIssuer), so it must go through the admin path.
 /// The rule is the gateway's own, so the two can't drift.
-// TODO(group 7): the admin path needs the admin credentials (`admin-user`/`admin-key`)
-// once deploy keys are restricted to the gateway; today it reuses the deploy connection.
 pub(crate) fn needs_admin_path(resource: &SupportedResources) -> bool {
     crate::skatelet::gateway::resource_namespaces(resource)
         .iter()
@@ -136,37 +139,50 @@ pub(crate) fn needs_admin_path(resource: &SupportedResources) -> bool {
 }
 
 /// Applies a serialized resource on a node, through the gateway unless it targets an
-/// admin-only namespace.
+/// admin-only namespace, in which case it elevates with `admin`.
 pub(crate) async fn apply_on_node(
     client: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
     resource: &SupportedResources,
     manifest: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
     if needs_admin_path(resource) {
-        client.apply_resource_admin(manifest).await
+        client.apply_resource_admin(admin, manifest).await
     } else {
         client.apply_resource(manifest).await
     }
 }
 
 /// Removes a serialized resource from a node, through the gateway unless it targets an
-/// admin-only namespace.
+/// admin-only namespace, in which case it elevates with `admin`.
 pub(crate) async fn remove_on_node(
     client: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
     resource: &SupportedResources,
     manifest: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
     if needs_admin_path(resource) {
-        client.remove_resource_by_manifest_admin(manifest).await
+        client
+            .remove_resource_by_manifest_admin(admin, manifest)
+            .await
     } else {
         client.remove_resource_by_manifest(manifest).await
     }
 }
 
 impl DefaultScheduler {
+    /// A scheduler with its own admin session, prompting on the terminal if an admin-path
+    /// resource is scheduled.
     pub fn new() -> Self {
+        Self::with_admin_session(Arc::new(AdminSession::interactive()))
+    }
+
+    /// A scheduler sharing `admin` with the rest of the command, so the sudo password is
+    /// prompted at most once.
+    pub fn with_admin_session(admin: Arc<AdminSession>) -> Self {
         DefaultScheduler {
             pod_scheduler: PodScheduler::new(),
+            admin,
         }
     }
     fn next_generation(existing: Option<&CatalogueItem>) -> i64 {
@@ -908,6 +924,7 @@ impl DefaultScheduler {
 
     async fn remove_existing(
         conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
         resource: ScheduledOperation,
     ) -> Result<(String, String), Box<dyn Error>> {
         let node = resource
@@ -923,7 +940,8 @@ impl DefaultScheduler {
 
         let manifest =
             serde_yaml::to_string(&resource.resource).context("failed to serialize manifest")?;
-        let remove_result = remove_on_node(conn.as_ref(), &resource.resource, &manifest).await;
+        let remove_result =
+            remove_on_node(conn.as_ref(), admin, &resource.resource, &manifest).await;
 
         if let Err(hook_err) = hook_result {
             return Err(hook_err);
@@ -940,6 +958,8 @@ impl DefaultScheduler {
         dry_run: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
         let mut result: Vec<ScheduledOperation> = vec![];
+        let cluster_name = state.cluster_name.clone();
+        let admin = self.admin.cluster(&cluster_name);
 
         for (_name, ops) in plan.actions {
             for mut op in ops {
@@ -961,7 +981,7 @@ impl DefaultScheduler {
                             continue;
                         }
 
-                        match Self::remove_existing(conns, op.clone()).await {
+                        match Self::remove_existing(conns, admin, op.clone()).await {
                             Ok((_, stderr)) => {
                                 // println!("{}", stdout.trim());
                                 if !stderr.is_empty() {
@@ -1087,7 +1107,8 @@ impl DefaultScheduler {
                         let serialized = serde_yaml::to_string(&op.resource)
                             .context("failed to serialize object")?;
 
-                        match apply_on_node(client.as_ref(), &op.resource, &serialized).await {
+                        match apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
+                        {
                             Ok((_, stderr)) => {
                                 // if !stdout.trim().is_empty() {
                                 //     stdout.trim().split("\n").for_each(|line| println!("{} - {}", node_name, line));
@@ -1719,10 +1740,18 @@ volumes:
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: apps\nspec:\n  containers: []\n",
         );
         let client = MockNodeClient::new("n1");
-        apply_on_node(&client, &issuer[0], "issuer").await.unwrap();
-        apply_on_node(&client, &pod[0], "pod").await.unwrap();
-        remove_on_node(&client, &issuer[0], "issuer").await.unwrap();
-        remove_on_node(&client, &pod[0], "pod").await.unwrap();
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        let admin = session.cluster("c");
+        apply_on_node(&client, admin, &issuer[0], "issuer")
+            .await
+            .unwrap();
+        apply_on_node(&client, admin, &pod[0], "pod").await.unwrap();
+        remove_on_node(&client, admin, &issuer[0], "issuer")
+            .await
+            .unwrap();
+        remove_on_node(&client, admin, &pod[0], "pod")
+            .await
+            .unwrap();
         let calls: Vec<_> = client
             .calls()
             .into_iter()
@@ -1737,6 +1766,70 @@ volumes:
                 "remove_resource_by_manifest pod",
             ]
         );
+    }
+
+    /// `skate apply` of a skate-namespace resource (a ClusterIssuer) on two nodes: the
+    /// scheduler elevates through its admin session, prompting once, and sends the
+    /// manifest on stdin after the password line.
+    #[tokio::test]
+    async fn scheduling_a_skate_namespace_resource_uses_the_admin_session() {
+        use crate::admin_session::testing::{ScriptedPrompt, sudo_ok};
+        use crate::test_helpers::ssh_mocks::{MockNodeClient, MockTransport};
+        let issuer = fixed_up(include_str!("../hack/test-cluster-issuer.yaml"));
+        let transports: Vec<_> = (0..2)
+            .map(|_| {
+                let t = MockTransport::default();
+                t.push_events(sudo_ok("")); // password check
+                t.push_events(sudo_ok("applied\n"));
+                t
+            })
+            .collect();
+        let clients: Vec<MockNodeClient> = transports
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                MockNodeClient::new(&format!("node-{}", i + 1)).with_admin_transport(t.clone())
+            })
+            .collect();
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let mut state = ClusterState {
+            cluster_name: "c".to_string(),
+            nodes: vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+        };
+        let prompt = ScriptedPrompt::new(&["pw"]);
+        let scheduler = DefaultScheduler::with_admin_session(Arc::new(prompt.session()));
+
+        let result = scheduler
+            .schedule(&conns, &mut state, issuer, false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.placements.len(), 2);
+        assert!(result.placements.iter().all(|p| p.error.is_none()));
+        assert_eq!(
+            prompt.prompts(),
+            vec!["sudo password for the admin user on cluster c"]
+        );
+        for (c, t) in clients.iter().zip(&transports) {
+            let ops: Vec<_> = c.calls().into_iter().map(|(op, _)| op).collect();
+            assert_eq!(ops, vec!["apply_resource_admin"]);
+            let calls = t.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].command.starts_with("sudo -k -S -p '' sh -c '"));
+            assert!(calls[1].command.ends_with("\nskatelet apply -'"));
+            let stdin = String::from_utf8(calls[1].stdin.clone()).unwrap();
+            assert!(stdin.starts_with("pw\nSKATE-PAYLOAD-1\n"), "{stdin}");
+            assert!(stdin.contains("kind: ClusterIssuer"));
+            assert!(calls.iter().all(|c| !c.command.contains("pw\n")));
+        }
     }
 
     #[test]

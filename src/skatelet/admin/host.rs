@@ -190,6 +190,22 @@ impl<'a> Host<'a> {
         self.lookup_id("/etc/group", group)
     }
 
+    pub fn home_dir(&self, user: &str) -> Option<String> {
+        let contents = fs::read_to_string(self.path("/etc/passwd")).ok()?;
+        contents.lines().find_map(|l| {
+            let mut f = l.split(':');
+            if f.next()? != user {
+                return None;
+            }
+            let home = f.nth(4)?;
+            if home.is_empty() {
+                None
+            } else {
+                Some(home.to_string())
+            }
+        })
+    }
+
     fn ids(&self, owner: (&str, &str)) -> anyhow::Result<(u32, u32)> {
         let uid = self
             .uid(owner.0)

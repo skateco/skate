@@ -171,6 +171,7 @@ mod tests {
                 admin_key: None,
                 default_user: None,
                 default_key: None,
+                deploy_keys: vec![],
                 nodes: vec![Node {
                     name: "node-1".to_string(),
                     host: "127.0.0.1".to_string(),

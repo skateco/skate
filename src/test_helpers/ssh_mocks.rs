@@ -29,9 +29,9 @@ pub use mock_transport::*;
 
 #[cfg(test)]
 mod mock_transport {
+    use crate::admin_session::ClusterAdmin;
     use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport};
     use crate::node_client::{HostInfo, NodeClient, NodeClientError, SecretValues};
-    use crate::skate::Platform;
     use crate::skatelet::database::resource::ResourceType;
     use crate::skatelet::protocol::{self, Hello, Request, Response};
     use async_trait::async_trait;
@@ -148,11 +148,13 @@ mod mock_transport {
         }
     }
 
-    /// A `NodeClient` that records which operation was called and with what.
+    /// A `NodeClient` that records which operation was called and with what. With an
+    /// admin transport, the admin operations also run the real admin path on it.
     #[derive(Clone, Default)]
     pub struct MockNodeClient {
         pub name: String,
         calls: Arc<Mutex<Vec<(String, String)>>>,
+        admin_transport: Option<MockTransport>,
     }
 
     impl MockNodeClient {
@@ -161,6 +163,11 @@ mod mock_transport {
                 name: name.to_string(),
                 ..Default::default()
             }
+        }
+
+        pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
+            self.admin_transport = Some(t);
+            self
         }
 
         /// `(operation, argument)` pairs, in call order.
@@ -211,26 +218,30 @@ mod mock_transport {
         }
         async fn get_node_system_info(
             &self,
-            secret_values: SecretValues,
+            secret_values: SecretValues<'_>,
         ) -> Result<HostInfo, Box<dyn Error>> {
             self.record("get_node_system_info", &format!("{:?}", secret_values));
+            if let (SecretValues::Include(admin), Some(t)) = (secret_values, &self.admin_transport)
+            {
+                crate::admin_session::admin_system_info_with_secrets(admin, t, &self.name).await?;
+            }
             Ok(HostInfo::default())
         }
         async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
             self.record("get_node_bootstrap_info", "");
             Ok(HostInfo::default())
         }
-        async fn install_skatelet(&self, _: Platform) -> Result<(), Box<dyn Error>> {
-            self.record("install_skatelet", "");
-            Ok(())
-        }
         async fn admin_provision(
             &self,
-            _binary: &[u8],
+            admin: ClusterAdmin<'_>,
+            binary: Option<&[u8]>,
             spec_json: &[u8],
-            _password: &zeroize::Zeroizing<String>,
         ) -> Result<(), Box<dyn Error>> {
             self.record("admin_provision", &String::from_utf8_lossy(spec_json));
+            if let Some(t) = &self.admin_transport {
+                crate::admin_session::admin_provision(admin, t, &self.name, binary, spec_json)
+                    .await?;
+            }
             Ok(())
         }
         async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
@@ -239,10 +250,14 @@ mod mock_transport {
         }
         async fn apply_resource_admin(
             &self,
+            admin: ClusterAdmin<'_>,
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource_admin", manifest);
-            Ok(Default::default())
+            match &self.admin_transport {
+                Some(t) => crate::admin_session::admin_apply(admin, t, &self.name, manifest).await,
+                None => Ok(Default::default()),
+            }
         }
         async fn remove_resource(
             &self,
@@ -265,10 +280,17 @@ mod mock_transport {
         }
         async fn remove_resource_by_manifest_admin(
             &self,
+            admin: ClusterAdmin<'_>,
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("remove_resource_by_manifest_admin", manifest);
-            Ok(Default::default())
+            match &self.admin_transport {
+                Some(t) => {
+                    crate::admin_session::admin_remove_by_manifest(admin, t, &self.name, manifest)
+                        .await
+                }
+                None => Ok(Default::default()),
+            }
         }
         async fn execute_stdout(&self, cmd: &str, _: bool, _: bool) -> Result<(), Box<dyn Error>> {
             self.record("execute_stdout", cmd);

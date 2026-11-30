@@ -136,6 +136,18 @@
       "content": "[Unit]\nDescription=Add static routes for skate\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/skatelet routes\nUser=root\nGroup=root\n\n[Install]\nWantedBy=multi-user.target",
       "enable": true,
       "start": true
+    },
+    {
+      "name": "skate-gateway.socket",
+      "content": "[Unit]\nDescription=Skate deploy gateway socket\n\n[Socket]\nListenStream=/run/skate/gateway.sock\nAccept=yes\nSocketUser=root\nSocketGroup=skate-deploy\nSocketMode=0660\nDirectoryMode=0755\n\n[Install]\nWantedBy=sockets.target\n",
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "skate-gateway@.service",
+      "content": "[Unit]\nDescription=Skate deploy gateway connection\n\n[Service]\nExecStart=/usr/local/bin/skatelet gateway\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUser=root\nGroup=root\n# Deliberately NOT sandboxed (no ProtectSystem, PrivateTmp, ProtectHome,\n# NoNewPrivileges, RestrictSUIDSGID, ...). The gateway starts containers via\n# `podman kube play`, and conmon and the containers inherit this unit's mount\n# namespace and no_new_privs: they would see a read-only host, a private /tmp,\n# and lose setuid. Isolation comes from the socket permissions\n# (root:skate-deploy 0660), the SO_PEERCRED check, the gateway's operation\n# allowlist and default-deny admission. See design D3.\n",
+      "enable": false,
+      "start": false
     }
   ],
   "disable_units": [
@@ -153,8 +165,8 @@
     "ghcr.io/skateco/coredns:2.0.0"
   ],
   "deploy": {
-    "user": null,
-    "group": null,
+    "user": "skate-deploy",
+    "group": "skate-deploy",
     "keys": []
   }
 }

@@ -5,7 +5,9 @@
 //! run with the same spec changes nothing and restarts nothing.
 
 use super::host::{Host, Outcome, Restart};
-use crate::node_spec::{NodeSpec, PackageManager, validate_podman_version_req};
+use crate::node_spec::{
+    DEPLOY_GROUP, DEPLOY_USER, NodeSpec, PackageManager, validate_podman_version_req,
+};
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::peer::{Peer, delete_peers, list_peers, upsert_peer};
 use anyhow::{Context, anyhow};
@@ -45,6 +47,7 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     kernel_security(h, spec)?;
     dns(h, spec)?;
     policy(h, spec)?;
+    deploy(h, spec)?;
     units(h, spec)?;
     restarts(h)?;
     Ok(())
@@ -107,6 +110,17 @@ fn packages(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Creates a system group if missing.
+fn ensure_group(h: &mut Host, step: &str, group: &str) -> anyhow::Result<()> {
+    if h.gid(group).is_some() {
+        h.unchanged(step, format!("group {group}"));
+        return Ok(());
+    }
+    h.change(step, format!("create group {group}"), |h| {
+        h.run("groupadd", &["--system", group])
+    })
 }
 
 /// Creates a system account without a home or login shell.
@@ -480,6 +494,66 @@ fn policy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         spec.policy.as_bytes(),
         0o644,
         ROOT,
+    )?;
+    Ok(())
+}
+
+/// Converges the `skate-deploy` group and user, and writes `~skate-deploy/.ssh/authorized_keys`
+/// with forced-command lines owned by `root:skate-deploy` so the deploy account cannot alter
+/// its own keys.
+fn deploy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let user = spec.deploy.user.as_deref().unwrap_or(DEPLOY_USER);
+    let group = spec.deploy.group.as_deref().unwrap_or(DEPLOY_GROUP);
+    ensure_group(h, "deploy", group)?;
+
+    if h.uid(user).is_some() {
+        h.unchanged("deploy", format!("user {user}"));
+    } else {
+        let home = format!("/home/{user}");
+        // sshd runs forced commands through the user's login shell, so /usr/sbin/nologin
+        // would reject every deploy connection. Use /bin/sh and rely on `restrict` plus
+        // the forced command in authorized_keys for lockdown.
+        h.change("deploy", format!("create user {user}"), |h| {
+            h.run(
+                "useradd",
+                &[
+                    "--system",
+                    "--create-home",
+                    "--home-dir",
+                    &home,
+                    "--gid",
+                    group,
+                    "--password",
+                    "!",
+                    "--shell",
+                    "/bin/sh",
+                    user,
+                ],
+            )
+        })?;
+    }
+
+    let home = h
+        .home_dir(user)
+        .filter(|d| d != "/")
+        .unwrap_or_else(|| format!("/home/{user}"));
+    h.ensure_dir("deploy", &home, Some(0o750), Some(("root", group)))?;
+    let ssh_dir = format!("{home}/.ssh");
+    h.ensure_dir("deploy", &ssh_dir, Some(0o750), Some(("root", group)))?;
+
+    let mut authorized_keys = String::new();
+    for k in &spec.deploy.keys {
+        authorized_keys.push_str(&format!(
+            "restrict,command=\"/usr/local/bin/skatelet gateway-client --id {}\" {}\n",
+            k.id, k.public_key
+        ));
+    }
+    h.ensure_file(
+        "deploy",
+        &format!("{ssh_dir}/authorized_keys"),
+        authorized_keys.as_bytes(),
+        0o640,
+        ("root", group),
     )?;
     Ok(())
 }

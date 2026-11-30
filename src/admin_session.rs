@@ -1,19 +1,37 @@
-//! The client side of the admin path (design.md D5): stage the skatelet binary and the
-//! node spec in the admin's home, then run one password-authenticated sudo elevation
-//! that verifies, installs and runs `skatelet admin setup`.
+//! The client side of the admin path (design.md D5).
 //!
-//! The sudo password is written once to the elevation's channel stdin. It never goes
-//! into a command line, the environment, a file, a log or printed output, and the
-//! buffers holding it are zeroised when dropped.
+//! Every privileged command on a node goes through [`ClusterAdmin::run_sudo`], which runs
+//! `sudo -k -S -p '' sh -c '<fixed command>'` on the admin SSH connection and writes the
+//! sudo password once, as the first line of the channel's stdin, followed by any payload
+//! (a manifest). `-k` ignores cached sudo credentials, so every admin call needs the
+//! password; `-p ''` keeps the prompt out of the output.
+//!
+//! The password is prompted at most once per CLI command and cluster, held in an
+//! [`AdminSession`] for the command's lifetime, and zeroised when the session is dropped.
+//! If sudo rejects it on a node, the user is told which node and asked again. It never
+//! goes into a command line, the environment, a file, a log or printed output.
+//!
+//! Provisioning, upgrades and peer changes stage files in the admin's home, then run one
+//! elevation that verifies and installs them and runs `skatelet admin setup`.
 
-use crate::gateway_session::{ChannelEvent, ExecTransport, exec_with_stdin};
+use crate::gateway_session::{ChannelEvent, ExecOutput, ExecTransport, exec_with_stdin};
 use anyhow::{anyhow, bail};
 use colored::Colorize;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::fmt;
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 pub const SKATELET_INSTALL_PATH: &str = "/usr/local/bin/skatelet";
+
+/// Admin commands run under sudo. Fixed strings: values reach them only on stdin.
+pub const ADMIN_APPLY_COMMAND: &str = "skatelet apply -";
+pub const ADMIN_DELETE_COMMAND: &str = "skatelet delete -";
+pub const ADMIN_INFO_WITH_SECRETS_COMMAND: &str = "skatelet system info --include-secret-values";
+/// Checks the password before a command that has a payload; see `run_sudo`.
+const VERIFY_COMMAND: &str = "true";
 
 /// Creates a private staging directory in the admin's home and prints its path.
 const STAGE_MKDIR_COMMAND: &str = "umask 077 && mktemp -d \"$HOME/.skate-stage.XXXXXX\"";
@@ -21,11 +39,337 @@ const STAGE_MKDIR_COMMAND: &str = "umask 077 && mktemp -d \"$HOME/.skate-stage.X
 /// Exit status of the elevation script when a staged file fails its checksum.
 const CHECKSUM_MISMATCH_EXIT: u32 = 3;
 
+/// The line written after the password when a payload follows. The command checks it
+/// before reading the payload, so if sudo ever doesn't read the password (eg a
+/// `NOPASSWD` rule), the password is not passed on to the command as input.
+const PAYLOAD_MARKER: &str = "SKATE-PAYLOAD-1";
+/// Exit status when the line after the password is not `PAYLOAD_MARKER`.
+const STDIN_GUARD_EXIT: u32 = 4;
+const STDIN_GUARD_MESSAGE: &str = "skate: sudo did not read the password";
+
+/// Password attempts per admin call before giving up.
+const MAX_PASSWORD_ATTEMPTS: usize = 3;
+
+/// Asks the user for the sudo password.
+pub trait PasswordPrompt: Send + Sync {
+    fn prompt(&self, message: &str) -> anyhow::Result<Zeroizing<String>>;
+}
+
+/// Prompts on the local terminal, without echo. Fails without a terminal, so admin
+/// operations can't run unattended.
+pub struct TerminalPrompt;
+
+impl PasswordPrompt for TerminalPrompt {
+    fn prompt(&self, message: &str) -> anyhow::Result<Zeroizing<String>> {
+        let password = dialoguer::Password::new()
+            .with_prompt(message)
+            .allow_empty_password(true)
+            .interact()
+            .map_err(|e| anyhow!("failed to read the sudo password: {}", e))?;
+        Ok(Zeroizing::new(password))
+    }
+}
+
+/// The admin credentials of one CLI command: the sudo password per cluster, prompted on
+/// first use and dropped (zeroised) with the session.
+pub struct AdminSession {
+    prompt: Box<dyn PasswordPrompt>,
+    passwords: Mutex<HashMap<String, Zeroizing<String>>>,
+    /// `(cluster, node)` pairs where sudo has accepted the cached password.
+    verified: Mutex<HashSet<(String, String)>>,
+}
+
+impl Default for AdminSession {
+    fn default() -> Self {
+        Self::interactive()
+    }
+}
+
+impl AdminSession {
+    /// Prompts on the terminal when a password is first needed.
+    pub fn interactive() -> Self {
+        Self::with_prompt(Box::new(TerminalPrompt))
+    }
+
+    pub fn with_prompt(prompt: Box<dyn PasswordPrompt>) -> Self {
+        AdminSession {
+            prompt,
+            passwords: Mutex::new(HashMap::new()),
+            verified: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// The session's admin credentials for one cluster.
+    pub fn cluster<'a>(&'a self, cluster: &'a str) -> ClusterAdmin<'a> {
+        ClusterAdmin {
+            session: self,
+            cluster,
+        }
+    }
+}
+
+/// An [`AdminSession`] bound to one cluster: what admin operations take.
+#[derive(Clone, Copy)]
+pub struct ClusterAdmin<'a> {
+    session: &'a AdminSession,
+    cluster: &'a str,
+}
+
+impl fmt::Debug for ClusterAdmin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClusterAdmin({})", self.cluster)
+    }
+}
+
+fn sudo_wrong_password(stderr: &str) -> bool {
+    [
+        "incorrect password",
+        "Sorry, try again",
+        "no password was provided",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m))
+}
+
+fn sudo_not_permitted(stderr: &str) -> bool {
+    [
+        "not in the sudoers",
+        "is not allowed to run sudo",
+        "may not run sudo",
+        "a password is required",
+    ]
+    .iter()
+    .any(|m| stderr.contains(m))
+}
+
+/// The command line for running `command` as root: `sudo -k -S -p '' sh -c '...'`.
+///
+/// Without a payload, the command's stdin is `/dev/null`. With one, the command first
+/// checks for `PAYLOAD_MARKER` and then reads the payload from stdin. `command` is
+/// fixed text (or built only from validated values) and may not contain `'`.
+pub fn sudo_command(command: &str, payload: bool) -> anyhow::Result<String> {
+    Ok(format!(
+        "sudo -k -S -p '' sh -c '{}'",
+        sudo_script(command, payload)?
+    ))
+}
+
+/// The script `sudo_command` runs with `sh -c`: the stdin guard, then `command`.
+fn sudo_script(command: &str, payload: bool) -> anyhow::Result<String> {
+    if command.contains('\'') {
+        bail!("refusing a sudo command that contains a single quote");
+    }
+    let guard = if payload {
+        format!(
+            r#"IFS= read -r l && [ "$l" = {PAYLOAD_MARKER} ] || {{ echo "{STDIN_GUARD_MESSAGE} (is NOPASSWD set for the admin user?); refusing" >&2; exit {STDIN_GUARD_EXIT}; }}"#
+        )
+    } else {
+        "exec </dev/null".to_string()
+    };
+    Ok(format!("{guard}\n{command}"))
+}
+
+/// Runs one sudo command: the password line, then the marker and payload, then EOF.
+async fn sudo_once(
+    t: &dyn ExecTransport,
+    node_name: &str,
+    command_line: &str,
+    password: &Zeroizing<String>,
+    payload: Option<&[u8]>,
+    stream: bool,
+) -> anyhow::Result<ExecOutput> {
+    let mut ch = t.open_exec(command_line).await?;
+    {
+        let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
+        line.extend_from_slice(password.as_bytes());
+        line.push(b'\n');
+        ch.write_stdin(&line).await?;
+    }
+    if let Some(payload) = payload {
+        let mut data = Vec::with_capacity(PAYLOAD_MARKER.len() + 1 + payload.len());
+        data.extend_from_slice(PAYLOAD_MARKER.as_bytes());
+        data.push(b'\n');
+        data.extend_from_slice(payload);
+        ch.write_stdin(&data).await?;
+    }
+    ch.close_stdin().await?;
+
+    let mut stdout = vec![];
+    let mut stderr = vec![];
+    let mut exit_status = None;
+    let mut at_line_start = true;
+    while let Some(event) = ch.next_event().await {
+        match event {
+            ChannelEvent::Stdout(d) => {
+                if stream {
+                    let s = String::from_utf8_lossy(&d);
+                    for part in s.split_inclusive('\n') {
+                        if at_line_start {
+                            print!("{} | ", node_name);
+                        }
+                        print!("{}", part);
+                        at_line_start = part.ends_with('\n');
+                    }
+                }
+                stdout.extend(d);
+            }
+            ChannelEvent::Stderr(d) => stderr.extend(d),
+            ChannelEvent::Exit(code) => exit_status = Some(code),
+        }
+    }
+    Ok(ExecOutput {
+        exit_status,
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+    })
+}
+
+impl ClusterAdmin<'_> {
+    pub fn cluster_name(&self) -> &str {
+        self.cluster
+    }
+
+    /// The cached password, or a new one from the prompt.
+    async fn password(
+        &self,
+        node_name: &str,
+        rejected: bool,
+    ) -> Result<Zeroizing<String>, Box<dyn Error>> {
+        let mut passwords = self.session.passwords.lock().await;
+        if let Some(p) = passwords.get(self.cluster) {
+            return Ok(p.clone());
+        }
+        let message = if rejected {
+            format!(
+                "sudo rejected the password on {}. sudo password for the admin user on cluster {}",
+                node_name, self.cluster
+            )
+        } else {
+            format!(
+                "sudo password for the admin user on cluster {}",
+                self.cluster
+            )
+        };
+        let password = self.session.prompt.prompt(&message)?;
+        if password.contains(['\n', '\r']) {
+            return Err(anyhow!("the sudo password can't contain a line break").into());
+        }
+        passwords.insert(self.cluster.to_string(), password.clone());
+        Ok(password)
+    }
+
+    /// Drops the cached password if it is still the one sudo rejected.
+    async fn forget(&self, rejected: &Zeroizing<String>) {
+        let mut passwords = self.session.passwords.lock().await;
+        if passwords.get(self.cluster) == Some(rejected) {
+            passwords.remove(self.cluster);
+        }
+    }
+
+    fn verified_key(&self, node_name: &str) -> (String, String) {
+        (self.cluster.to_string(), node_name.to_string())
+    }
+
+    async fn run_sudo_attempts(
+        &self,
+        t: &dyn ExecTransport,
+        node_name: &str,
+        command_line: &str,
+        payload: Option<&[u8]>,
+        stream: bool,
+    ) -> Result<ExecOutput, Box<dyn Error>> {
+        let mut rejected = false;
+        for _ in 0..MAX_PASSWORD_ATTEMPTS {
+            let password = self.password(node_name, rejected).await?;
+            let out = sudo_once(t, node_name, command_line, &password, payload, stream)
+                .await
+                .map_err(|e| anyhow!("{}: {:#}", node_name, e))?;
+            if out.exit_status == Some(1) && sudo_wrong_password(&out.stderr) {
+                eprintln!(
+                    "{}: sudo rejected the password; nothing on the node was changed",
+                    node_name
+                );
+                self.forget(&password).await;
+                rejected = true;
+                continue;
+            }
+            if out.exit_status == Some(1) && sudo_not_permitted(&out.stderr) {
+                return Err(anyhow!(
+                    "{}: sudo refused (the admin user may not use sudo); nothing on the node was changed",
+                    node_name
+                )
+                .into());
+            }
+            if out.exit_status == Some(STDIN_GUARD_EXIT) && out.stderr.contains(STDIN_GUARD_MESSAGE)
+            {
+                return Err(anyhow!(
+                    "{}: sudo did not ask for a password (is NOPASSWD set for the admin user?); refused to run the command",
+                    node_name
+                )
+                .into());
+            }
+            self.session
+                .verified
+                .lock()
+                .await
+                .insert(self.verified_key(node_name));
+            return Ok(out);
+        }
+        Err(anyhow!(
+            "{}: sudo authentication failed after {} attempts; nothing on the node was changed",
+            node_name,
+            MAX_PASSWORD_ATTEMPTS
+        )
+        .into())
+    }
+
+    /// Runs the fixed `command` as root on `t`, sending the password once on stdin and
+    /// then `payload`, if any. Re-prompts (up to `MAX_PASSWORD_ATTEMPTS` times) if sudo
+    /// rejects the password. Returns the command's output and exit status; with `stream`
+    /// its stdout is also printed as it arrives, prefixed with the node name.
+    ///
+    /// sudo reads further stdin lines as new password attempts after a wrong password, so
+    /// before the first command with a payload on a node the password is checked with a
+    /// command that has none. A wrong password then costs one failed attempt, and the
+    /// payload is never read by sudo.
+    pub async fn run_sudo(
+        &self,
+        t: &dyn ExecTransport,
+        node_name: &str,
+        command: &str,
+        payload: Option<&[u8]>,
+        stream: bool,
+    ) -> Result<ExecOutput, Box<dyn Error>> {
+        let command_line = sudo_command(command, payload.is_some())?;
+        if payload.is_some()
+            && !self
+                .session
+                .verified
+                .lock()
+                .await
+                .contains(&self.verified_key(node_name))
+        {
+            let verify = sudo_command(VERIFY_COMMAND, false)?;
+            let out = self
+                .run_sudo_attempts(t, node_name, &verify, None, false)
+                .await?;
+            if out.exit_status != Some(0) {
+                return Err(
+                    anyhow!("{}: sudo check failed: {}", node_name, out.stderr.trim()).into(),
+                );
+            }
+        }
+        self.run_sudo_attempts(t, node_name, &command_line, payload, stream)
+            .await
+    }
+}
+
 /// A staging directory on the node, and the checksums of what was uploaded into it.
+/// Without a binary, setup runs the skatelet already installed on the node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdminStage {
     pub dir: String,
-    pub binary_sha256: String,
+    pub binary_sha256: Option<String>,
     pub spec_sha256: String,
 }
 
@@ -63,40 +407,44 @@ fn sha256_value(s: &str) -> anyhow::Result<()> {
 /// The script root runs. It copies the staged files into a fresh root-owned directory
 /// before checking them, so nothing the admin account can write is used after the
 /// check. On a checksum mismatch it exits before `install`, so the installed binary
-/// is untouched.
+/// is untouched. Without a staged binary it runs the installed skatelet.
 pub fn admin_setup_script(stage: &AdminStage, install_path: &str) -> anyhow::Result<String> {
     shell_safe_path(&stage.dir)?;
     shell_safe_path(install_path)?;
-    sha256_value(&stage.binary_sha256)?;
+    if let Some(sha) = &stage.binary_sha256 {
+        sha256_value(sha)?;
+    }
     sha256_value(&stage.spec_sha256)?;
     let AdminStage {
         dir,
         binary_sha256,
         spec_sha256,
     } = stage;
+    let (copy_binary, check_binary, install) = match binary_sha256 {
+        Some(binary_sha256) => (
+            format!("cp {dir}/skatelet \"$d/skatelet\"\n"),
+            format!("check \"$d/skatelet\" {binary_sha256} skatelet\n"),
+            format!("install -m 0755 \"$d/skatelet\" {install_path}\n"),
+        ),
+        None => Default::default(),
+    };
     // No single quotes: the script goes inside sh -c '...'.
     Ok(format!(
-        r#"exec </dev/null
-set -eu
+        r#"set -eu
 d=$(mktemp -d)
 trap "rm -rf \"$d\"" EXIT
-cp {dir}/skatelet "$d/skatelet"
-cp {dir}/node-spec.json "$d/node-spec.json"
+{copy_binary}cp {dir}/node-spec.json "$d/node-spec.json"
 check() {{ [ "$(sha256sum "$1" | cut -d" " -f1)" = "$2" ] || {{ echo "skate: checksum mismatch for $3, aborting before install" >&2; exit {CHECKSUM_MISMATCH_EXIT}; }}; }}
-check "$d/skatelet" {binary_sha256} skatelet
-check "$d/node-spec.json" {spec_sha256} node-spec.json
-install -m 0755 "$d/skatelet" {install_path}
-{install_path} admin setup --spec "$d/node-spec.json""#
+{check_binary}check "$d/node-spec.json" {spec_sha256} node-spec.json
+{install}{install_path} admin setup --spec "$d/node-spec.json""#
     ))
 }
 
-/// The one elevated command. `-k` ignores cached sudo credentials, so sudo always
-/// reads the password from stdin and every admin operation needs it (`-S`); `-p ''`
-/// keeps the prompt out of the output.
-pub fn admin_setup_command(stage: &AdminStage, install_path: &str) -> anyhow::Result<String> {
-    let script = admin_setup_script(stage, install_path)?;
-    debug_assert!(!script.contains('\''));
-    Ok(format!("sudo -k -S -p '' sh -c '{}'", script))
+/// The one elevated command for provisioning, upgrades and reconfiguration, as
+/// `admin_elevate` runs it.
+#[cfg(test)]
+fn admin_setup_command(stage: &AdminStage, install_path: &str) -> anyhow::Result<String> {
+    sudo_command(&admin_setup_script(stage, install_path)?, false)
 }
 
 async fn upload(t: &dyn ExecTransport, path: &str, data: &[u8]) -> anyhow::Result<()> {
@@ -113,11 +461,11 @@ async fn upload(t: &dyn ExecTransport, path: &str, data: &[u8]) -> anyhow::Resul
     Ok(())
 }
 
-/// Uploads the binary, its sha256 and the spec into a new 0700 directory in the admin's
-/// home, each file mode 0600.
+/// Uploads the binary (if any), its sha256 and the spec into a new 0700 directory in the
+/// admin's home, each file mode 0600.
 pub async fn admin_stage(
     t: &dyn ExecTransport,
-    binary: &[u8],
+    binary: Option<&[u8]>,
     spec_json: &[u8],
 ) -> anyhow::Result<AdminStage> {
     let out = exec_with_stdin(t, STAGE_MKDIR_COMMAND, b"").await?;
@@ -127,17 +475,19 @@ pub async fn admin_stage(
     let dir = out.stdout.trim().to_string();
     shell_safe_path(&dir)?;
     let stage = AdminStage {
-        binary_sha256: sha256_hex(binary),
+        binary_sha256: binary.map(sha256_hex),
         spec_sha256: sha256_hex(spec_json),
         dir,
     };
-    upload(t, &format!("{}/skatelet", stage.dir), binary).await?;
-    upload(
-        t,
-        &format!("{}/skatelet.sha256", stage.dir),
-        format!("{}  skatelet\n", stage.binary_sha256).as_bytes(),
-    )
-    .await?;
+    if let (Some(binary), Some(sha)) = (binary, &stage.binary_sha256) {
+        upload(t, &format!("{}/skatelet", stage.dir), binary).await?;
+        upload(
+            t,
+            &format!("{}/skatelet.sha256", stage.dir),
+            format!("{}  skatelet\n", sha).as_bytes(),
+        )
+        .await?;
+    }
     upload(t, &format!("{}/node-spec.json", stage.dir), spec_json).await?;
     Ok(stage)
 }
@@ -149,77 +499,36 @@ pub async fn admin_unstage(t: &dyn ExecTransport, stage: &AdminStage) {
     }
 }
 
-fn sudo_refused(stderr: &str) -> bool {
-    [
-        "incorrect password",
-        "Sorry, try again",
-        "no password was provided",
-        "a password is required",
-        "not in the sudoers",
-        "is not allowed to run sudo",
-    ]
-    .iter()
-    .any(|m| stderr.contains(m))
-}
-
-/// Runs the elevation, writing the password once to stdin, and streams its output.
+/// Runs the setup elevation and streams its output.
 pub async fn admin_elevate(
+    admin: ClusterAdmin<'_>,
     t: &dyn ExecTransport,
     node_name: &str,
     stage: &AdminStage,
-    password: &Zeroizing<String>,
 ) -> Result<(), Box<dyn Error>> {
-    let command = admin_setup_command(stage, SKATELET_INSTALL_PATH)?;
-    println!(
-        "{} | > {}",
-        node_name,
-        format!(
+    let script = admin_setup_script(stage, SKATELET_INSTALL_PATH)?;
+    let summary = match &stage.binary_sha256 {
+        Some(sha) => format!(
             "sudo -k -S -p '' sh -c '<verify sha256 {}> && install {} && skatelet admin setup'",
-            &stage.binary_sha256[..12],
+            &sha[..12],
             SKATELET_INSTALL_PATH
-        )
-        .green()
-    );
+        ),
+        None => format!(
+            "sudo -k -S -p '' sh -c '<verify node-spec.json> && {} admin setup'",
+            SKATELET_INSTALL_PATH
+        ),
+    };
+    println!("{} | > {}", node_name, summary.green());
 
-    let mut ch = t.open_exec(&command).await?;
-    {
-        let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
-        line.extend_from_slice(password.as_bytes());
-        line.push(b'\n');
-        ch.write_stdin(&line).await?;
-    }
-    ch.close_stdin().await?;
-
-    let mut stderr = Vec::new();
-    let mut exit = None;
-    let mut at_line_start = true;
-    while let Some(event) = ch.next_event().await {
-        match event {
-            ChannelEvent::Stdout(d) => {
-                let s = String::from_utf8_lossy(&d);
-                for part in s.split_inclusive('\n') {
-                    if at_line_start {
-                        print!("{} | ", node_name);
-                    }
-                    print!("{}", part);
-                    at_line_start = part.ends_with('\n');
-                }
+    let out = admin.run_sudo(t, node_name, &script, None, true).await?;
+    let stderr = out.stderr.trim();
+    match out.exit_status {
+        Some(0) => {
+            if !stderr.is_empty() {
+                eprintln!("{}", stderr);
             }
-            ChannelEvent::Stderr(d) => {
-                eprint!("{}", String::from_utf8_lossy(&d));
-                stderr.extend(d);
-            }
-            ChannelEvent::Exit(code) => exit = Some(code),
+            Ok(())
         }
-    }
-    let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
-    match exit {
-        Some(0) => Ok(()),
-        Some(1) if sudo_refused(&stderr) => Err(anyhow!(
-            "{}: sudo authentication failed (wrong password, or the admin user may not use sudo); nothing on the node was changed",
-            node_name
-        )
-        .into()),
         Some(CHECKSUM_MISMATCH_EXIT) => Err(anyhow!(
             "{}: the staged skatelet failed checksum verification; nothing was installed: {}",
             node_name,
@@ -236,26 +545,157 @@ pub async fn admin_elevate(
     }
 }
 
-/// Stages, elevates once, and removes the staging directory.
+/// Stages, elevates once, and removes the staging directory. With a binary it is
+/// verified and installed first (provisioning, upgrades); without one the installed
+/// skatelet converges the node to the new spec (peer and policy changes).
 pub async fn admin_provision(
+    admin: ClusterAdmin<'_>,
     t: &dyn ExecTransport,
     node_name: &str,
-    binary: &[u8],
+    binary: Option<&[u8]>,
     spec_json: &[u8],
-    password: &Zeroizing<String>,
 ) -> Result<(), Box<dyn Error>> {
     let stage = admin_stage(t, binary, spec_json)
         .await
         .map_err(|e| anyhow!("{}: {:#}", node_name, e))?;
-    let result = admin_elevate(t, node_name, &stage, password)
+    let result = admin_elevate(admin, t, node_name, &stage)
         .await
         .map_err(|e| e.to_string());
     admin_unstage(t, &stage).await;
     result.map_err(|e| anyhow!(e).into())
 }
 
+fn admin_result(what: &str, out: ExecOutput) -> Result<(String, String), Box<dyn Error>> {
+    match out.exit_status {
+        Some(0) => Ok((out.stdout.trim().to_string(), out.stderr.trim().to_string())),
+        status => {
+            let message = if out.stderr.trim().is_empty() {
+                out.stdout.trim()
+            } else {
+                out.stderr.trim()
+            };
+            let status = status.map_or("none".to_string(), |s| s.to_string());
+            Err(anyhow!("failed to {}: exit code {}, {}", what, status, message).into())
+        }
+    }
+}
+
+/// `skatelet apply -` as root, with the manifest on stdin after the password.
+pub async fn admin_apply(
+    admin: ClusterAdmin<'_>,
+    t: &dyn ExecTransport,
+    node_name: &str,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = admin
+        .run_sudo(
+            t,
+            node_name,
+            ADMIN_APPLY_COMMAND,
+            Some(manifest.as_bytes()),
+            false,
+        )
+        .await?;
+    admin_result("apply resource", out)
+}
+
+/// `skatelet delete -` as root, with the manifest on stdin after the password.
+pub async fn admin_remove_by_manifest(
+    admin: ClusterAdmin<'_>,
+    t: &dyn ExecTransport,
+    node_name: &str,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = admin
+        .run_sudo(
+            t,
+            node_name,
+            ADMIN_DELETE_COMMAND,
+            Some(manifest.as_bytes()),
+            false,
+        )
+        .await?;
+    admin_result("remove resource", out)
+}
+
+/// `skatelet system info --include-secret-values` as root; returns its JSON output.
+pub async fn admin_system_info_with_secrets(
+    admin: ClusterAdmin<'_>,
+    t: &dyn ExecTransport,
+    node_name: &str,
+) -> Result<String, Box<dyn Error>> {
+    let out = admin
+        .run_sudo(t, node_name, ADMIN_INFO_WITH_SECRETS_COMMAND, None, false)
+        .await?;
+    Ok(admin_result("get system info", out)?.0)
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    /// A `PasswordPrompt` that answers from a list and records each prompt message.
+    #[derive(Clone, Default)]
+    pub struct ScriptedPrompt {
+        answers: Arc<std::sync::Mutex<VecDeque<String>>>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedPrompt {
+        pub fn new(answers: &[&str]) -> Self {
+            let p = ScriptedPrompt::default();
+            p.answers
+                .lock()
+                .unwrap()
+                .extend(answers.iter().map(|a| a.to_string()));
+            p
+        }
+
+        pub fn prompts(&self) -> Vec<String> {
+            self.prompts.lock().unwrap().clone()
+        }
+
+        pub fn session(&self) -> AdminSession {
+            AdminSession::with_prompt(Box::new(self.clone()))
+        }
+    }
+
+    impl PasswordPrompt for ScriptedPrompt {
+        fn prompt(&self, message: &str) -> anyhow::Result<Zeroizing<String>> {
+            self.prompts.lock().unwrap().push(message.to_string());
+            let answer = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow!("no scripted password left"))?;
+            Ok(Zeroizing::new(answer))
+        }
+    }
+
+    pub fn sudo_ok(stdout: &str) -> Vec<ChannelEvent> {
+        vec![
+            ChannelEvent::Stdout(stdout.as_bytes().to_vec()),
+            ChannelEvent::Exit(0),
+        ]
+    }
+
+    pub fn sudo_rejects_password() -> Vec<ChannelEvent> {
+        vec![
+            ChannelEvent::Stderr(
+                b"Sorry, try again.\nsudo: no password was provided\nsudo: 1 incorrect password attempt\n"
+                    .to_vec(),
+            ),
+            ChannelEvent::Exit(1),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::*;
     use super::*;
     use crate::gateway_session::ExecChannel;
     use crate::test_helpers::ssh_mocks::MockTransport;
@@ -266,39 +706,37 @@ mod tests {
 
     const PASSWORD: &str = "s3cret pass'word";
     const STAGE_DIR: &str = "/home/admin/.skate-stage.AbC123";
+    const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
 
     fn stage() -> AdminStage {
         AdminStage {
             dir: STAGE_DIR.into(),
-            binary_sha256: sha256_hex(b"bin"),
+            binary_sha256: Some(sha256_hex(b"bin")),
             spec_sha256: sha256_hex(b"spec"),
         }
     }
 
     fn ok(stdout: &str) -> Vec<ChannelEvent> {
-        vec![
-            ChannelEvent::Stdout(stdout.as_bytes().to_vec()),
-            ChannelEvent::Exit(0),
-        ]
+        sudo_ok(stdout)
     }
 
-    /// Wraps `MockTransport` and counts `write_stdin` calls per channel.
+    /// Wraps `MockTransport` and records each `write_stdin` call per channel.
     #[derive(Clone, Default)]
-    struct Counting {
+    struct Recording {
         inner: MockTransport,
-        writes: Arc<Mutex<Vec<usize>>>,
+        writes: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     }
 
-    struct CountingChannel {
+    struct RecordingChannel {
         inner: Box<dyn ExecChannel>,
         index: usize,
-        writes: Arc<Mutex<Vec<usize>>>,
+        writes: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
     }
 
     #[async_trait]
-    impl ExecChannel for CountingChannel {
+    impl ExecChannel for RecordingChannel {
         async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
-            self.writes.lock().unwrap()[self.index] += 1;
+            self.writes.lock().unwrap()[self.index].push(data.to_vec());
             self.inner.write_stdin(data).await
         }
         async fn close_stdin(&mut self) -> anyhow::Result<()> {
@@ -310,12 +748,12 @@ mod tests {
     }
 
     #[async_trait]
-    impl ExecTransport for Counting {
+    impl ExecTransport for Recording {
         async fn open_exec(&self, command: &str) -> anyhow::Result<Box<dyn ExecChannel>> {
             let inner = self.inner.open_exec(command).await?;
             let mut w = self.writes.lock().unwrap();
-            w.push(0);
-            Ok(Box::new(CountingChannel {
+            w.push(vec![]);
+            Ok(Box::new(RecordingChannel {
                 inner,
                 index: w.len() - 1,
                 writes: self.writes.clone(),
@@ -323,15 +761,55 @@ mod tests {
         }
     }
 
-    fn scripted(elevation: Vec<ChannelEvent>) -> Counting {
-        let t = Counting::default();
+    impl Recording {
+        fn with(scripts: Vec<Vec<ChannelEvent>>) -> Self {
+            let t = Recording::default();
+            for s in scripts {
+                t.inner.push_events(s);
+            }
+            t
+        }
+        fn writes(&self, call: usize) -> Vec<Vec<u8>> {
+            self.writes.lock().unwrap()[call].clone()
+        }
+    }
+
+    /// mkdir, 3 uploads, then the given elevation answers, then the unstage.
+    fn scripted(elevations: Vec<Vec<ChannelEvent>>) -> Recording {
+        let t = Recording::default();
         t.inner.push_events(ok(&format!("{STAGE_DIR}\n")));
         for _ in 0..3 {
             t.inner.push_events(ok(""));
         }
-        t.inner.push_events(elevation);
+        for e in elevations {
+            t.inner.push_events(e);
+        }
         t.inner.push_events(ok(""));
         t
+    }
+
+    fn line(password: &str) -> Vec<u8> {
+        format!("{password}\n").into_bytes()
+    }
+
+    fn count(haystack: &[u8], needle: &str) -> usize {
+        String::from_utf8_lossy(haystack).matches(needle).count()
+    }
+
+    /// No command line carries the password, and each stdin carries it exactly once, as
+    /// its first line and first write.
+    fn assert_password_only_first_on_stdin(t: &Recording, password: &str) {
+        for (i, c) in t.inner.calls().iter().enumerate() {
+            assert!(!c.command.contains(password), "password in command {i}");
+            if c.command.starts_with("sudo ") {
+                assert_eq!(count(&c.stdin, password), 1, "call {i}");
+                assert!(c.stdin.starts_with(&line(password)), "call {i}");
+                assert_eq!(t.writes(i)[0], line(password), "call {i}");
+                assert!(c.stdin_closed);
+            } else {
+                assert_eq!(count(&c.stdin, password), 0, "password on stdin of {i}");
+            }
+        }
     }
 
     #[test]
@@ -367,6 +845,22 @@ mod tests {
     }
 
     #[test]
+    fn reconfigure_command_runs_the_installed_skatelet_without_installing() {
+        let stage = AdminStage {
+            binary_sha256: None,
+            ..stage()
+        };
+        let cmd = admin_setup_command(&stage, SKATELET_INSTALL_PATH).unwrap();
+        assert!(!cmd.contains("install -m"));
+        assert!(!cmd.contains("$d/skatelet\""));
+        let check = cmd.find("check \"$d/node-spec.json\"").unwrap();
+        let setup = cmd
+            .find("/usr/local/bin/skatelet admin setup --spec \"$d/node-spec.json\"")
+            .unwrap();
+        assert!(check < setup);
+    }
+
+    #[test]
     fn admin_setup_command_refuses_unsafe_values() {
         for s in [
             AdminStage {
@@ -386,7 +880,7 @@ mod tests {
                 ..stage()
             },
             AdminStage {
-                binary_sha256: "abc".into(),
+                binary_sha256: Some("abc".into()),
                 ..stage()
             },
             AdminStage {
@@ -399,6 +893,7 @@ mod tests {
                 "{s:?}"
             );
         }
+        assert!(sudo_command("echo 'x'", false).is_err());
     }
 
     /// Runs the real script with `sh` against a temp dir: a staged binary whose
@@ -434,13 +929,13 @@ mod tests {
         };
         let good = AdminStage {
             dir: stage_dir.to_str().unwrap().to_string(),
-            binary_sha256: sha256_hex(fake.as_bytes()),
+            binary_sha256: Some(sha256_hex(fake.as_bytes())),
             spec_sha256: sha256_hex(b"{}"),
         };
 
         // tampered binary: the expected checksum is for different content
         let tampered = AdminStage {
-            binary_sha256: sha256_hex(b"what the client uploaded"),
+            binary_sha256: Some(sha256_hex(b"what the client uploaded")),
             ..good.clone()
         };
         let out = run(&tampered);
@@ -479,15 +974,64 @@ mod tests {
         );
     }
 
+    /// Runs the payload guard with `sh`: after sudo has read the password line, the
+    /// command gets exactly the payload; if sudo didn't read it (NOPASSWD), the command
+    /// refuses without reading on or echoing the password.
+    #[test]
+    fn payload_guard_passes_only_the_payload_to_the_command() {
+        let script = sudo_script("cat", true).unwrap();
+        let run = |stdin: &str| {
+            use std::io::Write;
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(stdin.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+        // what the command sees once sudo has consumed the first line
+        let out = run(&format!("{PAYLOAD_MARKER}\n{MANIFEST}"));
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), MANIFEST);
+
+        // sudo didn't read the password: the command sees it first and refuses
+        let out = run(&format!("{PASSWORD}\n{PAYLOAD_MARKER}\n{MANIFEST}"));
+        assert_eq!(out.status.code(), Some(STDIN_GUARD_EXIT as i32));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(STDIN_GUARD_MESSAGE), "{stderr}");
+        assert!(!stderr.contains(PASSWORD));
+
+        // without a payload the command's stdin is /dev/null
+        let script = sudo_script("cat", false).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+
     #[tokio::test]
     async fn admin_provision_stages_private_files_and_sends_password_once_on_stdin() {
-        let t = scripted(vec![
+        let t = scripted(vec![vec![
             ChannelEvent::Stdout(b"setup: 3 changed\n".to_vec()),
             ChannelEvent::Exit(0),
-        ]);
-        let password = Zeroizing::new(PASSWORD.to_string());
+        ]]);
+        let prompt = ScriptedPrompt::new(&[PASSWORD]);
+        let session = prompt.session();
 
-        admin_provision(&t, "n1", b"bin", b"spec", &password)
+        admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
             .await
             .unwrap();
 
@@ -518,57 +1062,123 @@ mod tests {
         assert_eq!(commands.len(), 6);
 
         // the password: only on the elevation's stdin, written once, then stdin closed
-        assert_eq!(calls[4].stdin, format!("{PASSWORD}\n").as_bytes());
-        assert!(calls[4].stdin_closed);
-        assert_eq!(t.writes.lock().unwrap()[4], 1);
-        for (i, c) in calls.iter().enumerate() {
-            assert!(!c.command.contains(PASSWORD), "password in command {i}");
-            if i != 4 {
-                let stdin = String::from_utf8_lossy(&c.stdin);
-                assert!(!stdin.contains(PASSWORD), "password on stdin of call {i}");
-            }
-        }
+        assert_eq!(calls[4].stdin, line(PASSWORD));
+        assert_eq!(t.writes(4), vec![line(PASSWORD)]);
+        assert_password_only_first_on_stdin(&t, PASSWORD);
+        assert_eq!(prompt.prompts().len(), 1);
     }
 
     #[tokio::test]
-    async fn admin_provision_wrong_password_is_reported_and_runs_nothing_else() {
-        let t = scripted(vec![
-            ChannelEvent::Stderr(
-                b"Sorry, try again.\nsudo: no password was provided\nsudo: 1 incorrect password attempt\n".to_vec(),
-            ),
-            ChannelEvent::Exit(1),
+    async fn admin_provision_without_binary_stages_only_the_spec() {
+        let t = Recording::with(vec![
+            ok(&format!("{STAGE_DIR}\n")),
+            ok(""),
+            ok("setup: peers changed\n"),
+            ok(""),
         ]);
-        let err = admin_provision(
-            &t,
-            "n1",
-            b"bin",
-            b"spec",
-            &Zeroizing::new("Xq7-bad-pw".into()),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("n1: sudo authentication failed"), "{err}");
-        assert!(err.contains("nothing on the node was changed"), "{err}");
-        assert!(!err.contains("Xq7-bad-pw"), "{err}");
-        // everything privileged is inside the one sudo command; after it fails the
-        // client only removes its own staging directory
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        admin_provision(session.cluster("c"), &t, "n1", None, b"spec")
+            .await
+            .unwrap();
         let calls = t.inner.calls();
-        assert_eq!(calls.len(), 6);
-        assert!(calls[4].command.starts_with("sudo -k -S -p '' sh -c '"));
-        assert_eq!(calls[5].command, format!("rm -rf -- {STAGE_DIR}"));
-        assert!(calls.iter().filter(|c| c.command.contains("sudo")).count() == 1);
+        assert_eq!(calls.len(), 4);
+        let p = format!("{STAGE_DIR}/node-spec.json");
+        assert_eq!(
+            calls[1].command,
+            format!("umask 077 && cat > {p} && chmod 0600 {p}")
+        );
+        let stage = AdminStage {
+            binary_sha256: None,
+            ..stage()
+        };
+        assert_eq!(
+            calls[2].command,
+            admin_setup_command(&stage, SKATELET_INSTALL_PATH).unwrap()
+        );
+        assert_password_only_first_on_stdin(&t, PASSWORD);
+    }
+
+    #[tokio::test]
+    async fn admin_provision_wrong_password_is_reported_and_reprompted() {
+        let t = scripted(vec![sudo_rejects_password(), ok("setup: ok\n")]);
+        let prompt = ScriptedPrompt::new(&["Xq7-bad-pw", PASSWORD]);
+        let session = prompt.session();
+        admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
+            .await
+            .unwrap();
+        let prompts = prompt.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("sudo rejected the password on n1"),
+            "{prompts:?}"
+        );
+        let calls = t.inner.calls();
+        // the same elevation, retried with the new password; nothing else ran under sudo
+        assert_eq!(calls.len(), 7);
+        assert_eq!(calls[4].command, calls[5].command);
+        assert_eq!(calls[4].stdin, line("Xq7-bad-pw"));
+        assert_eq!(calls[5].stdin, line(PASSWORD));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.command.starts_with("sudo"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_provision_gives_up_after_repeated_wrong_passwords() {
+        let t = scripted(vec![
+            sudo_rejects_password(),
+            sudo_rejects_password(),
+            sudo_rejects_password(),
+        ]);
+        let session = ScriptedPrompt::new(&["a1", "a2", "a3"]).session();
+        let err = admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n1: sudo authentication failed after 3 attempts"),
+            "{err}"
+        );
+        assert!(err.contains("nothing on the node was changed"), "{err}");
+        for pw in ["a1", "a2", "a3"] {
+            assert!(!err.contains(pw), "{err}");
+        }
+        let calls = t.inner.calls();
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[7].command, format!("rm -rf -- {STAGE_DIR}"));
+    }
+
+    #[tokio::test]
+    async fn admin_provision_not_permitted_is_not_retried() {
+        let t = scripted(vec![vec![
+            ChannelEvent::Stderr(b"admin is not in the sudoers file.\n".to_vec()),
+            ChannelEvent::Exit(1),
+        ]]);
+        let prompt = ScriptedPrompt::new(&[PASSWORD]);
+        let session = prompt.session();
+        let err = admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("n1: sudo refused"), "{err}");
+        assert_eq!(prompt.prompts().len(), 1);
+        assert_eq!(t.inner.calls().len(), 6);
     }
 
     #[tokio::test]
     async fn admin_provision_checksum_mismatch_is_reported() {
-        let t = scripted(vec![
+        let t = scripted(vec![vec![
             ChannelEvent::Stderr(
                 b"skate: checksum mismatch for skatelet, aborting before install\n".to_vec(),
             ),
             ChannelEvent::Exit(3),
-        ]);
-        let err = admin_provision(&t, "n1", b"bin", b"spec", &Zeroizing::new(PASSWORD.into()))
+        ]]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        let err = admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
             .await
             .unwrap_err()
             .to_string();
@@ -580,11 +1190,12 @@ mod tests {
 
     #[tokio::test]
     async fn admin_provision_setup_failure_is_reported() {
-        let t = scripted(vec![
+        let t = scripted(vec![vec![
             ChannelEvent::Stderr(b"Error: invalid node spec\n".to_vec()),
             ChannelEvent::Exit(1),
-        ]);
-        let err = admin_provision(&t, "n1", b"bin", b"spec", &Zeroizing::new(PASSWORD.into()))
+        ]]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        let err = admin_provision(session.cluster("c"), &t, "n1", Some(b"bin"), b"spec")
             .await
             .unwrap_err()
             .to_string();
@@ -597,8 +1208,203 @@ mod tests {
     #[tokio::test]
     async fn admin_stage_refuses_unsafe_staging_dir() {
         let t = MockTransport::with_events(ok("/home/a b/x\n"));
-        let err = admin_stage(&t, b"bin", b"spec").await.unwrap_err();
+        let err = admin_stage(&t, Some(b"bin"), b"spec").await.unwrap_err();
         assert!(err.to_string().contains("unsafe path"));
         assert_eq!(t.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn admin_apply_sends_password_line_then_payload() {
+        let t = Recording::with(vec![ok(""), ok("applied\n")]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        let out = admin_apply(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap();
+        assert_eq!(out.0, "applied");
+
+        let calls = t.inner.calls();
+        assert_eq!(calls.len(), 2);
+        // the password is checked first, without a payload
+        assert_eq!(
+            calls[0].command,
+            sudo_command(VERIFY_COMMAND, false).unwrap()
+        );
+        assert_eq!(calls[0].stdin, line(PASSWORD));
+        // then the apply: password line first, then the marker and the manifest
+        assert_eq!(
+            calls[1].command,
+            sudo_command(ADMIN_APPLY_COMMAND, true).unwrap()
+        );
+        assert_eq!(
+            t.writes(1),
+            vec![
+                line(PASSWORD),
+                format!("{PAYLOAD_MARKER}\n{MANIFEST}").into_bytes()
+            ]
+        );
+        assert!(calls[1].stdin_closed);
+        assert_password_only_first_on_stdin(&t, PASSWORD);
+    }
+
+    #[tokio::test]
+    async fn admin_remove_sends_password_line_then_payload() {
+        let t = Recording::with(vec![ok(""), ok("")]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        admin_remove_by_manifest(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap();
+        let calls = t.inner.calls();
+        assert_eq!(
+            calls[1].command,
+            sudo_command(ADMIN_DELETE_COMMAND, true).unwrap()
+        );
+        assert_eq!(
+            calls[1].stdin,
+            format!("{PASSWORD}\n{PAYLOAD_MARKER}\n{MANIFEST}").as_bytes()
+        );
+        assert_password_only_first_on_stdin(&t, PASSWORD);
+    }
+
+    #[tokio::test]
+    async fn admin_apply_nonzero_exit_is_an_error() {
+        let t = Recording::with(vec![
+            ok(""),
+            vec![
+                ChannelEvent::Stderr(b"boom\n".to_vec()),
+                ChannelEvent::Exit(2),
+            ],
+        ]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        let err = admin_apply(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "failed to apply resource: exit code 2, boom"
+        );
+    }
+
+    #[tokio::test]
+    async fn nopasswd_sudo_is_refused_without_running_the_command() {
+        let t = Recording::with(vec![
+            ok(""),
+            vec![
+                ChannelEvent::Stderr(format!("{STDIN_GUARD_MESSAGE} (...); refusing\n").into()),
+                ChannelEvent::Exit(STDIN_GUARD_EXIT),
+            ],
+        ]);
+        let session = ScriptedPrompt::new(&[PASSWORD]).session();
+        let err = admin_apply(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOPASSWD"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_prompt_per_command_across_nodes_and_calls() {
+        let prompt = ScriptedPrompt::new(&[PASSWORD]);
+        let session = prompt.session();
+        let admin = session.cluster("c");
+        let nodes: Vec<_> = (0..3)
+            .map(|_| {
+                Recording::with(vec![
+                    ok("{}"),        // system info
+                    ok(""),          // password check before the first payload
+                    ok("applied\n"), // apply
+                    ok(""),          // delete
+                    ok("applied\n"), // apply
+                ])
+            })
+            .collect();
+        for (i, t) in nodes.iter().enumerate() {
+            let name = format!("n{i}");
+            admin_system_info_with_secrets(admin, t, &name)
+                .await
+                .unwrap();
+            admin_apply(admin, t, &name, MANIFEST).await.unwrap();
+            admin_remove_by_manifest(admin, t, &name, MANIFEST)
+                .await
+                .unwrap();
+            admin_apply(admin, t, &name, MANIFEST).await.unwrap();
+        }
+        assert_eq!(prompt.prompts().len(), 1);
+        assert_eq!(
+            prompt.prompts()[0],
+            "sudo password for the admin user on cluster c"
+        );
+        for t in &nodes {
+            let calls = t.inner.calls();
+            // system info already proved the password, so no separate check
+            assert_eq!(calls.len(), 4);
+            assert_eq!(
+                calls[0].command,
+                sudo_command(ADMIN_INFO_WITH_SECRETS_COMMAND, false).unwrap()
+            );
+            assert_password_only_first_on_stdin(t, PASSWORD);
+        }
+
+        // a different cluster in the same session has its own password
+        let t = Recording::with(vec![ok("{}")]);
+        let prompt2 = ScriptedPrompt::new(&[PASSWORD]);
+        let session2 = prompt2.session();
+        admin_system_info_with_secrets(session2.cluster("c"), &t, "n0")
+            .await
+            .unwrap();
+        let t = Recording::with(vec![ok("{}")]);
+        assert!(
+            admin_system_info_with_secrets(session2.cluster("other"), &t, "n0")
+                .await
+                .is_err(),
+            "prompted again for a second cluster, and the script had no answer"
+        );
+        assert_eq!(prompt2.prompts().len(), 2);
+        assert!(prompt2.prompts()[1].contains("cluster other"));
+    }
+
+    #[tokio::test]
+    async fn wrong_password_on_one_node_is_reported_and_reprompted() {
+        let prompt = ScriptedPrompt::new(&["bad-pw", PASSWORD]);
+        let session = prompt.session();
+        let admin = session.cluster("c");
+        let n1 = Recording::with(vec![sudo_rejects_password(), ok("{}")]);
+        let n2 = Recording::with(vec![ok("{}")]);
+        admin_system_info_with_secrets(admin, &n1, "n1")
+            .await
+            .unwrap();
+        admin_system_info_with_secrets(admin, &n2, "n2")
+            .await
+            .unwrap();
+
+        let prompts = prompt.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].starts_with("sudo rejected the password on n1."));
+        let n1_calls = n1.inner.calls();
+        assert_eq!(n1_calls.len(), 2);
+        assert_eq!(n1_calls[0].stdin, line("bad-pw"));
+        assert_eq!(n1_calls[1].stdin, line(PASSWORD));
+        // n2 reuses the corrected password without asking
+        assert_eq!(n2.inner.calls()[0].stdin, line(PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_caught_before_a_payload_is_sent() {
+        let prompt = ScriptedPrompt::new(&["bad-pw", PASSWORD]);
+        let session = prompt.session();
+        let t = Recording::with(vec![sudo_rejects_password(), ok(""), ok("applied\n")]);
+        admin_apply(session.cluster("c"), &t, "n1", MANIFEST)
+            .await
+            .unwrap();
+        let calls = t.inner.calls();
+        assert_eq!(calls.len(), 3);
+        // the wrong password only went with the payload-less check, so sudo never
+        // read manifest lines as further password attempts
+        assert_eq!(calls[0].stdin, line("bad-pw"));
+        assert_eq!(calls[1].stdin, line(PASSWORD));
+        for c in &calls {
+            if count(&c.stdin, MANIFEST) > 0 {
+                assert!(c.stdin.starts_with(&line(PASSWORD)));
+            }
+        }
     }
 }

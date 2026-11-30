@@ -14,7 +14,9 @@ use crate::config::{Cluster, Node};
 use crate::oci;
 use crate::skate::{Distribution, Platform};
 use crate::util::{ImageTagFormat, RE_CIDR, RE_IP, split_container_image};
+use crate::validation::dns1123_label;
 use anyhow::{Context, anyhow, bail};
+use base64::Engine;
 use itertools::Itertools;
 use k8s_openapi::api::apps::v1::DaemonSet;
 use semver::{Version, VersionReq};
@@ -32,13 +34,30 @@ pub const USERNS_USER: &str = "containers";
 /// Size of the `containers` range. Podman gives each auto pod 1024 IDs by default.
 pub const USERNS_RANGE_SIZE: u64 = 1_000_000;
 
+/// The Unix user and group used by deploy connections to reach the gateway socket.
+pub const DEPLOY_USER: &str = "skate-deploy";
+pub const DEPLOY_GROUP: &str = "skate-deploy";
+
 const COREDNS_MANIFEST: &str = include_str!("../manifests/coredns.yaml");
 const CONTAINERS_CONF: &str = include_str!("resources/containers.conf");
 const NETAVARK_NETWORK: &str = include_str!("resources/podman-network-netavark.json");
 const RSYSLOG_CONF: &str = include_str!("resources/10-skate.conf");
 const KEEPALIVED_CONF: &str = include_str!("resources/keepalived.conf");
 const SKATE_ROUTES_UNIT: &str = include_str!("resources/skate-routes.service");
+const SKATE_GATEWAY_SOCKET: &str = include_str!("resources/skate-gateway.socket");
+const SKATE_GATEWAY_SERVICE: &str = include_str!("resources/skate-gateway@.service");
 const DEFAULT_POLICY: &str = include_str!("resources/default-policy.yaml");
+
+const SSH_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ssh-dss",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
 
 const RESOLVED_DROPIN: &str = "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n";
 // no-resolv makes dnsmasq respect our localhost upstream; otherwise it sees localhost in
@@ -76,7 +95,7 @@ pub struct NodeSpec {
     pub peers: Vec<Peer>,
     /// Images to pull if missing.
     pub images: Vec<String>,
-    /// Deploy access. Not applied yet (tasks.md 8.3).
+    /// Deploy access (`skate-deploy` user/group and forced-command `authorized_keys`).
     #[serde(default)]
     pub deploy: Deploy,
 }
@@ -328,6 +347,19 @@ impl NodeSpec {
                     enable: true,
                     start: true,
                 },
+                Unit {
+                    name: "skate-gateway.socket".to_string(),
+                    content: Some(SKATE_GATEWAY_SOCKET.to_string()),
+                    enable: true,
+                    start: true,
+                },
+                Unit {
+                    // Template unit instantiated per connection by skate-gateway.socket (Accept=yes).
+                    name: "skate-gateway@.service".to_string(),
+                    content: Some(SKATE_GATEWAY_SERVICE.to_string()),
+                    enable: false,
+                    start: false,
+                },
             ],
             disable_units: disable_units.into_iter().map(String::from).collect(),
             policy: DEFAULT_POLICY.to_string(),
@@ -342,7 +374,7 @@ impl NodeSpec {
                 })
                 .collect(),
             images: vec![format!("{}{}", coredns_image, coredns_tag.to_suffix())],
-            deploy: Deploy::default(),
+            deploy: deploy_from_config(cluster, node)?,
         };
         spec.validate()?;
         Ok(spec)
@@ -464,13 +496,141 @@ impl NodeSpec {
             account_name("deploy.group", g)?;
         }
         for k in &self.deploy.keys {
-            host_segment("deploy key id", &k.id)?;
-            if k.public_key.is_empty() || k.public_key.contains(['\n', '\r', '\0']) {
-                bail!("invalid public key for deploy key {:?}", k.id);
-            }
+            dns1123_label("deploy key id", &k.id)?;
+            validate_ssh_public_key(&k.id, &k.public_key)?;
         }
         Ok(())
     }
+}
+
+/// Builds the [`Deploy`] section of the spec from `cluster` (and `node` overrides).
+///
+/// The node always uses `skate-deploy` as the Unix user and group. When `cluster.deploy_keys`
+/// is non-empty, each entry's `public_key` is accepted either as inline SSH public key text
+/// or as a path to a `.pub` file. When `cluster.deploy_keys` is empty, a single key is
+/// derived from the deploy `default_key` (or `node.key` override) by reading `<key>.pub`,
+/// with `id` set to the configured deploy user name (`node.user` / `cluster.default_user`,
+/// falling back to `"skate-deploy"`).
+fn deploy_from_config(cluster: &Cluster, node: &Node) -> anyhow::Result<Deploy> {
+    let keys = if !cluster.deploy_keys.is_empty() {
+        cluster
+            .deploy_keys
+            .iter()
+            .map(|k| {
+                Ok(DeployKey {
+                    id: k.id.clone(),
+                    public_key: resolve_public_key(&k.public_key)?,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        let key_path = node
+            .key
+            .as_deref()
+            .or(cluster.default_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match key_path {
+            Some(path) => {
+                let expanded = shellexpand::tilde(path).into_owned();
+                let pub_path = if expanded.ends_with(".pub") {
+                    expanded
+                } else {
+                    format!("{expanded}.pub")
+                };
+                let public_key = std::fs::read_to_string(&pub_path)
+                    .with_context(|| {
+                        format!(
+                            "failed to read deploy public key {} (derived from default_key {:?}; configure deploy_keys in cluster config to specify keys explicitly)",
+                            pub_path, path
+                        )
+                    })?
+                    .trim()
+                    .to_string();
+                let id = node
+                    .user
+                    .as_deref()
+                    .or(cluster.default_user.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(DEPLOY_USER)
+                    .to_string();
+                vec![DeployKey { id, public_key }]
+            }
+            None => vec![],
+        }
+    };
+    Ok(Deploy {
+        user: Some(DEPLOY_USER.to_string()),
+        group: Some(DEPLOY_GROUP.to_string()),
+        keys,
+    })
+}
+
+fn resolve_public_key(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("deploy public key cannot be empty");
+    }
+    let is_inline_key = trimmed
+        .split_ascii_whitespace()
+        .next()
+        .is_some_and(|tok| SSH_KEY_TYPES.contains(&tok));
+    if is_inline_key {
+        return Ok(trimmed.to_string());
+    }
+    let looks_like_path = trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.ends_with(".pub")
+        || (!trimmed.contains(char::is_whitespace) && std::path::Path::new(trimmed).exists());
+    if looks_like_path {
+        let expanded = shellexpand::tilde(trimmed).into_owned();
+        let contents = std::fs::read_to_string(&expanded)
+            .with_context(|| format!("failed to read deploy public key file {}", expanded))?;
+        return Ok(contents.trim().to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_ssh_public_key(id: &str, key: &str) -> anyhow::Result<()> {
+    if key.is_empty() || key != key.trim() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!(
+            "invalid public key for deploy key {:?}: empty, untrimmed, or contains control characters",
+            id
+        );
+    }
+    let mut parts = key.split_ascii_whitespace();
+    let Some(key_type) = parts.next() else {
+        bail!(
+            "invalid public key for deploy key {:?}: missing key type",
+            id
+        );
+    };
+    if !SSH_KEY_TYPES.contains(&key_type) {
+        bail!(
+            "invalid public key for deploy key {:?}: unsupported key type {:?} (SSH options are not allowed)",
+            id,
+            key_type
+        );
+    }
+    let Some(blob) = parts.next() else {
+        bail!(
+            "invalid public key for deploy key {:?}: missing base64 key material",
+            id
+        );
+    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(blob)
+        .with_context(|| format!("invalid base64 key data for deploy key {:?}", id))?;
+    if decoded.is_empty() {
+        bail!(
+            "invalid public key for deploy key {:?}: empty key material",
+            id
+        );
+    }
+    Ok(())
 }
 
 fn skatelet_hook(name: &str, arg: &str, stage: oci::Stage) -> anyhow::Result<OciHook> {
@@ -671,6 +831,7 @@ mod tests {
             admin_key: None,
             default_user: None,
             default_key: None,
+            deploy_keys: vec![],
             nodes: vec![
                 node.clone(),
                 Node {
@@ -829,16 +990,61 @@ mod tests {
                 Box::new(|s| {
                     s.deploy.keys.push(DeployKey {
                         id: "../x".into(),
-                        public_key: "k".into(),
+                        public_key: "ssh-ed25519 AAAA".into(),
                     })
                 }),
             ),
             (
-                "deploy key",
+                "deploy id uppercase",
+                Box::new(|s| {
+                    s.deploy.keys.push(DeployKey {
+                        id: "CI".into(),
+                        public_key: "ssh-ed25519 AAAA".into(),
+                    })
+                }),
+            ),
+            (
+                "deploy id underscore",
+                Box::new(|s| {
+                    s.deploy.keys.push(DeployKey {
+                        id: "ci_bot".into(),
+                        public_key: "ssh-ed25519 AAAA".into(),
+                    })
+                }),
+            ),
+            (
+                "deploy key newline",
                 Box::new(|s| {
                     s.deploy.keys.push(DeployKey {
                         id: "ci".into(),
-                        public_key: "a\nb".into(),
+                        public_key: "ssh-ed25519 AAAA\nssh-ed25519 BBBB".into(),
+                    })
+                }),
+            ),
+            (
+                "deploy key options",
+                Box::new(|s| {
+                    s.deploy.keys.push(DeployKey {
+                        id: "ci".into(),
+                        public_key: "command=\"/bin/sh\" ssh-ed25519 AAAA".into(),
+                    })
+                }),
+            ),
+            (
+                "deploy key bad base64",
+                Box::new(|s| {
+                    s.deploy.keys.push(DeployKey {
+                        id: "ci".into(),
+                        public_key: "ssh-ed25519 not!base64".into(),
+                    })
+                }),
+            ),
+            (
+                "deploy key missing data",
+                Box::new(|s| {
+                    s.deploy.keys.push(DeployKey {
+                        id: "ci".into(),
+                        public_key: "ssh-ed25519".into(),
                     })
                 }),
             ),
@@ -886,5 +1092,93 @@ mod tests {
             .to_string();
         assert!(msg.contains("4.3.1"), "{}", msg);
         assert!(msg.contains("4.9.3"), "{}", msg);
+    }
+
+    #[test]
+    fn node_spec_deploy_keys_from_config_text_and_pub_file() {
+        let tmp = crate::test_helpers::tempdir::TempDir::new();
+        let pub_path = tmp.path().join("laptop.pub");
+        std::fs::write(
+            &pub_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAB laptop@host\n",
+        )
+        .unwrap();
+
+        let (mut cluster, node) = cluster();
+        cluster.deploy_keys = vec![
+            crate::config::DeployKeyConfig {
+                id: "ci".to_string(),
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA ci@host".to_string(),
+            },
+            crate::config::DeployKeyConfig {
+                id: "laptop".to_string(),
+                public_key: pub_path.to_str().unwrap().to_string(),
+            },
+        ];
+        let spec = NodeSpec::generate(
+            &cluster,
+            &node,
+            &Platform {
+                arch: "aarch64".to_string(),
+                distribution: Distribution::Ubuntu,
+            },
+        )
+        .unwrap();
+        assert_eq!(spec.deploy.user.as_deref(), Some("skate-deploy"));
+        assert_eq!(spec.deploy.group.as_deref(), Some("skate-deploy"));
+        assert_eq!(
+            spec.deploy.keys,
+            vec![
+                DeployKey {
+                    id: "ci".to_string(),
+                    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA ci@host".to_string(),
+                },
+                DeployKey {
+                    id: "laptop".to_string(),
+                    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAB laptop@host".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn node_spec_derives_deploy_key_from_default_key_pub_file() {
+        let tmp = crate::test_helpers::tempdir::TempDir::new();
+        let priv_path = tmp.path().join("id_ed25519");
+        let pub_path = tmp.path().join("id_ed25519.pub");
+        std::fs::write(&priv_path, "PRIVATE").unwrap();
+        std::fs::write(
+            &pub_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAC user@host\n",
+        )
+        .unwrap();
+
+        let (mut cluster, node) = cluster();
+        cluster.default_key = Some(priv_path.to_str().unwrap().to_string());
+        let platform = Platform {
+            arch: "aarch64".to_string(),
+            distribution: Distribution::Ubuntu,
+        };
+
+        // Without default_user, id falls back to "skate-deploy"
+        let spec = NodeSpec::generate(&cluster, &node, &platform).unwrap();
+        assert_eq!(
+            spec.deploy.keys,
+            vec![DeployKey {
+                id: "skate-deploy".to_string(),
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAC user@host".to_string(),
+            }]
+        );
+
+        // With default_user set, id uses the deploy user name
+        cluster.default_user = Some("deployer".to_string());
+        let spec = NodeSpec::generate(&cluster, &node, &platform).unwrap();
+        assert_eq!(
+            spec.deploy.keys,
+            vec![DeployKey {
+                id: "deployer".to_string(),
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAC user@host".to_string(),
+            }]
+        );
     }
 }

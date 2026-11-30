@@ -1,24 +1,25 @@
-use crate::apply::{Apply, ApplyArgs};
+use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::config::{Cluster, Config, Node};
 use crate::create::CreateDeps;
 use crate::errors::SkateError;
-use crate::node_client::{NodeClient, NodeClients, skatelet_release_url};
+use crate::node_client::{NodeClient, NodeClients, SecretValues};
 use crate::node_spec::{NodeSpec, PODMAN_VERSION_SEMVER_REQUEST, validate_podman_version_req};
 use crate::refresh::Refresh;
 use crate::scheduler::{DefaultScheduler, Scheduler};
-use crate::skate::{ConfigFileArgs, Platform};
+use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
+use crate::upgrade::{converge_node, skatelet_binary};
 use crate::util::{RE_CIDR, RE_HOST_SEGMENT, RE_IP};
-use anyhow::{anyhow, bail};
+use crate::validation::validate_resource_names;
+use anyhow::anyhow;
 use clap::Args;
 use itertools::Itertools;
+use serde::Deserialize;
 use std::error::Error;
-use std::fs::File;
-use std::io::{Read, Write};
+use std::sync::Arc;
 use validator::Validate;
-use zeroize::Zeroizing;
 
 const COREDNS_MANIFEST: &str = include_str!("../../manifests/coredns.yaml");
 const INGRESS_MANIFEST: &str = include_str!("../../manifests/ingress.yaml");
@@ -26,9 +27,6 @@ const INGRESS_MANIFEST: &str = include_str!("../../manifests/ingress.yaml");
 // The floor tested for userns=auto (design.md D1): Ubuntu 24.04 ships podman 4.9.3 on
 // kernel 6.8. Older versions are unsupported rather than known broken.
 const MIN_KERNEL_VERSION: (u32, u32) = (6, 8);
-
-/// The largest skatelet binary accepted from a release archive.
-const MAX_SKATELET_SIZE: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Args, Validate)]
 pub struct CreateNodeArgs {
@@ -68,7 +66,9 @@ pub struct CreateNodeArgs {
 
 /// Provisions a node: checks it, then stages the skatelet binary and a node spec and
 /// runs `skatelet admin setup` in one password-authenticated sudo elevation (design.md
-/// D5), then applies the cluster manifests.
+/// D5). Then it re-runs setup on the existing nodes so they learn the new peer, and
+/// applies the cluster manifests. Every elevation shares one `AdminSession`, so the sudo
+/// password is prompted once for the whole command.
 pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Result<(), SkateError> {
     args.validate()?;
     let mut config = Config::load(Some(args.config.skateconfig.clone()))?;
@@ -129,21 +129,27 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     config.persist(Some(args.config.skateconfig.clone()))?;
 
     let binary = skatelet_binary(&info.platform, args.skatelet_binary.as_deref()).await?;
-    let password = prompt_sudo_password(&node.name)?;
-    conn.admin_provision(&binary, &spec_json, &password).await?;
-    drop(password);
+    let session = Arc::new(AdminSession::interactive());
+    let admin = session.cluster(&cluster.name);
+    conn.admin_provision(admin, Some(&binary), &spec_json)
+        .await?;
 
-    let (all_conns, _) = deps.get().cluster_connect_admin(&cluster).await;
+    let (all_conns, errors) = deps.get().cluster_connect_admin(&cluster).await;
+    if let Some(errors) = errors {
+        for e in errors.errors {
+            eprintln!("{} - {}", e.node_name, e.error)
+        }
+    }
     let all_conns = &all_conns.unwrap_or(NodeClients { clients: vec![] });
 
-    // The new node got its peers from its spec. The existing nodes learn about it here.
-    // TODO(tasks.md 8.6): route this through the admin path too.
+    // The new node got its peers from its spec. The existing nodes learn about it by
+    // converging to their regenerated specs, which carry the new peer list.
     for other in all_conns
         .clients
         .iter()
         .filter(|c| c.node_name() != node.name)
     {
-        sync_peers(other.as_ref(), &cluster).await?;
+        reconfigure_node(other.as_ref(), admin, &cluster).await?;
     }
 
     // Refresh state so that we can apply coredns later
@@ -151,83 +157,33 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         &cluster.name,
         all_conns,
         &config,
-        crate::node_client::SecretValues::Include,
+        SecretValues::Include(admin),
     )
     .await?;
 
-    install_cluster_manifests(deps, &args.config, &cluster).await?;
+    let scheduler = DefaultScheduler::with_admin_session(session.clone());
+    install_cluster_manifests_with(deps, &args.config, &cluster, &scheduler).await?;
 
-    propagate_static_resources(&config, all_conns, &node, &state).await?;
+    propagate_static_resources(&scheduler, all_conns, &node, &state).await?;
 
     Ok(())
 }
 
-/// Prompts on the local terminal, without echo. Fails without a terminal, so admin
-/// operations can't run unattended.
-fn prompt_sudo_password(node_name: &str) -> Result<Zeroizing<String>, Box<dyn Error>> {
-    let password = dialoguer::Password::new()
-        .with_prompt(format!("sudo password for the admin user on {}", node_name))
-        .allow_empty_password(true)
-        .interact()
-        .map_err(|e| anyhow!("failed to read the sudo password for {}: {}", node_name, e))?;
-    Ok(Zeroizing::new(password))
-}
-
-/// The skatelet binary to install: a local file, or the latest release for the
-/// node's platform from GitHub.
-async fn skatelet_binary(
-    platform: &Platform,
-    local: Option<&str>,
-) -> Result<Vec<u8>, Box<dyn Error>> {
-    if let Some(path) = local {
-        let path = shellexpand::tilde(path).to_string();
-        return Ok(std::fs::read(&path).map_err(|e| anyhow!("failed to read {}: {}", path, e))?);
-    }
-    let (version, url) = skatelet_release_url(platform).await?;
-    println!("downloading skatelet version {} from {}", version, url);
-    let archive = reqwest::get(&url)
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    Ok(skatelet_from_archive(&archive)?)
-}
-
-/// Extracts `skatelet` from a release `.tar.gz`.
-fn skatelet_from_archive(archive: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut tar = vec![];
-    flate2::read::GzDecoder::new(archive)
-        .take(MAX_SKATELET_SIZE + 64 * 1024)
-        .read_to_end(&mut tar)?;
-    let mut rest = &tar[..];
-    // ustar: 512-byte headers, each followed by its data padded to 512 bytes
-    while rest.len() >= 512 {
-        let (header, after) = rest.split_at(512);
-        if header.iter().all(|b| *b == 0) {
-            break;
-        }
-        let field = |r: std::ops::Range<usize>| {
-            let f = &header[r];
-            let end = f.iter().position(|b| *b == 0).unwrap_or(f.len());
-            String::from_utf8_lossy(&f[..end]).trim().to_string()
-        };
-        let name = field(0..100);
-        let size = u64::from_str_radix(&field(124..136), 8)
-            .map_err(|_| anyhow!("invalid tar header for {:?}", name))?;
-        let typeflag = header[156];
-        let padded = size.div_ceil(512) * 512;
-        if padded > after.len() as u64 {
-            bail!("truncated skatelet archive");
-        }
-        if matches!(typeflag, b'0' | 0)
-            && name.trim_start_matches("./") == "skatelet"
-            && size <= MAX_SKATELET_SIZE
-        {
-            return Ok(after[..size as usize].to_vec());
-        }
-        rest = &after[padded as usize..];
-    }
-    bail!("skatelet not found in release archive")
+/// Converges an existing node to its regenerated spec with the skatelet already
+/// installed there. Used for peer and policy changes.
+pub(crate) async fn reconfigure_node(
+    conn: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
+    cluster: &Cluster,
+) -> Result<(), Box<dyn Error>> {
+    let name = conn.node_name();
+    let node = cluster
+        .nodes
+        .iter()
+        .find(|n| n.name == name)
+        .ok_or_else(|| anyhow!("{} is not in the cluster config", name))?;
+    let info = conn.get_node_bootstrap_info().await?;
+    converge_node(conn, admin, cluster, node, &info.platform, None).await
 }
 
 /// Checks `uname -r` output (eg `6.8.0-142-generic`) against `MIN_KERNEL_VERSION`.
@@ -267,7 +223,7 @@ fn validate_kernel_version(installed: &str) -> Result<(), Box<dyn Error>> {
 // TODO - do some kind of lookup and merge
 // could be to take only resources that are the same on all nodes, log others
 async fn propagate_static_resources(
-    _conf: &Config,
+    scheduler: &DefaultScheduler,
     all_conns: &NodeClients,
     node: &Node,
     state: &ClusterState,
@@ -300,8 +256,6 @@ async fn propagate_static_resources(
             .cloned()
             .unwrap(),
     ];
-
-    let scheduler = DefaultScheduler::new();
 
     // TODO - remove
     scheduler
@@ -347,76 +301,69 @@ fn template_coredns_manifest(config: &Cluster) -> String {
     coredns_yaml
 }
 
+/// Applies the cluster manifests (coredns, nginx ingress) to every node. They live in
+/// the admin-only `skate` namespace, so they go through the admin path.
 pub async fn install_cluster_manifests<D: CreateDeps>(
     deps: &D,
     args: &ConfigFileArgs,
     config: &Cluster,
 ) -> Result<(), Box<dyn Error>> {
-    println!("applying cluster manifests");
-    // COREDNS
-    // coredns listens on port 53 and 5533
-    // port 53 serves .cluster.skate by forwarding to all coredns instances on port 5553
-    // uses gathersrv plugin
-    let coredns_yaml = template_coredns_manifest(config);
-
-    let coredns_yaml_path = format!("/tmp/skate-coredns.yaml");
-    let mut file = File::create(&coredns_yaml_path)?;
-    file.write_all(coredns_yaml.as_bytes())?;
-
-    Apply::<D>::apply(
-        deps,
-        ApplyArgs {
-            filename: vec![coredns_yaml_path],
-            grace_period: 0,
-            config: args.clone(),
-            dry_run: false,
-        },
-    )
-    .await?;
-
-    // nginx ingress
-
-    let nginx_yaml_path = "/tmp/skate-nginx-ingress.yaml".to_string();
-    let mut file = File::create(&nginx_yaml_path)?;
-    file.write_all(INGRESS_MANIFEST.as_bytes())?;
-
-    Apply::<D>::apply(
-        deps,
-        ApplyArgs {
-            filename: vec![nginx_yaml_path],
-            grace_period: 0,
-            config: args.clone(),
-            dry_run: false,
-        },
-    )
-    .await?;
-
-    Ok(())
+    install_cluster_manifests_with(deps, args, config, &DefaultScheduler::new()).await
 }
 
-/// Sets the peers on an existing node and re-adds its routes.
-async fn sync_peers(conn: &dyn NodeClient, cluster_conf: &Cluster) -> Result<(), Box<dyn Error>> {
-    let peers_args = cluster_conf
-        .nodes
-        .iter()
-        .filter(|n| n.name != conn.node_name())
-        .map(|p| format!("--peer {}:{}:{}", p.name, p.peer_host, p.subnet_cidr))
-        .join(" ");
+/// The cluster manifests: coredns, templated for the cluster's nodes, and nginx ingress.
+///
+/// coredns listens on port 53 and 5533. Port 53 serves .cluster.skate by forwarding to
+/// all coredns instances on port 5553, using the gathersrv plugin.
+fn cluster_manifests(cluster: &Cluster) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+    let mut resources = vec![];
+    for yaml in [
+        template_coredns_manifest(cluster),
+        INGRESS_MANIFEST.to_string(),
+    ] {
+        for doc in serde_yaml::Deserializer::from_str(&yaml) {
+            let value = serde_yaml::Value::deserialize(doc)?;
+            if let serde_yaml::Value::Mapping(_) = value {
+                let resource = SupportedResources::try_from(&value)?.fixup()?;
+                validate_resource_names(&resource).map_err(|e| anyhow!("{}: {}", resource, e))?;
+                resources.push(resource);
+            }
+        }
+    }
+    Ok(resources)
+}
 
-    conn.execute_stdout(
-        &format!("sudo skatelet peers set {peers_args} && sudo skatelet routes"),
-        true,
-        true,
-    )
-    .await
+/// Applies the cluster manifests with `scheduler`, so a caller can share its admin
+/// session.
+async fn install_cluster_manifests_with<D: CreateDeps>(
+    deps: &D,
+    args: &ConfigFileArgs,
+    cluster: &Cluster,
+    scheduler: &DefaultScheduler,
+) -> Result<(), Box<dyn Error>> {
+    println!("applying cluster manifests");
+    let config = Config::load(Some(args.skateconfig.clone()))?;
+    let resources = cluster_manifests(cluster)?;
+
+    let (conns, errors) = deps.get().cluster_connect(cluster).await;
+    if let Some(errors) = errors {
+        for e in errors.errors {
+            eprintln!("{} - {}", e.node_name, e.error)
+        }
+    }
+    let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
+
+    let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+    scheduler
+        .schedule(&conns, &mut state, resources, false)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use crate::config::{Cluster, Node};
-    use crate::create::node::{
-        skatelet_from_archive, template_coredns_manifest, validate_kernel_version,
-    };
+    use crate::create::node::{template_coredns_manifest, validate_kernel_version};
     use k8s_openapi::api::apps::v1::DaemonSet;
 
     #[test]
@@ -427,6 +374,7 @@ mod tests {
             admin_key: None,
             default_user: None,
             default_key: None,
+            deploy_keys: vec![],
             nodes: vec![
                 Node {
                     name: "node-1".to_string(),
@@ -569,7 +517,6 @@ pod.cluster.skate:5053 {
     #[tokio::test]
     async fn cluster_manifests_are_applied_through_the_admin_path() {
         use crate::scheduler::apply_on_node;
-        use crate::supported_resources::SupportedResources;
         use crate::test_helpers::ssh_mocks::MockNodeClient;
         let cluster = Cluster {
             name: "c".to_string(),
@@ -577,28 +524,21 @@ pod.cluster.skate:5053 {
             admin_key: None,
             default_user: None,
             default_key: None,
+            deploy_keys: vec![],
             nodes: vec![Node {
                 name: "node-1".to_string(),
                 peer_host: "10.0.0.1".to_string(),
                 ..Default::default()
             }],
         };
-        let manifests = [
-            super::template_coredns_manifest(&cluster),
-            super::INGRESS_MANIFEST.to_string(),
-        ];
         let client = MockNodeClient::new("node-1");
-        let mut count = 0;
-        for manifest in &manifests {
-            for doc in serde_yaml::Deserializer::from_str(manifest) {
-                let v = <serde_yaml::Value as serde::Deserialize>::deserialize(doc).unwrap();
-                if v.is_null() {
-                    continue;
-                }
-                let r = SupportedResources::try_from(&v).unwrap().fixup().unwrap();
-                apply_on_node(&client, &r, "m").await.unwrap();
-                count += 1;
-            }
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        let resources = super::cluster_manifests(&cluster).unwrap();
+        let count = resources.len();
+        for r in &resources {
+            apply_on_node(&client, session.cluster("c"), r, "m")
+                .await
+                .unwrap();
         }
         assert!(count >= 2);
         assert!(
@@ -609,35 +549,5 @@ pod.cluster.skate:5053 {
             "{:?}",
             client.calls()
         );
-    }
-
-    /// A minimal ustar archive with the given (name, content) entries, gzipped.
-    fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut tar = vec![];
-        for (name, content) in entries {
-            let mut h = [0u8; 512];
-            h[..name.len()].copy_from_slice(name.as_bytes());
-            h[100..107].copy_from_slice(b"0000755");
-            let size = format!("{:011o}", content.len());
-            h[124..135].copy_from_slice(size.as_bytes());
-            h[156] = b'0';
-            h[257..262].copy_from_slice(b"ustar");
-            tar.extend_from_slice(&h);
-            tar.extend_from_slice(content);
-            tar.resize(tar.len().div_ceil(512) * 512, 0);
-        }
-        tar.extend_from_slice(&[0u8; 1024]);
-        let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
-        std::io::Write::write_all(&mut gz, &tar).unwrap();
-        gz.finish().unwrap()
-    }
-
-    #[test]
-    fn skatelet_is_extracted_from_release_archive() {
-        let archive = tar_gz(&[("README", b"hello"), ("./skatelet", b"\x7fELF binary")]);
-        assert_eq!(skatelet_from_archive(&archive).unwrap(), b"\x7fELF binary");
-        let archive = tar_gz(&[("skatelet-other", b"x")]);
-        assert!(skatelet_from_archive(&archive).is_err());
-        assert!(skatelet_from_archive(b"not gzip").is_err());
     }
 }

@@ -72,8 +72,8 @@ impl RealSshManager {
         cluster: &Cluster,
         node: &Node,
     ) -> Result<Box<dyn NodeClient>, NodeClientError> {
-        let node = node.with_cluster_defaults(cluster);
-        match RealSsh::connect(&node).await {
+        let deploy_node = node.with_cluster_defaults(cluster);
+        match RealSsh::connect(&deploy_node).await {
             Ok(mut c) => {
                 let (admin_node, configured) = node.with_cluster_admin_defaults(cluster);
                 if configured {

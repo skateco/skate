@@ -97,14 +97,21 @@ impl FakeNode {
                 s.images.insert(i.to_string());
                 Ok("".into())
             }
-            ("useradd", [.., name]) => {
+            ("groupadd", [.., name]) => {
+                let group = self.root.join("etc/group");
+                let mut c = fs::read_to_string(&group).unwrap();
+                c.push_str(&format!("{name}:x:{}:\n", gid()));
+                fs::write(group, c).unwrap();
+                Ok("".into())
+            }
+            ("useradd", args) => {
+                let name = args.last().unwrap();
+                let flag = |f: &str| args.windows(2).find(|w| w[0] == f).map(|w| w[1]);
+                let home = flag("--home-dir").unwrap_or("/");
+                let shell = flag("--shell").unwrap_or("/usr/sbin/nologin");
                 let passwd = self.root.join("etc/passwd");
                 let mut c = fs::read_to_string(&passwd).unwrap();
-                c.push_str(&format!(
-                    "{name}:x:{}:{}::/:/usr/sbin/nologin\n",
-                    uid(),
-                    gid()
-                ));
+                c.push_str(&format!("{name}:x:{}:{}::{home}:{shell}\n", uid(), gid()));
                 fs::write(passwd, c).unwrap();
                 Ok("".into())
             }
@@ -229,6 +236,7 @@ fn spec(distribution: Distribution) -> NodeSpec {
         admin_key: None,
         default_user: None,
         default_key: None,
+        deploy_keys: vec![],
         nodes: vec![
             node.clone(),
             Node {
@@ -370,6 +378,9 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "etc/rsyslog.d/10-skate.conf",
         "etc/keepalived/keepalived.conf",
         "etc/systemd/system/skate-routes.service",
+        "etc/systemd/system/skate-gateway.socket",
+        "etc/systemd/system/skate-gateway@.service",
+        "home/skate-deploy/.ssh/authorized_keys",
         "var/log/skate.log",
         "var/lib/skate/ingress/letsencrypt_storage",
         "var/lib/skate/dns",
@@ -390,13 +401,61 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "podman-restart.service",
         "keepalived.service",
         "skate-routes.service",
+        "skate-gateway.socket",
     ] {
         assert!(s.enabled.contains(u) && s.active.contains(u), "{u}");
     }
+    assert!(!s.enabled.contains("skate-gateway@.service"));
+    assert!(!s.active.contains("skate-gateway@.service"));
     assert_eq!(s.backend, "netavark");
     assert!(s.images.iter().any(|i| i.contains("coredns")));
     let passwd = fs::read_to_string(r.join("etc/passwd")).unwrap();
     assert!(passwd.contains("\ncontainers:") && passwd.contains("\nsyslog:"));
+    assert!(passwd.contains("\nskate-deploy:x:"));
+    assert!(passwd.contains(":/home/skate-deploy:/bin/sh\n"));
+    let group = fs::read_to_string(r.join("etc/group")).unwrap();
+    assert!(group.contains("\nskate-deploy:x:"));
+    assert_eq!(
+        fs::metadata(r.join("home/skate-deploy/.ssh"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o750
+    );
+    assert_eq!(
+        fs::metadata(r.join("home/skate-deploy/.ssh/authorized_keys"))
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o640
+    );
+    let deploy_gid = group
+        .lines()
+        .find(|line| line.starts_with("skate-deploy:"))
+        .unwrap()
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let root_uid = fs::read_to_string(r.join("etc/passwd"))
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("root:"))
+        .unwrap()
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    for path in [
+        r.join("home/skate-deploy/.ssh"),
+        r.join("home/skate-deploy/.ssh/authorized_keys"),
+    ] {
+        let meta = fs::metadata(path).unwrap();
+        assert_eq!(meta.uid(), root_uid);
+        assert_eq!(meta.gid(), deploy_gid);
+    }
 }
 
 #[tokio::test]
@@ -558,4 +617,63 @@ async fn setup_old_podman_fails() {
     spec.packages.podman_version = ">=9.0.0".into();
     let err = run(root.path(), &node, &spec, false).await.unwrap_err();
     assert!(err.to_string().contains("below the minimum"), "{err:#}");
+}
+
+#[tokio::test]
+async fn setup_deploy_keys_converges_and_removes_revoked_keys() {
+    use crate::node_spec::DeployKey;
+
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.deploy.keys = vec![
+        DeployKey {
+            id: "ci".into(),
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA ci@host".into(),
+        },
+        DeployKey {
+            id: "laptop".into(),
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAB laptop@host".into(),
+        },
+    ];
+
+    run(root.path(), &node, &spec, false).await.unwrap();
+
+    let ssh_dir = root.path().join("home/skate-deploy/.ssh");
+    let auth_keys = ssh_dir.join("authorized_keys");
+    assert_eq!(fs::metadata(&ssh_dir).unwrap().mode() & 0o7777, 0o750);
+    assert_eq!(fs::metadata(&auth_keys).unwrap().mode() & 0o7777, 0o640);
+    assert_eq!(
+        fs::read_to_string(&auth_keys).unwrap(),
+        concat!(
+            "restrict,command=\"/usr/local/bin/skatelet gateway-client --id ci\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA ci@host\n",
+            "restrict,command=\"/usr/local/bin/skatelet gateway-client --id laptop\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAB laptop@host\n",
+        )
+    );
+
+    // Second run with the same keys is unchanged.
+    node.clear_calls();
+    let second = run(root.path(), &node, &spec, false).await.unwrap();
+    assert!(second.iter().all(|r| r.outcome == Outcome::Unchanged));
+
+    // Removing a key from the spec removes it from authorized_keys.
+    spec.deploy.keys.retain(|k| k.id != "ci");
+    let third = run(root.path(), &node, &spec, false).await.unwrap();
+    let changed: Vec<_> = with(&third, Outcome::Changed)
+        .iter()
+        .map(|r| r.detail.clone())
+        .collect();
+    assert_eq!(
+        changed,
+        vec!["write /home/skate-deploy/.ssh/authorized_keys (content)".to_string()]
+    );
+    assert_eq!(
+        fs::read_to_string(&auth_keys).unwrap(),
+        "restrict,command=\"/usr/local/bin/skatelet gateway-client --id laptop\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAB laptop@host\n"
+    );
+
+    // Removing all keys leaves an empty file.
+    spec.deploy.keys.clear();
+    run(root.path(), &node, &spec, false).await.unwrap();
+    assert_eq!(fs::read_to_string(&auth_keys).unwrap(), "");
 }

@@ -1,7 +1,6 @@
+use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
-use crate::gateway_session::{
-    ChannelEvent, ExecChannel, ExecTransport, GatewaySession, exec_with_stdin,
-};
+use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport, GatewaySession};
 use crate::github;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
@@ -27,7 +26,6 @@ use std::fmt::{Debug, Formatter};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
-use zeroize::Zeroizing;
 
 // TODO - move this to a config file
 const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
@@ -36,34 +34,36 @@ const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
 ///
 /// Deploy-path operations (`apply_resource`, `remove_resource*`,
 /// `get_node_system_info(Redacted)`) go through the skatelet gateway protocol (see
-/// `gateway_session`). The `*_admin` operations, `get_node_bootstrap_info`,
-/// `get_node_system_info(Include)` and the raw `execute*` calls run `sudo` directly and
-/// are for node administration only.
+/// `gateway_session`). The admin operations (`admin_provision`, the `*_admin` methods and
+/// `get_node_system_info(Include)`) run on the admin connection and elevate through an
+/// `admin_session::ClusterAdmin`, which holds the sudo password for the command.
+/// `get_node_bootstrap_info` and the raw `execute*` calls run without sudo.
 #[async_trait]
 pub trait NodeClient: Send + Sync {
     /// `Redacted` asks the gateway; `Include` (Secret propagation) is an admin call.
     async fn get_node_system_info(
         &self,
-        secret_values: SecretValues,
+        secret_values: SecretValues<'_>,
     ) -> Result<HostInfo, Box<dyn Error>>;
     /// Admin path: host info for provisioning and upgrades. Works before skatelet is
     /// installed, in which case `skatelet_version` is `None`. Runs without sudo, so
     /// `system_info` is always `None`.
     async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>>;
-    async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>>;
-    /// Admin path: stages the skatelet binary and the node spec, then runs one
-    /// password-authenticated sudo elevation that verifies and installs the binary and
-    /// runs `skatelet admin setup`. See `admin_session`.
+    /// Admin path: stages the node spec (and the skatelet binary, if given), then runs
+    /// one password-authenticated sudo elevation that verifies them, installs the binary
+    /// and runs `skatelet admin setup`. Without a binary the installed skatelet converges
+    /// the node to the spec. See `admin_session`.
     async fn admin_provision(
         &self,
-        binary: &[u8],
+        admin: ClusterAdmin<'_>,
+        binary: Option<&[u8]>,
         spec_json: &[u8],
-        password: &Zeroizing<String>,
     ) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
-    /// Admin path: `sudo skatelet apply -`, for the admin-only `skate` namespace.
+    /// Admin path: `skatelet apply -` as root, for the admin-only `skate` namespace.
     async fn apply_resource_admin(
         &self,
+        admin: ClusterAdmin<'_>,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
     async fn remove_resource(
@@ -76,9 +76,10 @@ pub trait NodeClient: Send + Sync {
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
-    /// Admin path: `sudo skatelet delete -`, for the admin-only `skate` namespace.
+    /// Admin path: `skatelet delete -` as root, for the admin-only `skate` namespace.
     async fn remove_resource_by_manifest_admin(
         &self,
+        admin: ClusterAdmin<'_>,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
     async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>>;
@@ -115,11 +116,12 @@ pub trait NodeClient: Send + Sync {
         Self: Sized;
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SecretValues {
+#[derive(Debug, Clone, Copy, Default)]
+pub enum SecretValues<'a> {
     #[default]
     Redacted,
-    Include,
+    /// Admin path: Secret values are included, elevating with this session.
+    Include(ClusterAdmin<'a>),
 }
 
 #[derive(Clone)]
@@ -331,45 +333,6 @@ pub(crate) async fn gateway_logs(
     Ok(())
 }
 
-fn admin_result(
-    what: &str,
-    out: crate::gateway_session::ExecOutput,
-) -> Result<(String, String), Box<dyn Error>> {
-    match out.exit_status {
-        Some(0) => Ok((out.stdout.trim().to_string(), out.stderr.trim().to_string())),
-        status => {
-            let message = if out.stderr.trim().is_empty() {
-                out.stdout.trim()
-            } else {
-                out.stderr.trim()
-            };
-            let status = status.map_or("none".to_string(), |s| s.to_string());
-            Err(anyhow!("failed to {}: exit code {}, {}", what, status, message).into())
-        }
-    }
-}
-
-pub(crate) const ADMIN_APPLY_COMMAND: &str = "sudo skatelet apply -";
-pub(crate) const ADMIN_DELETE_COMMAND: &str = "sudo skatelet delete -";
-
-/// Admin path: `sudo skatelet apply -` with the manifest on stdin.
-pub(crate) async fn admin_apply(
-    transport: &dyn ExecTransport,
-    manifest: &str,
-) -> Result<(String, String), Box<dyn Error>> {
-    let out = exec_with_stdin(transport, ADMIN_APPLY_COMMAND, manifest.as_bytes()).await?;
-    admin_result("apply resource", out)
-}
-
-/// Admin path: `sudo skatelet delete -` with the manifest on stdin.
-pub(crate) async fn admin_remove_by_manifest(
-    transport: &dyn ExecTransport,
-    manifest: &str,
-) -> Result<(String, String), Box<dyn Error>> {
-    let out = exec_with_stdin(transport, ADMIN_DELETE_COMMAND, manifest.as_bytes()).await?;
-    admin_result("remove resource", out)
-}
-
 /// The latest skatelet release for `platform`: its version and archive URL.
 pub(crate) async fn skatelet_release_url(
     platform: &Platform,
@@ -474,22 +437,15 @@ impl RealSsh {
         transport
     }
 
-    /// Admin path: host info via a shell script. With `system_info` set it also runs
-    /// `sudo skatelet system info` (`Some(true)` includes Secret values); with `None` it
-    /// runs nothing under sudo. Tolerates skatelet not being installed yet.
-    async fn admin_host_info(&self, system_info: Option<bool>) -> Result<HostInfo, Box<dyn Error>> {
-        let system_info_command = match system_info {
-            Some(true) => "sudo skatelet system info --include-secret-values",
-            Some(false) => "sudo skatelet system info",
-            None => "true",
-        };
+    /// Admin path: host info via a shell script, without sudo, so `system_info` is
+    /// `None`. Tolerates skatelet not being installed yet.
+    async fn admin_host_info(&self) -> Result<HostInfo, Box<dyn Error>> {
         let command = r#"
 hostname > /tmp/hostname-$$ &
 arch > /tmp/arch-$$ &
 uname -s > /tmp/os-$$ &
 skatelet -V|awk '{print $NF}' > /tmp/skatelet-$$ &
 podman --version|awk '{print $NF}' > /tmp/podman-$$ &
-SYSTEM_INFO_COMMAND|base64 -w0 > /tmp/sys-$$ &
 ovs-vsctl --version|head -1| awk '{print $NF}' > /tmp/ovs-$$ &
 
 wait;
@@ -500,12 +456,9 @@ echo os="$(cat /tmp/os-$$)";
 echo osrelease="$(cat /etc/os-release|base64 -w0)";
 echo skatelet="$(cat /tmp/skatelet-$$)";
 echo podman="$(cat /tmp/podman-$$)";
-echo sys="$(cat /tmp/sys-$$)";
 echo ovs="$(cat /tmp/ovs-$$)";
 "#;
-        let command = command.replace("SYSTEM_INFO_COMMAND", system_info_command);
-
-        let result = self.client.execute(&command).await?;
+        let result = self.client.execute(command).await?;
 
         if result.exit_status > 0 {
             let mut errlines = result.stderr.lines();
@@ -554,13 +507,6 @@ echo ovs="$(cat /tmp/ovs-$$)";
                             _ => Some(v.to_string()),
                         }
                     }
-                    "sys" => {
-                        if !v.is_empty() {
-                            let v = general_purpose::STANDARD.decode(v)?;
-                            let sys_info = serde_json::from_slice(&v)?;
-                            host_info.system_info = sys_info
-                        }
-                    }
                     "ovs" => {
                         host_info.ovs_version = match v {
                             "" => None,
@@ -572,25 +518,28 @@ echo ovs="$(cat /tmp/ovs-$$)";
             }
         }
 
-        if let Some(arch) = &arch {
-            host_info.platform.arch = arch.clone();
-            host_info.system_info = host_info.system_info.map(|mut sys_info| {
-                sys_info.platform.arch = arch.clone();
-                sys_info
-            })
+        if let Some(arch) = arch {
+            host_info.platform.arch = arch;
         }
 
-        if system_info.is_some()
-            && host_info.skatelet_version.is_some()
-            && host_info.system_info.is_none()
-        {
-            return Err(anyhow!(
-                "skatelet installed ({}) but failed to return system info",
-                host_info.skatelet_version.unwrap()
-            )
-            .into());
-        }
+        Ok(host_info)
+    }
 
+    /// Admin path: host info plus `skatelet system info --include-secret-values`, run as
+    /// root through `admin`.
+    async fn admin_host_info_with_secret_values(
+        &self,
+        admin: ClusterAdmin<'_>,
+    ) -> Result<HostInfo, Box<dyn Error>> {
+        let mut host_info = self.admin_host_info().await?;
+        let stdout =
+            crate::admin_session::admin_system_info_with_secrets(admin, self, &self.node_name)
+                .await?;
+        let mut system_info: SystemInfo = serde_json::from_str(stdout.trim()).map_err(|e| {
+            anyhow!(e).context(format!("{}: failed to parse system info", self.node_name))
+        })?;
+        system_info.platform.arch = host_info.platform.arch.clone();
+        host_info.system_info = Some(system_info);
         Ok(host_info)
     }
 
@@ -707,43 +656,34 @@ impl NodeClient for RealSsh {
 
     async fn get_node_system_info(
         &self,
-        secret_values: SecretValues,
+        secret_values: SecretValues<'_>,
     ) -> Result<HostInfo, Box<dyn Error>> {
         match secret_values {
             SecretValues::Redacted => gateway_host_info(self, &self.user, &self.node_name).await,
-            SecretValues::Include => self.admin_transport().admin_host_info(Some(true)).await,
+            SecretValues::Include(admin) => {
+                self.admin_transport()
+                    .admin_host_info_with_secret_values(admin)
+                    .await
+            }
         }
     }
 
     async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
-        self.admin_transport().admin_host_info(None).await
+        self.admin_transport().admin_host_info().await
     }
 
-    async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>> {
-        let (version, download_url) = skatelet_release_url(&platform).await?;
-
-        println!("installing skatelet version {}", version);
-
-        let cmd = format!(
-            "cd /tmp && wget {} -O skatelet.tar.gz && tar -xvf ./skatelet.tar.gz && chmod +x skatelet && sudo mv skatelet /usr/local/bin",
-            download_url
-        );
-        self.execute_stdout(&cmd, true, true).await?;
-
-        Ok(())
-    }
     async fn admin_provision(
         &self,
-        binary: &[u8],
+        admin: ClusterAdmin<'_>,
+        binary: Option<&[u8]>,
         spec_json: &[u8],
-        password: &Zeroizing<String>,
     ) -> Result<(), Box<dyn Error>> {
         crate::admin_session::admin_provision(
+            admin,
             &self.admin_transport(),
             &self.node_name,
             binary,
             spec_json,
-            password,
         )
         .await
     }
@@ -753,9 +693,11 @@ impl NodeClient for RealSsh {
     }
     async fn apply_resource_admin(
         &self,
+        admin: ClusterAdmin<'_>,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        admin_apply(&self.admin_transport(), manifest).await
+        crate::admin_session::admin_apply(admin, &self.admin_transport(), &self.node_name, manifest)
+            .await
     }
     async fn remove_resource(
         &self,
@@ -781,9 +723,16 @@ impl NodeClient for RealSsh {
     }
     async fn remove_resource_by_manifest_admin(
         &self,
+        admin: ClusterAdmin<'_>,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        admin_remove_by_manifest(&self.admin_transport(), manifest).await
+        crate::admin_session::admin_remove_by_manifest(
+            admin,
+            &self.admin_transport(),
+            &self.node_name,
+            manifest,
+        )
+        .await
     }
     async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>> {
         gateway_cordon(self, &self.user, cordon).await
@@ -946,6 +895,10 @@ impl fmt::Display for NodeClientErrors {
 }
 
 impl Node {
+    /// Resolves deploy SSH credentials from node and cluster configuration.
+    ///
+    /// Deploy connections default to the `skate-deploy` account provisioned by
+    /// `skatelet admin setup` unless overridden by `node.user` or `cluster.default_user`.
     pub(crate) fn with_cluster_defaults(&self, cluster: &Cluster) -> Node {
         Node {
             name: self.name.clone(),
@@ -953,7 +906,11 @@ impl Node {
             peer_host: self.peer_host.clone(),
             subnet_cidr: self.subnet_cidr.clone(),
             port: self.port.or(Some(22)),
-            user: self.user.clone().or(cluster.default_user.clone()),
+            user: self
+                .user
+                .clone()
+                .or_else(|| cluster.default_user.clone())
+                .or_else(|| Some(crate::node_spec::DEPLOY_USER.to_string())),
             key: self.key.clone().or(cluster.default_key.clone()),
             admin_user: self.admin_user.clone(),
             admin_key: self.admin_key.clone(),
@@ -1007,7 +964,7 @@ impl NodeClients {
 
     pub async fn get_nodes_system_info(
         &self,
-        secret_values: SecretValues,
+        secret_values: SecretValues<'_>,
     ) -> Vec<Result<HostInfo, Box<dyn Error>>> {
         let fut: FuturesUnordered<_> = self
             .clients
@@ -1028,6 +985,38 @@ mod tests {
     const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
 
     #[test]
+    fn deploy_credential_selection_defaults_to_skate_deploy_unless_overridden() {
+        let cluster = Cluster {
+            name: "c".into(),
+            admin_user: Some("skateadmin".into()),
+            admin_key: Some("/admin".into()),
+            default_user: None,
+            default_key: Some("/deploy".into()),
+            deploy_keys: vec![],
+            nodes: vec![],
+        };
+        let selected = Node::default().with_cluster_defaults(&cluster);
+        assert_eq!(selected.user.as_deref(), Some("skate-deploy"));
+        assert_eq!(selected.key.as_deref(), Some("/deploy"));
+
+        let custom_cluster = Cluster {
+            default_user: Some("ci-deploy".into()),
+            ..cluster.clone()
+        };
+        let selected = Node::default().with_cluster_defaults(&custom_cluster);
+        assert_eq!(selected.user.as_deref(), Some("ci-deploy"));
+
+        let node_override = Node {
+            user: Some("node-deploy".into()),
+            key: Some("/node-deploy".into()),
+            ..Default::default()
+        };
+        let selected = node_override.with_cluster_defaults(&custom_cluster);
+        assert_eq!(selected.user.as_deref(), Some("node-deploy"));
+        assert_eq!(selected.key.as_deref(), Some("/node-deploy"));
+    }
+
+    #[test]
     fn admin_credential_selection_prefers_node_then_cluster_and_falls_back_to_deploy() {
         let cluster = Cluster {
             name: "c".into(),
@@ -1035,6 +1024,7 @@ mod tests {
             admin_key: Some("/admin".into()),
             default_user: Some("deploy".into()),
             default_key: Some("/deploy".into()),
+            deploy_keys: vec![],
             nodes: vec![],
         };
         let node = Node {
@@ -1298,41 +1288,5 @@ mod tests {
         let t = MockTransport::with_responses(&[Response::Stdout { data: "{}".into() }, ok()]);
         let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
         assert!(err.to_string().contains("host facts"));
-    }
-
-    #[tokio::test]
-    async fn admin_apply_passes_manifest_on_stdin() {
-        let t = MockTransport::with_events(vec![
-            ChannelEvent::Stdout(b"ok\n".to_vec()),
-            ChannelEvent::Exit(0),
-        ]);
-        let out = admin_apply(&t, MANIFEST).await.unwrap();
-        assert_eq!(out.0, "ok");
-        let call = &t.calls()[0];
-        assert_eq!(call.command, "sudo skatelet apply -");
-        assert_eq!(call.stdin, MANIFEST.as_bytes());
-        assert!(call.stdin_closed);
-    }
-
-    #[tokio::test]
-    async fn admin_apply_nonzero_exit_is_an_error() {
-        let t = MockTransport::with_events(vec![
-            ChannelEvent::Stderr(b"boom\n".to_vec()),
-            ChannelEvent::Exit(2),
-        ]);
-        let err = admin_apply(&t, MANIFEST).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "failed to apply resource: exit code 2, boom"
-        );
-    }
-
-    #[tokio::test]
-    async fn admin_remove_passes_manifest_on_stdin() {
-        let t = MockTransport::with_events(vec![ChannelEvent::Exit(0)]);
-        admin_remove_by_manifest(&t, MANIFEST).await.unwrap();
-        let call = &t.calls()[0];
-        assert_eq!(call.command, "sudo skatelet delete -");
-        assert_eq!(call.stdin, MANIFEST.as_bytes());
     }
 }

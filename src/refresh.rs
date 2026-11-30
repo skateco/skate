@@ -79,7 +79,7 @@ impl<D: RefreshDeps> Refresh<D> {
         cluster_name: &str,
         conns: &NodeClients,
         config: &Config,
-        secret_values: SecretValues,
+        secret_values: SecretValues<'_>,
     ) -> Result<ClusterState, SkateError> {
         let host_infos = conns.get_nodes_system_info(secret_values).await;
         let (healthy_host_infos, errors): (Vec<_>, Vec<SkateError>) =

@@ -13,7 +13,13 @@ pub struct Config {
     pub clusters: Vec<Cluster>,
 }
 
-#[derive(Serialize, Deserialize, Hash, Clone)]
+#[derive(Serialize, Deserialize, Hash, Clone, Debug, PartialEq, Eq)]
+pub struct DeployKeyConfig {
+    pub id: String,
+    pub public_key: String,
+}
+
+#[derive(Serialize, Deserialize, Hash, Clone, Default)]
 pub struct Cluster {
     pub name: String,
     #[serde(default)]
@@ -22,6 +28,8 @@ pub struct Cluster {
     pub admin_key: Option<String>,
     pub default_user: Option<String>,
     pub default_key: Option<String>,
+    #[serde(rename = "deploy_keys", default, skip_serializing_if = "Vec::is_empty")]
+    pub deploy_keys: Vec<DeployKeyConfig>,
     pub nodes: Vec<Node>,
 }
 
@@ -145,8 +153,33 @@ mod tests {
         let cluster = &config.clusters[0];
         assert_eq!(cluster.admin_user, None);
         assert_eq!(cluster.admin_key, None);
+        assert!(cluster.deploy_keys.is_empty());
         assert_eq!(cluster.nodes[0].admin_user, None);
         assert_eq!(cluster.nodes[0].admin_key, None);
+    }
+
+    #[test]
+    fn cluster_config_parses_deploy_keys() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  deploy_keys:\n  - id: ci\n    public_key: ssh-ed25519 AAAA test@ci\n  nodes: []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.clusters[0].deploy_keys,
+            vec![DeployKeyConfig {
+                id: "ci".to_string(),
+                public_key: "ssh-ed25519 AAAA test@ci".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cluster_config_accepts_snake_case_deploy_keys_and_legacy_missing_keys() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  deploy_keys: []\n  nodes: []\n",
+        )
+        .unwrap();
+        assert!(config.clusters[0].deploy_keys.is_empty());
     }
 }
 
