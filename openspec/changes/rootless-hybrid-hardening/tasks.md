@@ -69,6 +69,7 @@
 - [ ] 9.2 On a test cluster, attempt each attack path from the specs using only the deploy key: a privileged pod, `hostPath: /`, a podman annotation, a name injection, running a shell, using sudo, setting peers, and reading a secret. Verified by: every attempt is refused and audited.
 - [ ] 9.3 Confirm `openspec validate rootless-hybrid-hardening --strict` passes, and update the design and specs for anything implementation changed.
 - [x] 9.4 Make the e2e harness target any cluster: read the skate context and node names from environment variables (defaulting to today's `sind` values), and document running it against a Lima clusterplz cluster. Verified by: `SKATE_E2E=1 cargo test --test e2e_test` passes against the Lima cluster, including the userns test from 4.4.
+- [ ] 9.5 Close the gaps from the 9.2 run: (a) `skate apply` (and other deploy commands) exit non-zero when a node rejects a resource; (b) `skatelet gateway-client` fails promptly with a clear error when no hello arrives within a short timeout, instead of hanging; (c) verify live on the Lima cluster what 9.2 left unverified: hand-crafted gateway frames (unknown operations, extra fields, oversized frame, wrong version, a second request, a mismatched hello id), `volumeDevices`, unknown pod fields, seccomp/AppArmor unconfined fields, agent forwarding and scp/sftp as skate-deploy, `describe`/GetInfo redaction, and logs requests for another namespace or arbitrary units. Verified by: unit tests for (a) and (b), and a table of the live results for (c).
 
 ## Workflow follow-up
 
