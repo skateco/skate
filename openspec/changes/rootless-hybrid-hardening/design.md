@@ -35,6 +35,31 @@ See proposal.md (Why) for motivation. The current state that shapes this design:
 
 Pods without host-identity grants run with `userns=auto`. Pods granted `privileged`, `hostPID`, `hostIPC` or `hostNetwork` run with `userns=host`. `/etc/subuid` and `/etc/subgid` get a large range for the `containers` user.
 
+#### Spike results
+
+| Distro | Podman | Kernel | Cgroups | Result |
+|---|---:|---:|---:|---|
+| Ubuntu 24.04 | 4.9.3 | 6.8.0-142-generic | v2 | `kube play --userns=auto` is accepted; with `containers` ranges, UID 0 mapped to host UID 200000. |
+| Fedora 44 | 5.8.1 | 6.19.10-300.fc44.aarch64 | v2 | `kube play --userns=auto` is accepted; with `containers` ranges, UID 0 mapped to host UID 200000. |
+
+The runs used arm64 Lima VMs. On both systems `--userns=auto` failed with `no subuid ranges found for user "containers"` until a `containers` account and ranges were added. The test ranges were `containers:200000:1000000` in both `/etc/subuid` and `/etc/subgid`; they must be allocated without overlapping any existing entry. Podman allocated 1024 IDs per pod in the observed test. Separate auto pods on the same node must be checked as part of the implementation e2e test; the spike did not establish the non-overlap requirement.
+
+The Fedora 44 run also showed a pod with `spec.hostUsers: false` receiving a private mapping. A pod annotation `io.podman.annotations.userns: auto` also yielded a private mapping. The annotation test included `hostUsers: false`, so it did not isolate the annotation's effect. `--userns` is an invocation-wide option; skate already plays one manifest per invocation, so skatelet can select it per admitted pod. Prefer the flag and reject user-supplied Podman annotations. `hostNetwork` remains available with `--userns=host`; do not combine pods requiring different modes in one invocation.
+
+| Volume | Read/write under auto | Host ownership after | Evidence |
+|---|---|---|---|
+| Named volume (PVC) | Not tested | Not tested | — |
+| ConfigMap | Not tested | Not tested | — |
+| Secret | Not tested | Not tested | — |
+| emptyDir | Not tested | Not tested | — |
+| root-owned hostPath, plain | Not tested | Not tested | — |
+| root-owned hostPath, idmapped | Not expressible in tested kube API | Not tested | No per-volume idmap field found/tested |
+| root-owned hostPath, `:U` | Not expressible in tested kube API | Not tested | No per-volume `:U` field found/tested |
+
+The plain/idmapped/`:U` hostPath ownership checks were not completed. Therefore the proposed D1 guarantee that granted hostPaths preserve host ownership is not established. Do not enable `userns=auto` for granted hostPath pods until an implementation or an explicit policy decision resolves this conflict. FCOS stable was not tested.
+
+Set the tested package floor to Podman 4.9.3 and kernel 6.8 for the tested Ubuntu 24.04 environment; Fedora's tested package/kernel are newer. This is a provisional compatibility floor: this spike tested only those package versions and did not determine the oldest supported kernel or Fedora release.
+
 - *Alternative: rootless podman.* It breaks pod-IP routing and IPVS, needs a privileged network helper anyway, and only adds protection against bugs in podman's own privileged code.
 - *Alternative: keep host UIDs and rely on admission alone.* Then any container escape (a kernel or runtime CVE) lands as root.
 
@@ -112,18 +137,18 @@ Templates switch to a non-HTML escaping mode with explicit escape helpers, so th
 
 ### D7. Secret values are write-only on the deploy path
 
-`skatelet system info` currently runs `podman secret inspect --showsecret` and returns full Secret manifests (`src/skatelet/system.rs`). On the deploy path, the gateway strips `data` and `stringData` values, keeping the keys, before responding. Change detection keeps working because it compares the `skate.io/hash` label, not the values. Admins who need to read values do so on the node.
+`skatelet system info` currently runs `podman secret inspect --showsecret` and returns full Secret manifests (`src/skatelet/system.rs`). It now strips `data` and `stringData` values by default, keeping the keys. Change detection keeps working because it compares the `skate.io/hash` label, not the values.
+
+One operation needs the values. Skate copies every Secret to every schedulable node, and podman resolves a pod's Secrets from the node's local store only. So when `skate create node` adds a node, `propagate_static_resources` copies all Secrets onto it from existing nodes. For that, `system info --include-secret-values` returns the values. Only the propagation path passes it, and it is an admin operation: the admin is already root on the node. The gateway never exposes the flag to deployers.
 
 - *Alternative: drop Secrets from `info` entirely.* Breaks `get secret` and listing for no security gain.
+- *Alternative: never read values back; re-apply Secrets from source manifests whenever a node is added.* Adds a manual step to adding a node, and gains nothing against an admin who already has root.
+- *Alternative: copy Secrets only to the nodes whose pods reference them.* Would need the scheduler to track Secret references. Out of scope.
 
 ## Risks / Trade-offs
 
-- [`podman kube play` may lack `--userns=auto` or `hostUsers`/idmap support on the target distros] → A spike runs first. If `kube play` support is missing, fall back to per-pod podman annotations that only skatelet sets (user-supplied ones are rejected, D2). If neither works, raise the podman floor or ship fixed distro packages (e.g. the fcos-skate image). The spike is done when it has produced:
-  - a table of the supported podman and kernel versions per target distro (Ubuntu 24.04, Fedora 42/43, FCOS stable), which becomes the new version floor
-  - the exact behaviour under `userns=auto` for each allowed volume type: named volume, `configMap`, `secret`, `emptyDir`, granted `hostPath`
-  - a decision on whether `:U` (recursive chown) is ever applied to a granted `hostPath`. The proposed default is never: granted hostPaths use idmapped mounts, or are mounted unmapped under `userns=host` only.
-  - a subuid/subgid allocation for `containers` that doesn't overlap ranges already in `/etc/subuid`. Each node is independent, so no cross-node coordination is needed.
-- [Volume ownership under userns: root-owned named volumes and hostPaths become unwritable] → Breaking-change release note. Prefer idmapped mounts where the kernel and podman support them, otherwise `:U`. The admin docs explain the trade-off.
+- [Volume ownership and userns compatibility are not fully characterized] → The test established the rootful auto mapping on Ubuntu 24.04 and Fedora 44 but did not complete volume testing or establish the minimum kernel. Use Podman 4.9.3 and kernel 6.8 as provisional floors. Allocate a non-overlapping range to `containers` in both subuid files. Do not claim that granted hostPaths preserve ownership under auto: the kube API path tested exposes neither idmap nor `:U`. Keep granted hostPath workloads on `userns=host` until that conflict is resolved. FCOS stable remains untested.
+- [Volume ownership under userns: root-owned named volumes and hostPaths may be unwritable] → The spike did not establish read/write semantics for named volumes, configMaps, secrets, emptyDirs or hostPaths. Do not claim those combinations supported until verified; `:U` is not used, and no idmapped hostPath mount is configured.
 - [The gateway is a root process parsing attacker-controlled input] → Typed frames only, no shell, strict size limits, one request per connection, hardened unit, and fuzz tests on the frame and manifest decoders.
 - [A granted privileged namespace is still root] → This is by design. Audit lines record who applied it, and the policy is visible in one file.
 - [Losing the admin password locks out admin operations] → Documented. Recovery is console or root access to the node.
