@@ -821,13 +821,20 @@ fn socket_activated_unit_files_contain_required_directives() {
         "ExecStart=/usr/local/bin/skatelet gateway",
         "StandardInput=socket",
         "StandardOutput=socket",
-        "NoNewPrivileges=yes",
-        "PrivateTmp=yes",
-        "ProtectSystem=strict",
-        "ProtectHome=yes",
-        "RestrictSUIDSGID=yes",
-        "LockPersonality=yes",
     ] {
         assert!(service.contains(directive));
+    }
+    // containers started by the gateway inherit its sandbox, so it must have none
+    for directive in [
+        "NoNewPrivileges=",
+        "PrivateTmp=",
+        "ProtectSystem=",
+        "ProtectHome=",
+        "RestrictSUIDSGID=",
+    ] {
+        let set = service
+            .lines()
+            .any(|l| l.trim_start().starts_with(directive));
+        assert!(!set, "{directive} must not be set");
     }
 }

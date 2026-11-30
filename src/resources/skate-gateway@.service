@@ -8,21 +8,10 @@ StandardOutput=socket
 StandardError=journal
 User=root
 Group=root
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectHome=yes
-ProtectSystem=strict
-RestrictSUIDSGID=yes
-LockPersonality=yes
-# Skate state, including pod manifests, cordon markers, and resource data.
-ReadWritePaths=/var/lib/skate
-# CronJob and IPVS monitor units are generated/removed by admitted handlers.
-ReadWritePaths=/etc/systemd/system
-# Rootful Podman persists container and image state here.
-ReadWritePaths=/var/lib/containers
-# Netavark/Podman runtime state is created here.
-ReadWritePaths=/run/containers
-# IPVS monitor state and derived synchronization files live under /run.
-ReadWritePaths=/run
-# apply_play writes a temporary rendered manifest before invoking Podman.
-ReadWritePaths=/tmp
+# Deliberately NOT sandboxed (no ProtectSystem, PrivateTmp, ProtectHome,
+# NoNewPrivileges, RestrictSUIDSGID, ...). The gateway starts containers via
+# `podman kube play`, and conmon and the containers inherit this unit's mount
+# namespace and no_new_privs: they would see a read-only host, a private /tmp,
+# and lose setuid. Isolation comes from the socket permissions
+# (root:skate-deploy 0660), the SO_PEERCRED check, the gateway's operation
+# allowlist and default-deny admission. See design D3.

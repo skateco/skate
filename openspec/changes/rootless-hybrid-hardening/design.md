@@ -98,7 +98,9 @@ The deployer id is trustworthy only under this invariant: **no deploy-path opera
 
 - *Alternative: one Unix user per deployer, with identity taken from `SO_PEERCRED`.* The kernel would enforce identity, but provisioning has to manage a user per key. Deferred until identity drives authorisation rather than only audit.
 
-The unit is hardened with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` and explicit `ReadWritePaths`. Internal subcommands are not routable from the gateway. A spoofable `ipvs sync --out` is replaced by a path the gateway derives itself.
+The unit is deliberately not sandboxed. The gateway starts containers with `podman kube play`, and conmon and the containers inherit the unit's mount namespace and no_new_privs: `ProtectSystem`, `PrivateTmp` or `ProtectHome` would give every container a read-only host view and a private `/tmp`, and `NoNewPrivileges` would break setuid inside images. Isolation instead comes from the socket permissions, the `SO_PEERCRED` check, the operation allowlist and default-deny admission. Internal subcommands are not routable from the gateway.
+
+- *Alternative: sandbox the gateway and hand container starts to a separate unsandboxed unit (e.g. `systemd-run`).* More moving parts for little gain: the gateway is root either way. A spoofable `ipvs sync --out` is replaced by a path the gateway derives itself.
 
 - *Alternative: `NOPASSWD` for one fixed gateway command.* Rejected for consistency with the no-NOPASSWD rule.
 - *Alternative: sudoers argument allowlists.* Wildcard matching is leaky.
@@ -151,7 +153,7 @@ One operation needs the values. Skate copies every Secret to every schedulable n
 
 - [The minimum supported podman and kernel versions are not established] → The spike tested only Ubuntu 24.04 (podman 4.9.3, kernel 6.8) and Fedora 44 (podman 5.8.1, kernel 6.19), with volume behaviour recorded in D1. Use podman 4.9.3 and kernel 6.8 as the floor; older versions are unsupported rather than proven broken. Allocate a non-overlapping range to `containers` in both subuid files. The kube API path exposes neither idmap nor `:U`, and skate uses neither. Read-write hostPaths run on `userns=host` (see D1). FCOS stable remains untested.
 - [Existing root-owned data becomes unwritable under userns] → Named volumes podman creates are owned by the pod's mapped UID and work. Data created by older versions, owned by host root, is not writable by `userns=auto` pods. This is a breaking change: clusters are recreated. `:U` is never used.
-- [The gateway is a root process parsing attacker-controlled input] → Typed frames only, no shell, strict size limits, one request per connection, hardened unit, and fuzz tests on the frame and manifest decoders.
+- [The gateway is a root process parsing attacker-controlled input] → Typed frames only, no shell, strict size limits, one request per connection, a socket only root and `skate-deploy` can reach, and fuzz tests on the frame and manifest decoders.
 - [A granted privileged namespace is still root] → This is by design. Audit lines record who applied it, and the policy is visible in one file.
 - [Losing the admin password locks out admin operations] → Documented. Recovery is console or root access to the node.
 - [Password typed on a compromised laptop] → Out of scope (see Non-Goals).

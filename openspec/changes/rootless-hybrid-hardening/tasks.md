@@ -47,7 +47,7 @@
 
 ## 7. Deploy access path (L3)
 
-- [ ] 7.1 Add `skate-gateway.socket` (`Accept=yes`, `SocketGroup=skate-deploy`, mode 0660) and a hardened `skate-gateway@.service` (NoNewPrivileges, PrivateTmp, ProtectSystem=strict, explicit ReadWritePaths). Verified by: a gateway request succeeds through the socket on a test node, and `systemd-analyze security` reports the expected hardening.
+- [ ] 7.1 Add `skate-gateway.socket` (`Accept=yes`, `SocketGroup=skate-deploy`, mode 0660) and an unsandboxed `skate-gateway@.service` (containers it starts inherit any sandbox; see design D3). Verified by: a gateway request succeeds through the socket on a test node, and a pod it starts can write a granted hostPath and pull an image.
 - [x] 7.2 Have the gateway check `SO_PEERCRED` group membership. Verified by: a test node where a non-deploy user connecting to the socket is refused.
 - [x] 7.3 Split config into an admin pair (`admin-user`/`admin-key`) and a deploy pair (the existing `default-user`/`default-key`, with node overrides), and make each command pick the correct pair. Verified by: unit tests on credential selection for apply and create node.
 - [x] 7.4 Document the deploy-key setup and the invariant from design.md D3 (no caller-controlled code as the deploy UID). Verified by: the docs include the authorized_keys line format produced by setup.
