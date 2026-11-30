@@ -128,6 +128,7 @@ jobs:
           images: ghcr.io/skateco/sind
           tags: |
             type=ref,event=branch
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
@@ -164,6 +165,7 @@ jobs:
           images: ghcr.io/skateco/sind
           tags: |
             type=ref,event=branch,suffix=-fedora
+            type=raw,value=latest-fedora,enable=${{ github.ref == 'refs/heads/main' }}
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
@@ -250,7 +252,7 @@ jobs:
       - name: E2E Tests in Sind (Fedora)
         run: make run-e2e-tests-docker-fedora
         env:
-          SIND_FEDORA_IMAGE: ${{ needs.images-sind-fedora.outputs.image || 'ghcr.io/skateco/sind:fedora' }}
+          SIND_FEDORA_IMAGE: ${{ needs.images-sind-fedora.outputs.image || 'ghcr.io/skateco/sind:latest-fedora' }}
       - name: Get syslogs on failure
         if: always()
         run: |
