@@ -12,7 +12,7 @@ use crate::skatelet::cordon::{cordon_at, uncordon_at};
 use crate::skatelet::create::{CreateArgs, CreateDeps, JobArgs, create};
 use crate::skatelet::delete::{DeleteArgs, DeleteDeps, Deleter};
 use crate::skatelet::gateway_io::{Capture, FrameSink, Stream, dup, dup2, spawn_pump};
-use crate::skatelet::protocol::{self, Hello, Request, Response};
+use crate::skatelet::protocol::{self, Hello, HostFacts, Request, Response};
 use crate::skatelet::system::{SystemDeps, info_json};
 use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, get_skate_label_value};
@@ -485,6 +485,31 @@ fn run_logs<D: GatewayDeps>(
     }
 }
 
+/// Last whitespace-separated word of the first line, eg the version in
+/// `podman version 5.2.1`. `None` if the command failed or printed nothing.
+fn version_word(output: Result<String, Box<dyn std::error::Error>>) -> Option<String> {
+    output
+        .ok()?
+        .lines()
+        .next()?
+        .split_whitespace()
+        .last()
+        .map(str::to_owned)
+}
+
+/// Host facts for `GetInfo`. Commands run with fixed argv and no caller input.
+fn host_facts(execer: &dyn ShellExec) -> HostFacts {
+    HostFacts {
+        hostname: sysinfo::System::host_name().unwrap_or_default(),
+        arch: std::env::consts::ARCH.to_string(),
+        os: std::env::consts::OS.to_string(),
+        os_release: std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
+        skatelet_version: crate::util::version(false),
+        podman_version: version_word(execer.exec("podman", &["--version"], None)),
+        ovs_version: version_word(execer.exec("ovs-vsctl", &["--version"], None)),
+    }
+}
+
 async fn dispatch<D: GatewayDeps>(
     deps: &D,
     config: &GatewayConfig,
@@ -515,6 +540,11 @@ async fn dispatch<D: GatewayDeps>(
             .await
             .map_err(|e| e.to_string()),
         Action::GetInfo => {
+            let facts = host_facts(With::<dyn ShellExec>::get(deps).as_ref());
+            sink.send(&Response::Event {
+                data: serde_json::json!({ protocol::HOST_FACTS_EVENT: facts }),
+            })
+            .map_err(|e| e.to_string())?;
             // deploy path: Secret values are always redacted
             let json = info_json(deps.get_db(), With::<dyn ShellExec>::get(deps), false)
                 .await

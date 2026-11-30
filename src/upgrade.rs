@@ -54,9 +54,7 @@ impl<D: UpgradeDeps> Upgrade<D> {
 
         let conn = ssh_mgr.node_connect(cluster, node).await?;
 
-        let si = conn
-            .get_node_system_info(crate::node_client::SecretValues::Redacted)
-            .await?;
+        let si = conn.get_node_bootstrap_info().await?;
 
         conn.install_skatelet(si.platform).await?;
         Ok(())

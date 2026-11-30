@@ -28,6 +28,7 @@ mod cluster;
 pub mod deps;
 pub mod errors;
 mod exec;
+mod gateway_session;
 mod github;
 mod node_shell;
 mod rollout;

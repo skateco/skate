@@ -209,9 +209,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         .node_connect(&cluster, &node)
         .await
         .map_err(|e| -> Box<dyn Error> { anyhow!("{}", e).into() })?;
-    let info = conn
-        .get_node_system_info(crate::node_client::SecretValues::Redacted)
-        .await?;
+    let info = conn.get_node_bootstrap_info().await?;
 
     println!("{:}", &info.platform);
 
@@ -1176,6 +1174,49 @@ pod.cluster.skate:5053 {
         assert_eq!(
             userns_range_entry(existing, "containers", 1_000_000),
             Some("containers:231072:1000000".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_manifests_are_applied_through_the_admin_path() {
+        use crate::scheduler::apply_on_node;
+        use crate::supported_resources::SupportedResources;
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let cluster = Cluster {
+            name: "c".to_string(),
+            default_user: None,
+            default_key: None,
+            nodes: vec![Node {
+                name: "node-1".to_string(),
+                peer_host: "10.0.0.1".to_string(),
+                ..Default::default()
+            }],
+        };
+        let manifests = [
+            super::template_coredns_manifest(&cluster),
+            super::INGRESS_MANIFEST.to_string(),
+        ];
+        let client = MockNodeClient::new("node-1");
+        let mut count = 0;
+        for manifest in &manifests {
+            for doc in serde_yaml::Deserializer::from_str(manifest) {
+                let v = <serde_yaml::Value as serde::Deserialize>::deserialize(doc).unwrap();
+                if v.is_null() {
+                    continue;
+                }
+                let r = SupportedResources::try_from(&v).unwrap().fixup().unwrap();
+                apply_on_node(&client, &r, "m").await.unwrap();
+                count += 1;
+            }
+        }
+        assert!(count >= 2);
+        assert!(
+            client
+                .calls()
+                .iter()
+                .all(|(op, _)| op == "apply_resource_admin"),
+            "{:?}",
+            client.calls()
         );
     }
 }

@@ -509,6 +509,42 @@ async fn get_info_returns_system_info() {
     assert_eq!(s.audit().operation, "get-info");
     let info: SystemInfo = serde_json::from_str(s.stdout().trim()).unwrap();
     assert!(info.num_cpus > 0);
+    let facts = s
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            Response::Event { data } => data.get(protocol::HOST_FACTS_EVENT).cloned(),
+            _ => None,
+        })
+        .expect("host facts event");
+    let facts: HostFacts = serde_json::from_value(facts).unwrap();
+    assert_eq!(facts.arch, std::env::consts::ARCH);
+    assert!(!facts.skatelet_version.is_empty());
+    // RecordingExec prints nothing, so the versions read as absent
+    assert_eq!(facts.podman_version, None);
+    let calls = h.deps.exec.calls();
+    assert!(
+        calls.contains(&"podman --version".to_string()),
+        "{:?}",
+        calls
+    );
+    assert!(
+        calls.contains(&"ovs-vsctl --version".to_string()),
+        "{:?}",
+        calls
+    );
+}
+
+#[test]
+fn version_word_takes_the_last_word_of_the_first_line() {
+    assert_eq!(
+        version_word(Ok(
+            "ovs-vsctl (Open vSwitch) 3.1.0\nDB Schema 8.3.1\n".into()
+        )),
+        Some("3.1.0".into())
+    );
+    assert_eq!(version_word(Ok("".into())), None);
+    assert_eq!(version_word(Err("missing".into())), None);
 }
 
 /// Deps whose exec answers podman secret queries with a stored secret.

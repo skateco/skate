@@ -23,3 +23,234 @@ impl SshManager for MockSshManager {
         todo!("implement me")
     }
 }
+
+#[cfg(test)]
+pub use mock_transport::*;
+
+#[cfg(test)]
+mod mock_transport {
+    use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport};
+    use crate::node_client::{HostInfo, NodeClient, NodeClientError, SecretValues};
+    use crate::skate::Platform;
+    use crate::skatelet::database::resource::ResourceType;
+    use crate::skatelet::protocol::{self, Hello, Request, Response};
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::error::Error;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    /// Encodes responses as the gateway would write them.
+    pub fn response_bytes(responses: &[Response]) -> Vec<u8> {
+        let mut buf = vec![];
+        for r in responses {
+            protocol::write_frame(&mut buf, r).unwrap();
+        }
+        buf
+    }
+
+    /// One remote command a `MockTransport` was asked to run.
+    #[derive(Debug, Clone, Default)]
+    pub struct MockCall {
+        pub command: String,
+        pub stdin: Vec<u8>,
+        pub stdin_closed: bool,
+    }
+
+    impl MockCall {
+        /// Decodes stdin as a gateway session: a hello and exactly one request.
+        pub fn frames(&self) -> (Hello, Request) {
+            let mut r = &self.stdin[..];
+            let hello = protocol::read_frame(&mut r).unwrap();
+            let request = protocol::read_frame(&mut r).unwrap();
+            assert!(r.is_empty(), "trailing bytes after the request");
+            (hello, request)
+        }
+    }
+
+    /// An `ExecTransport` that records each command and its stdin, and answers each
+    /// opened channel with the next scripted list of events.
+    #[derive(Clone, Default)]
+    pub struct MockTransport {
+        calls: Arc<Mutex<Vec<MockCall>>>,
+        scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
+    }
+
+    impl MockTransport {
+        pub fn with_events(events: Vec<ChannelEvent>) -> Self {
+            let t = MockTransport::default();
+            t.push_events(events);
+            t
+        }
+
+        /// One channel answering with these gateway frames and exit status 0.
+        pub fn with_responses(responses: &[Response]) -> Self {
+            Self::with_events(vec![
+                ChannelEvent::Stdout(response_bytes(responses)),
+                ChannelEvent::Exit(0),
+            ])
+        }
+
+        pub fn push_events(&self, events: Vec<ChannelEvent>) {
+            self.scripts.lock().unwrap().push_back(events);
+        }
+
+        pub fn calls(&self) -> Vec<MockCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    struct MockChannel {
+        index: usize,
+        calls: Arc<Mutex<Vec<MockCall>>>,
+        events: VecDeque<ChannelEvent>,
+    }
+
+    #[async_trait]
+    impl ExecChannel for MockChannel {
+        async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            let call = &mut calls[self.index];
+            anyhow::ensure!(!call.stdin_closed, "write after close");
+            call.stdin.extend_from_slice(data);
+            Ok(())
+        }
+
+        async fn close_stdin(&mut self) -> anyhow::Result<()> {
+            self.calls.lock().unwrap()[self.index].stdin_closed = true;
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<ChannelEvent> {
+            self.events.pop_front()
+        }
+    }
+
+    #[async_trait]
+    impl ExecTransport for MockTransport {
+        async fn open_exec(&self, command: &str) -> anyhow::Result<Box<dyn ExecChannel>> {
+            let events = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("no scripted channel for {:?}", command))?;
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(MockCall {
+                command: command.to_string(),
+                ..Default::default()
+            });
+            Ok(Box::new(MockChannel {
+                index: calls.len() - 1,
+                calls: self.calls.clone(),
+                events: events.into(),
+            }))
+        }
+    }
+
+    /// A `NodeClient` that records which operation was called and with what.
+    #[derive(Clone, Default)]
+    pub struct MockNodeClient {
+        pub name: String,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl MockNodeClient {
+        pub fn new(name: &str) -> Self {
+            MockNodeClient {
+                name: name.to_string(),
+                ..Default::default()
+            }
+        }
+
+        /// `(operation, argument)` pairs, in call order.
+        pub fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn record(&self, op: &str, arg: &str) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((op.to_string(), arg.to_string()));
+        }
+    }
+
+    #[async_trait]
+    impl NodeClient for MockNodeClient {
+        async fn get_node_system_info(
+            &self,
+            secret_values: SecretValues,
+        ) -> Result<HostInfo, Box<dyn Error>> {
+            self.record("get_node_system_info", &format!("{:?}", secret_values));
+            Ok(HostInfo::default())
+        }
+        async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
+            self.record("get_node_bootstrap_info", "");
+            Ok(HostInfo::default())
+        }
+        async fn install_skatelet(&self, _: Platform) -> Result<(), Box<dyn Error>> {
+            self.record("install_skatelet", "");
+            Ok(())
+        }
+        async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
+            self.record("apply_resource", manifest);
+            Ok(Default::default())
+        }
+        async fn apply_resource_admin(
+            &self,
+            manifest: &str,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record("apply_resource_admin", manifest);
+            Ok(Default::default())
+        }
+        async fn remove_resource(
+            &self,
+            resource_type: ResourceType,
+            name: &str,
+            namespace: &str,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record(
+                "remove_resource",
+                &format!("{} {} {}", resource_type, name, namespace),
+            );
+            Ok(Default::default())
+        }
+        async fn remove_resource_by_manifest(
+            &self,
+            manifest: &str,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record("remove_resource_by_manifest", manifest);
+            Ok(Default::default())
+        }
+        async fn remove_resource_by_manifest_admin(
+            &self,
+            manifest: &str,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record("remove_resource_by_manifest_admin", manifest);
+            Ok(Default::default())
+        }
+        async fn execute_stdout(&self, cmd: &str, _: bool, _: bool) -> Result<(), Box<dyn Error>> {
+            self.record("execute_stdout", cmd);
+            Ok(())
+        }
+        async fn execute_to_sender(
+            &self,
+            cmd: &str,
+            _: mpsc::Sender<String>,
+        ) -> Result<(), Box<dyn Error>> {
+            self.record("execute_to_sender", cmd);
+            Ok(())
+        }
+        async fn execute(&self, cmd: &str, _: bool) -> Result<String, Box<dyn Error>> {
+            self.record("execute", cmd);
+            Ok(String::new())
+        }
+        fn node_name(&self) -> String {
+            self.name.clone()
+        }
+        async fn connect(_: &crate::config::Node) -> Result<Self, NodeClientError> {
+            unimplemented!("MockNodeClient is constructed directly")
+        }
+    }
+}

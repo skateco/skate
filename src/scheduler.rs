@@ -8,7 +8,7 @@ mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
 
-use crate::node_client::NodeClients;
+use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
@@ -124,6 +124,45 @@ pub struct NodeSelection {
 // 1 per node (service, ingress, secret)
 // maybe > 0 per node (daemonset)
 // distributed (pod, cron)
+/// Whether a resource touches a namespace the gateway reserves for admin operations
+/// (`skate`: coredns, ingress, the ClusterIssuer), so it must go through the admin path.
+/// The rule is the gateway's own, so the two can't drift.
+// TODO(group 7): the admin path needs the admin credentials (`admin-user`/`admin-key`)
+// once deploy keys are restricted to the gateway; today it reuses the deploy connection.
+pub(crate) fn needs_admin_path(resource: &SupportedResources) -> bool {
+    crate::skatelet::gateway::resource_namespaces(resource)
+        .iter()
+        .any(|ns| crate::skatelet::gateway::RESERVED_NAMESPACES.contains(&ns.as_str()))
+}
+
+/// Applies a serialized resource on a node, through the gateway unless it targets an
+/// admin-only namespace.
+pub(crate) async fn apply_on_node(
+    client: &dyn NodeClient,
+    resource: &SupportedResources,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    if needs_admin_path(resource) {
+        client.apply_resource_admin(manifest).await
+    } else {
+        client.apply_resource(manifest).await
+    }
+}
+
+/// Removes a serialized resource from a node, through the gateway unless it targets an
+/// admin-only namespace.
+pub(crate) async fn remove_on_node(
+    client: &dyn NodeClient,
+    resource: &SupportedResources,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    if needs_admin_path(resource) {
+        client.remove_resource_by_manifest_admin(manifest).await
+    } else {
+        client.remove_resource_by_manifest(manifest).await
+    }
+}
+
 impl DefaultScheduler {
     pub fn new() -> Self {
         DefaultScheduler {
@@ -884,7 +923,7 @@ impl DefaultScheduler {
 
         let manifest =
             serde_yaml::to_string(&resource.resource).context("failed to serialize manifest")?;
-        let remove_result = conn.remove_resource_by_manifest(&manifest).await;
+        let remove_result = remove_on_node(conn.as_ref(), &resource.resource, &manifest).await;
 
         if let Err(hook_err) = hook_result {
             return Err(hook_err);
@@ -1048,7 +1087,7 @@ impl DefaultScheduler {
                         let serialized = serde_yaml::to_string(&op.resource)
                             .context("failed to serialize object")?;
 
-                        match client.apply_resource(&serialized).await {
+                        match apply_on_node(client.as_ref(), &op.resource, &serialized).await {
                             Ok((_, stderr)) => {
                                 // if !stdout.trim().is_empty() {
                                 //     stdout.trim().split("\n").for_each(|line| println!("{} - {}", node_name, line));
@@ -1670,5 +1709,45 @@ volumes:
             assert_eq!(OpType::Delete, pod_ops[0].operation);
             assert_eq!(OpType::Create, pod_ops[1].operation);
         }
+    }
+
+    #[tokio::test]
+    async fn skate_namespace_resources_use_the_admin_path() {
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let issuer = fixed_up(include_str!("../hack/test-cluster-issuer.yaml"));
+        let pod = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: apps\nspec:\n  containers: []\n",
+        );
+        let client = MockNodeClient::new("n1");
+        apply_on_node(&client, &issuer[0], "issuer").await.unwrap();
+        apply_on_node(&client, &pod[0], "pod").await.unwrap();
+        remove_on_node(&client, &issuer[0], "issuer").await.unwrap();
+        remove_on_node(&client, &pod[0], "pod").await.unwrap();
+        let calls: Vec<_> = client
+            .calls()
+            .into_iter()
+            .map(|(op, arg)| format!("{} {}", op, arg))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "apply_resource_admin issuer",
+                "apply_resource pod",
+                "remove_resource_by_manifest_admin issuer",
+                "remove_resource_by_manifest pod",
+            ]
+        );
+    }
+
+    #[test]
+    fn needs_admin_path_follows_the_gateway_reservation() {
+        let in_skate = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\n  namespace: skate\nspec:\n  containers: []\n",
+        );
+        let in_default = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\n  namespace: default\nspec:\n  containers: []\n",
+        );
+        assert!(needs_admin_path(&in_skate[0]));
+        assert!(!needs_admin_path(&in_default[0]));
     }
 }

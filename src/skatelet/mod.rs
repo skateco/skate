@@ -7,7 +7,7 @@ pub(crate) mod database;
 mod delete;
 mod deps;
 pub(crate) mod dns;
-mod gateway;
+pub(crate) mod gateway;
 mod gateway_client;
 mod gateway_io;
 mod ipvs;

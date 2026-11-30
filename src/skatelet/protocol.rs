@@ -63,6 +63,24 @@ pub enum Response {
     },
 }
 
+/// Key of the `Event` frame a `GetInfo` response carries its [`HostFacts`] under.
+pub const HOST_FACTS_EVENT: &str = "host-facts";
+
+/// Facts about the node that `GetInfo` reports ahead of the system info JSON, so the
+/// deploy path needs no other command on the node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HostFacts {
+    pub hostname: String,
+    pub arch: String,
+    pub os: String,
+    /// Contents of `/etc/os-release`.
+    pub os_release: String,
+    pub skatelet_version: String,
+    pub podman_version: Option<String>,
+    pub ovs_version: Option<String>,
+}
+
 pub fn write_frame<W: Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
     let payload = serde_json::to_vec(value).map_err(io::Error::other)?;
     if payload.len() > MAX_FRAME {

@@ -1,8 +1,12 @@
 use crate::config::{Cluster, Node};
+use crate::gateway_session::{
+    ChannelEvent, ExecChannel, ExecTransport, GatewaySession, exec_with_stdin,
+};
 use crate::github;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::{HOST_FACTS_EVENT, HostFacts, Request};
 use crate::state::state::{NodeState, NodeStatus};
 use anyhow::anyhow;
 use async_ssh2_tokio::client::Client;
@@ -27,14 +31,30 @@ use tokio::sync::mpsc;
 // TODO - move this to a config file
 const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
 
+/// Operations on one node.
+///
+/// Deploy-path operations (`apply_resource`, `remove_resource*`,
+/// `get_node_system_info(Redacted)`) go through the skatelet gateway protocol (see
+/// `gateway_session`). The `*_admin` operations, `get_node_bootstrap_info`,
+/// `get_node_system_info(Include)` and the raw `execute*` calls run `sudo` directly and
+/// are for node administration only.
 #[async_trait]
 pub trait NodeClient: Send + Sync {
+    /// `Redacted` asks the gateway; `Include` (Secret propagation) is an admin call.
     async fn get_node_system_info(
         &self,
         secret_values: SecretValues,
     ) -> Result<HostInfo, Box<dyn Error>>;
+    /// Admin path: host info for provisioning and upgrades. Works before skatelet is
+    /// installed, in which case `skatelet_version` and `system_info` are `None`.
+    async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>>;
     async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
+    /// Admin path: `sudo skatelet apply -`, for the admin-only `skate` namespace.
+    async fn apply_resource_admin(
+        &self,
+        manifest: &str,
+    ) -> Result<(String, String), Box<dyn Error>>;
     async fn remove_resource(
         &self,
         resource_type: ResourceType,
@@ -42,6 +62,11 @@ pub trait NodeClient: Send + Sync {
         namespace: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
     async fn remove_resource_by_manifest(
+        &self,
+        manifest: &str,
+    ) -> Result<(String, String), Box<dyn Error>>;
+    /// Admin path: `sudo skatelet delete -`, for the admin-only `skate` namespace.
+    async fn remove_resource_by_manifest_admin(
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>>;
@@ -73,7 +98,183 @@ pub enum SecretValues {
 #[derive(Clone)]
 pub struct RealSsh {
     pub node_name: String,
+    /// The SSH user, sent as the deployer id on gateway sessions.
+    pub user: String,
     pub client: Client,
+}
+
+struct SshExecChannel(russh::Channel<russh::client::Msg>);
+
+#[async_trait]
+impl ExecChannel for SshExecChannel {
+    async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        Ok(self.0.data(data).await?)
+    }
+
+    async fn close_stdin(&mut self) -> anyhow::Result<()> {
+        Ok(self.0.eof().await?)
+    }
+
+    async fn next_event(&mut self) -> Option<ChannelEvent> {
+        loop {
+            match self.0.wait().await? {
+                ChannelMsg::Data { data } => return Some(ChannelEvent::Stdout(data.to_vec())),
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    return Some(ChannelEvent::Stderr(data.to_vec()));
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    return Some(ChannelEvent::Exit(exit_status));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ExecTransport for RealSsh {
+    async fn open_exec(&self, command: &str) -> anyhow::Result<Box<dyn ExecChannel>> {
+        let ch = self.client.get_channel().await?;
+        ch.exec(true, command).await?;
+        Ok(Box::new(SshExecChannel(ch)))
+    }
+}
+
+fn strip_v(v: &str) -> String {
+    v.strip_prefix('v').unwrap_or(v).to_string()
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.filter(|v| !v.is_empty())
+}
+
+/// Deploy path: applies a manifest through the gateway.
+pub(crate) async fn gateway_apply(
+    transport: &dyn ExecTransport,
+    deployer_id: &str,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = GatewaySession::new(transport, deployer_id)
+        .collect(Request::Apply {
+            manifest: manifest.to_string(),
+            prune: false,
+        })
+        .await
+        .map_err(|e| anyhow!("failed to apply resource: {}", e))?;
+    Ok((out.stdout.trim().to_string(), out.stderr.trim().to_string()))
+}
+
+/// Deploy path: deletes one resource by kind, name and namespace through the gateway.
+pub(crate) async fn gateway_remove(
+    transport: &dyn ExecTransport,
+    deployer_id: &str,
+    node_name: &str,
+    resource_type: ResourceType,
+    name: &str,
+    namespace: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = GatewaySession::new(transport, deployer_id)
+        .collect(Request::Delete {
+            manifest: None,
+            kind: Some(resource_type.to_string().to_lowercase()),
+            name: Some(name.to_string()),
+            namespace: Some(namespace.to_string()),
+        })
+        .await
+        .map_err(|e| anyhow!("{} - failed to remove resource: {}", node_name, e))?;
+    Ok((out.stdout, out.stderr))
+}
+
+/// Deploy path: deletes the resources in a manifest through the gateway.
+pub(crate) async fn gateway_remove_by_manifest(
+    transport: &dyn ExecTransport,
+    deployer_id: &str,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = GatewaySession::new(transport, deployer_id)
+        .collect(Request::Delete {
+            manifest: Some(manifest.to_string()),
+            kind: None,
+            name: None,
+            namespace: None,
+        })
+        .await
+        .map_err(|e| anyhow!("failed to remove resource: {}", e))?;
+    Ok((out.stdout, out.stderr))
+}
+
+/// Deploy path: host info from the gateway's `GetInfo` (Secret values redacted).
+pub(crate) async fn gateway_host_info(
+    transport: &dyn ExecTransport,
+    deployer_id: &str,
+    node_name: &str,
+) -> Result<HostInfo, Box<dyn Error>> {
+    let out = GatewaySession::new(transport, deployer_id)
+        .collect(Request::GetInfo)
+        .await
+        .map_err(|e| anyhow!("failed to get system info: {}", e))?;
+    let facts: HostFacts = out
+        .events
+        .iter()
+        .find_map(|e| e.get(HOST_FACTS_EVENT))
+        .ok_or_else(|| anyhow!("gateway did not report host facts"))
+        .and_then(|v| Ok(serde_json::from_value(v.clone())?))?;
+    let mut system_info: SystemInfo = serde_json::from_str(out.stdout.trim())
+        .map_err(|e| anyhow!(e).context("failed to parse system info"))?;
+    system_info.platform.arch = facts.arch.clone();
+
+    let os_release = OsRelease::from_str(&facts.os_release);
+    Ok(HostInfo {
+        node_name: node_name.to_string(),
+        hostname: facts.hostname,
+        platform: Platform {
+            arch: facts.arch,
+            distribution: Distribution::from_dist_variant(&os_release.name, &os_release.variant_id),
+        },
+        skatelet_version: non_empty(Some(strip_v(&facts.skatelet_version))),
+        system_info: Some(system_info),
+        podman_version: non_empty(facts.podman_version),
+        ovs_version: non_empty(facts.ovs_version),
+    })
+}
+
+fn admin_result(
+    what: &str,
+    out: crate::gateway_session::ExecOutput,
+) -> Result<(String, String), Box<dyn Error>> {
+    match out.exit_status {
+        Some(0) => Ok((out.stdout.trim().to_string(), out.stderr.trim().to_string())),
+        status => {
+            let message = if out.stderr.trim().is_empty() {
+                out.stdout.trim()
+            } else {
+                out.stderr.trim()
+            };
+            let status = status.map_or("none".to_string(), |s| s.to_string());
+            Err(anyhow!("failed to {}: exit code {}, {}", what, status, message).into())
+        }
+    }
+}
+
+pub(crate) const ADMIN_APPLY_COMMAND: &str = "sudo skatelet apply -";
+pub(crate) const ADMIN_DELETE_COMMAND: &str = "sudo skatelet delete -";
+
+/// Admin path: `sudo skatelet apply -` with the manifest on stdin.
+pub(crate) async fn admin_apply(
+    transport: &dyn ExecTransport,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = exec_with_stdin(transport, ADMIN_APPLY_COMMAND, manifest.as_bytes()).await?;
+    admin_result("apply resource", out)
+}
+
+/// Admin path: `sudo skatelet delete -` with the manifest on stdin.
+pub(crate) async fn admin_remove_by_manifest(
+    transport: &dyn ExecTransport,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let out = exec_with_stdin(transport, ADMIN_DELETE_COMMAND, manifest.as_bytes()).await?;
+    admin_result("remove resource", out)
 }
 
 impl Debug for RealSsh {
@@ -137,122 +338,16 @@ impl HostInfo {
 }
 
 impl RealSsh {
-    async fn write_crypto_vec(
-        self: &RealSsh,
-        data: &CryptoVec,
-        prev_last_char: char,
-        sender: &mpsc::Sender<String>,
-    ) -> char {
-        let binding = data.to_vec();
-        let s = String::from_utf8_lossy(&binding);
-        sender.send(s.to_string()).await.expect("failed to send");
-        if s.len() > 0 {
-            s.chars().last().unwrap()
-        } else {
-            prev_last_char
-        }
-    }
-
-    fn print_crypto_vec(
-        self: &RealSsh,
-        data: &CryptoVec,
-        prefix_output: bool,
-        prev_last_char: char,
-    ) -> char {
-        let binding = data.to_vec();
-        let s = String::from_utf8_lossy(&binding);
-        if prefix_output && prev_last_char == '\n' {
-            print!("{} | {}", self.node_name, s);
-        } else {
-            print!("{}", s);
-        }
-        if s.len() > 0 {
-            s.chars().last().unwrap()
-        } else {
-            prev_last_char
-        }
-    }
-}
-
-struct OsRelease {
-    name: String,
-    variant_id: String,
-}
-
-impl OsRelease {
-    fn from_str(s: &str) -> OsRelease {
-        let mut name = "".to_string();
-        let mut variant_id = "".to_string();
-        for line in s.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k {
-                    "NAME" => name = v.to_string(),
-                    "VARIANT_ID" => variant_id = v.to_string(),
-                    _ => {}
-                }
-            }
-        }
-        OsRelease { name, variant_id }
-    }
-}
-
-#[async_trait]
-impl NodeClient for RealSsh {
-    fn node_name(&self) -> String {
-        self.node_name.clone()
-    }
-
-    async fn connect(node: &Node) -> Result<Self, NodeClientError> {
-        let key = node.key.as_ref().and_then(|k| {
-            let key = k.trim();
-            if key.is_empty() {
-                None
-            } else {
-                Some(shellexpand::tilde(key).to_string())
-            }
-        });
-
-        let auth_method = match key {
-            Some(key) => AuthMethod::with_key_file(key, None),
-            None => AuthMethod::with_agent(),
-        };
-
-        let timeout = Duration::from_secs(5);
-
-        let result = tokio::time::timeout(
-            timeout,
-            Client::connect(
-                (&*node.host, node.port.unwrap_or(22)),
-                node.user.clone().unwrap_or(String::from("")).as_str(),
-                auth_method,
-                ServerCheckMethod::NoCheck,
-            ),
-        )
-        .await;
-
-        let result: Result<_, Box<dyn Error>> = match result {
-            Ok(r2) => r2.map_err(|e| e.into()),
-            _ => Err(anyhow!("timeout").into()),
-        };
-
-        let ssh_client = result.map_err(|e| NodeClientError {
-            node_name: node.name.clone(),
-            error: e.to_string(),
-        })?;
-
-        Ok(RealSsh {
-            node_name: node.name.clone(),
-            client: ssh_client,
-        })
-    }
-
-    async fn get_node_system_info(
+    /// Admin path: host info via a shell script that runs `sudo skatelet system info`.
+    /// Tolerates skatelet not being installed yet.
+    async fn admin_host_info(
         &self,
-        secret_values: SecretValues,
+        include_secret_values: bool,
     ) -> Result<HostInfo, Box<dyn Error>> {
-        let system_info_command = match secret_values {
-            SecretValues::Redacted => "sudo skatelet system info",
-            SecretValues::Include => "sudo skatelet system info --include-secret-values",
+        let system_info_command = if include_secret_values {
+            "sudo skatelet system info --include-secret-values"
+        } else {
+            "sudo skatelet system info"
         };
         let command = r#"
 hostname > /tmp/hostname-$$ &
@@ -361,6 +456,131 @@ echo ovs="$(cat /tmp/ovs-$$)";
 
         Ok(host_info)
     }
+
+    async fn write_crypto_vec(
+        self: &RealSsh,
+        data: &CryptoVec,
+        prev_last_char: char,
+        sender: &mpsc::Sender<String>,
+    ) -> char {
+        let binding = data.to_vec();
+        let s = String::from_utf8_lossy(&binding);
+        sender.send(s.to_string()).await.expect("failed to send");
+        if s.len() > 0 {
+            s.chars().last().unwrap()
+        } else {
+            prev_last_char
+        }
+    }
+
+    fn print_crypto_vec(
+        self: &RealSsh,
+        data: &CryptoVec,
+        prefix_output: bool,
+        prev_last_char: char,
+    ) -> char {
+        let binding = data.to_vec();
+        let s = String::from_utf8_lossy(&binding);
+        if prefix_output && prev_last_char == '\n' {
+            print!("{} | {}", self.node_name, s);
+        } else {
+            print!("{}", s);
+        }
+        if s.len() > 0 {
+            s.chars().last().unwrap()
+        } else {
+            prev_last_char
+        }
+    }
+}
+
+struct OsRelease {
+    name: String,
+    variant_id: String,
+}
+
+impl OsRelease {
+    fn from_str(s: &str) -> OsRelease {
+        let mut name = "".to_string();
+        let mut variant_id = "".to_string();
+        for line in s.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "NAME" => name = v.to_string(),
+                    "VARIANT_ID" => variant_id = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        OsRelease { name, variant_id }
+    }
+}
+
+#[async_trait]
+impl NodeClient for RealSsh {
+    fn node_name(&self) -> String {
+        self.node_name.clone()
+    }
+
+    async fn connect(node: &Node) -> Result<Self, NodeClientError> {
+        let key = node.key.as_ref().and_then(|k| {
+            let key = k.trim();
+            if key.is_empty() {
+                None
+            } else {
+                Some(shellexpand::tilde(key).to_string())
+            }
+        });
+
+        let auth_method = match key {
+            Some(key) => AuthMethod::with_key_file(key, None),
+            None => AuthMethod::with_agent(),
+        };
+
+        let timeout = Duration::from_secs(5);
+
+        let result = tokio::time::timeout(
+            timeout,
+            Client::connect(
+                (&*node.host, node.port.unwrap_or(22)),
+                node.user.clone().unwrap_or(String::from("")).as_str(),
+                auth_method,
+                ServerCheckMethod::NoCheck,
+            ),
+        )
+        .await;
+
+        let result: Result<_, Box<dyn Error>> = match result {
+            Ok(r2) => r2.map_err(|e| e.into()),
+            _ => Err(anyhow!("timeout").into()),
+        };
+
+        let ssh_client = result.map_err(|e| NodeClientError {
+            node_name: node.name.clone(),
+            error: e.to_string(),
+        })?;
+
+        Ok(RealSsh {
+            node_name: node.name.clone(),
+            user: node.user.clone().unwrap_or_default(),
+            client: ssh_client,
+        })
+    }
+
+    async fn get_node_system_info(
+        &self,
+        secret_values: SecretValues,
+    ) -> Result<HostInfo, Box<dyn Error>> {
+        match secret_values {
+            SecretValues::Redacted => gateway_host_info(self, &self.user, &self.node_name).await,
+            SecretValues::Include => self.admin_host_info(true).await,
+        }
+    }
+
+    async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
+        self.admin_host_info(false).await
+    }
+
     async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>> {
         let github_client = github::Client::new();
 
@@ -402,32 +622,13 @@ echo ovs="$(cat /tmp/ovs-$$)";
         Ok(())
     }
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
-        let base64_manifest = general_purpose::STANDARD.encode(manifest);
-        let result = self
-            .client
-            .execute(&format!(
-                "echo '{}'| base64 --decode|sudo skatelet apply -",
-                base64_manifest
-            ))
-            .await?;
-        match result.exit_status {
-            0 => Ok((
-                result.stdout.trim().to_string(),
-                result.stderr.trim().to_string(),
-            )),
-            _ => {
-                let message = match result.stderr.len() {
-                    0 => result.stdout.trim(),
-                    _ => result.stderr.trim(),
-                };
-                Err(anyhow!(
-                    "failed to apply resource: exit code {}, {}",
-                    result.exit_status,
-                    message
-                )
-                .into())
-            }
-        }
+        gateway_apply(self, &self.user, manifest).await
+    }
+    async fn apply_resource_admin(
+        &self,
+        manifest: &str,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        admin_apply(self, manifest).await
     }
     async fn remove_resource(
         &self,
@@ -435,59 +636,27 @@ echo ovs="$(cat /tmp/ovs-$$)";
         name: &str,
         namespace: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        let result = self
-            .client
-            .execute(&format!(
-                "sudo skatelet delete {} --name {} --namespace {}",
-                resource_type.to_string().to_lowercase(),
-                name,
-                namespace
-            ))
-            .await?;
-        match result.exit_status {
-            0 => Ok((result.stdout, result.stderr)),
-            _ => {
-                let message = match result.stderr.len() {
-                    0 => result.stdout,
-                    _ => result.stderr,
-                };
-                Err(anyhow!(
-                    "{} - failed to remove resource: exit code {}, {}",
-                    self.node_name,
-                    result.exit_status,
-                    message.trim()
-                )
-                .into())
-            }
-        }
+        gateway_remove(
+            self,
+            &self.user,
+            &self.node_name,
+            resource_type,
+            name,
+            namespace,
+        )
+        .await
     }
     async fn remove_resource_by_manifest(
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        let base64_manifest = general_purpose::STANDARD.encode(manifest);
-        let result = self
-            .client
-            .execute(&format!(
-                "echo '{}' |base64  --decode|sudo skatelet delete -",
-                base64_manifest
-            ))
-            .await?;
-        match result.exit_status {
-            0 => Ok((result.stdout, result.stderr)),
-            _ => {
-                let message = match result.stderr.len() {
-                    0 => result.stdout,
-                    _ => result.stderr,
-                };
-                Err(anyhow!(
-                    "failed to remove resource: exit code {}, {}",
-                    result.exit_status,
-                    message
-                )
-                .into())
-            }
-        }
+        gateway_remove_by_manifest(self, &self.user, manifest).await
+    }
+    async fn remove_resource_by_manifest_admin(
+        &self,
+        manifest: &str,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        admin_remove_by_manifest(self, manifest).await
     }
 
     async fn execute_to_sender(
@@ -675,5 +844,232 @@ impl NodeClients {
             .collect();
 
         fut.collect().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skatelet::protocol::{Hello, Response, VERSION};
+    use crate::test_helpers::ssh_mocks::MockTransport;
+
+    const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
+
+    fn ok() -> Response {
+        Response::Status {
+            success: true,
+            error: None,
+        }
+    }
+
+    fn failed(e: &str) -> Response {
+        Response::Status {
+            success: false,
+            error: Some(e.into()),
+        }
+    }
+
+    /// Asserts the transport ran exactly one gateway session as `deploy` and returns
+    /// its request.
+    fn sent_request(t: &MockTransport) -> Request {
+        let calls = t.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].command, "sudo skatelet gateway-client --id deploy");
+        assert!(calls[0].stdin_closed);
+        let (hello, request) = calls[0].frames();
+        assert_eq!(
+            hello,
+            Hello {
+                version: VERSION,
+                id: "deploy".into()
+            }
+        );
+        request
+    }
+
+    #[tokio::test]
+    async fn apply_sends_manifest_as_frame_payload() {
+        let t = MockTransport::with_responses(&[
+            Response::Stdout {
+                data: "applied\n".into(),
+            },
+            Response::Stderr {
+                data: "warn\n".into(),
+            },
+            ok(),
+        ]);
+        let out = gateway_apply(&t, "deploy", MANIFEST).await.unwrap();
+        assert_eq!(out, ("applied".into(), "warn".into()));
+        assert_eq!(
+            sent_request(&t),
+            Request::Apply {
+                manifest: MANIFEST.into(),
+                prune: false
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_failed_status_is_an_error() {
+        let t = MockTransport::with_responses(&[failed("admission denied")]);
+        let err = gateway_apply(&t, "deploy", MANIFEST).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to apply resource: admission denied")
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_by_kind_and_name_sends_delete() {
+        let t = MockTransport::with_responses(&[ok()]);
+        gateway_remove(&t, "deploy", "n1", ResourceType::Deployment, "web", "ns")
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_request(&t),
+            Request::Delete {
+                manifest: None,
+                kind: Some("deployment".into()),
+                name: Some("web".into()),
+                namespace: Some("ns".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_failed_status_is_an_error() {
+        let t = MockTransport::with_responses(&[failed("no such resource")]);
+        let err = gateway_remove(&t, "deploy", "n1", ResourceType::Pod, "p", "ns")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("n1 - failed to remove resource: no such resource")
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_by_manifest_sends_delete_with_manifest() {
+        let t = MockTransport::with_responses(&[ok()]);
+        gateway_remove_by_manifest(&t, "deploy", MANIFEST)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_request(&t),
+            Request::Delete {
+                manifest: Some(MANIFEST.into()),
+                kind: None,
+                name: None,
+                namespace: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_by_manifest_failed_status_is_an_error() {
+        let t = MockTransport::with_responses(&[failed("reserved")]);
+        let err = gateway_remove_by_manifest(&t, "deploy", MANIFEST)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to remove resource: reserved")
+        );
+    }
+
+    fn facts_event() -> Response {
+        Response::Event {
+            data: serde_json::json!({
+                HOST_FACTS_EVENT: HostFacts {
+                    hostname: "host-1".into(),
+                    arch: "aarch64".into(),
+                    os: "linux".into(),
+                    os_release: "NAME=\"Ubuntu\"\nVARIANT_ID=\n".into(),
+                    skatelet_version: "v0.2.0".into(),
+                    podman_version: Some("5.2.1".into()),
+                    ovs_version: None,
+                }
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn info_uses_get_info_and_host_facts() {
+        let sys = serde_json::to_string(&SystemInfo {
+            num_cpus: 4,
+            cordoned: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let t = MockTransport::with_responses(&[
+            facts_event(),
+            Response::Stdout {
+                data: format!("{}\n", sys),
+            },
+            ok(),
+        ]);
+        let info = gateway_host_info(&t, "deploy", "n1").await.unwrap();
+        assert_eq!(sent_request(&t), Request::GetInfo);
+        assert_eq!(info.node_name, "n1");
+        assert_eq!(info.hostname, "host-1");
+        assert_eq!(info.platform.arch, "aarch64");
+        assert_eq!(info.platform.distribution, Distribution::Ubuntu);
+        assert_eq!(info.skatelet_version.as_deref(), Some("0.2.0"));
+        assert_eq!(info.podman_version.as_deref(), Some("5.2.1"));
+        assert_eq!(info.ovs_version, None);
+        let sys = info.system_info.unwrap();
+        assert_eq!(sys.num_cpus, 4);
+        assert!(sys.cordoned);
+        assert_eq!(sys.platform.arch, "aarch64");
+    }
+
+    #[tokio::test]
+    async fn info_failed_status_is_an_error() {
+        let t = MockTransport::with_responses(&[failed("database locked")]);
+        let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
+        assert!(err.to_string().contains("database locked"));
+    }
+
+    #[tokio::test]
+    async fn info_without_host_facts_is_an_error() {
+        let t = MockTransport::with_responses(&[Response::Stdout { data: "{}".into() }, ok()]);
+        let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
+        assert!(err.to_string().contains("host facts"));
+    }
+
+    #[tokio::test]
+    async fn admin_apply_passes_manifest_on_stdin() {
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(b"ok\n".to_vec()),
+            ChannelEvent::Exit(0),
+        ]);
+        let out = admin_apply(&t, MANIFEST).await.unwrap();
+        assert_eq!(out.0, "ok");
+        let call = &t.calls()[0];
+        assert_eq!(call.command, "sudo skatelet apply -");
+        assert_eq!(call.stdin, MANIFEST.as_bytes());
+        assert!(call.stdin_closed);
+    }
+
+    #[tokio::test]
+    async fn admin_apply_nonzero_exit_is_an_error() {
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stderr(b"boom\n".to_vec()),
+            ChannelEvent::Exit(2),
+        ]);
+        let err = admin_apply(&t, MANIFEST).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "failed to apply resource: exit code 2, boom"
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_remove_passes_manifest_on_stdin() {
+        let t = MockTransport::with_events(vec![ChannelEvent::Exit(0)]);
+        admin_remove_by_manifest(&t, MANIFEST).await.unwrap();
+        let call = &t.calls()[0];
+        assert_eq!(call.command, "sudo skatelet delete -");
+        assert_eq!(call.stdin, MANIFEST.as_bytes());
     }
 }
