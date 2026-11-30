@@ -134,29 +134,94 @@ pub struct RealSsh {
     pub admin_client: Option<Client>,
 }
 
-struct SshExecChannel(russh::Channel<russh::client::Msg>);
+/// An exec channel split into halves so stdin can be written while channel messages are
+/// drained. russh forwards every message for a channel (including window adjustments)
+/// through a bounded queue; if nothing reads it while a large stdin payload is written,
+/// the queue fills, the session loop blocks and the write stalls forever.
+struct SshExecChannel {
+    read: russh::ChannelReadHalf,
+    write: russh::ChannelWriteHalf<russh::client::Msg>,
+    pending: std::collections::VecDeque<ChannelEvent>,
+    read_closed: bool,
+}
+
+impl SshExecChannel {
+    fn new(ch: russh::Channel<russh::client::Msg>) -> Self {
+        let (read, write) = ch.split();
+        SshExecChannel {
+            read,
+            write,
+            pending: Default::default(),
+            read_closed: false,
+        }
+    }
+
+    fn to_event(msg: ChannelMsg) -> Option<ChannelEvent> {
+        match msg {
+            ChannelMsg::Data { data } => Some(ChannelEvent::Stdout(data.to_vec())),
+            ChannelMsg::ExtendedData { data, ext: 1 } => Some(ChannelEvent::Stderr(data.to_vec())),
+            ChannelMsg::ExitStatus { exit_status } => Some(ChannelEvent::Exit(exit_status)),
+            _ => None,
+        }
+    }
+}
+
+const STDIN_CHUNK: usize = 32 * 1024;
 
 #[async_trait]
 impl ExecChannel for SshExecChannel {
     async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        Ok(self.0.data(data).await?)
+        let SshExecChannel {
+            read,
+            write,
+            pending,
+            read_closed,
+        } = self;
+        for chunk in data.chunks(STDIN_CHUNK) {
+            let send = write.data(chunk);
+            tokio::pin!(send);
+            loop {
+                if *read_closed {
+                    send.await?;
+                    break;
+                }
+                tokio::select! {
+                    res = &mut send => {
+                        res?;
+                        break;
+                    }
+                    msg = read.wait() => match msg {
+                        Some(msg) => pending.extend(Self::to_event(msg)),
+                        None => *read_closed = true,
+                    },
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn close_stdin(&mut self) -> anyhow::Result<()> {
-        Ok(self.0.eof().await?)
+        Ok(self.write.eof().await?)
     }
 
     async fn next_event(&mut self) -> Option<ChannelEvent> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(event);
+        }
+        if self.read_closed {
+            return None;
+        }
         loop {
-            match self.0.wait().await? {
-                ChannelMsg::Data { data } => return Some(ChannelEvent::Stdout(data.to_vec())),
-                ChannelMsg::ExtendedData { data, ext: 1 } => {
-                    return Some(ChannelEvent::Stderr(data.to_vec()));
+            match self.read.wait().await {
+                Some(msg) => {
+                    if let Some(event) = Self::to_event(msg) {
+                        return Some(event);
+                    }
                 }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    return Some(ChannelEvent::Exit(exit_status));
+                None => {
+                    self.read_closed = true;
+                    return None;
                 }
-                _ => {}
             }
         }
     }
@@ -167,7 +232,7 @@ impl ExecTransport for RealSsh {
     async fn open_exec(&self, command: &str) -> anyhow::Result<Box<dyn ExecChannel>> {
         let ch = self.client.get_channel().await?;
         ch.exec(true, command).await?;
-        Ok(Box::new(SshExecChannel(ch)))
+        Ok(Box::new(SshExecChannel::new(ch)))
     }
 }
 

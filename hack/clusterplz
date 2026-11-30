@@ -227,6 +227,8 @@ clusters:
   - name: clusterplz
     admin_user: skateadmin
     admin_key: $SSH_PRIVATE_KEY
+    default_key: $SSH_PRIVATE_KEY
+    default_user: skate-deploy
     nodes: []
 EOF
         trap 'rm -rf "$config_dir"' EXIT
