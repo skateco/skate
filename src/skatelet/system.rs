@@ -31,14 +31,23 @@ pub struct SystemArgs {
 #[derive(Debug, Subcommand)]
 pub enum SystemCommands {
     #[command(about = "report system information")]
-    Info,
+    Info(InfoArgs),
+}
+
+#[derive(Debug, Args, Clone, Copy, Default)]
+pub struct InfoArgs {
+    /// Include Secret values (for node administration only)
+    #[arg(long)]
+    pub include_secret_values: bool,
 }
 
 pub trait SystemDeps: With<dyn ShellExec> + WithDB {}
 
 pub async fn system<D: SystemDeps>(deps: D, args: SystemArgs) -> Result<(), SkateError> {
     match args.command {
-        SystemCommands::Info => info(deps.get_db(), deps.get()).await?,
+        SystemCommands::Info(args) => {
+            info(deps.get_db(), deps.get(), args.include_secret_values).await?
+        }
     }
     Ok(())
 }
@@ -123,7 +132,11 @@ fn internal_ip(execer: Box<dyn ShellExec>) -> Result<Option<String>, Box<dyn Err
 
 const BYTES_IN_MIB: u64 = 2u64.pow(20);
 
-async fn info(db: SqlitePool, execer: Box<dyn ShellExec>) -> Result<(), Box<dyn Error>> {
+async fn info(
+    db: SqlitePool,
+    execer: Box<dyn ShellExec>,
+    include_secret_values: bool,
+) -> Result<(), Box<dyn Error>> {
     let sys = System::new_with_specifics(RefreshKind::everything());
 
     let pod_list_result = match execer.exec(
@@ -207,17 +220,7 @@ async fn info(db: SqlitePool, execer: Box<dyn ShellExec>) -> Result<(), Box<dyn 
             let hash = get_skate_label_value(&manifest.metadata.labels, &SkateLabels::Hash)
                 .unwrap_or("".to_string());
 
-            // if we want to redact the secret values.
-            // removing for now since we don't store the state anyway.
-
-            // let mut k8s_secret = manifest_result.unwrap();
-            // k8s_secret.data = k8s_secret.data.clone().and_then(|data| {
-            //     Some(data.into_iter().map(|(k, _)| (k, ByteString{ 0: vec![] })).collect())
-            // });
-            //
-            // k8s_secret.string_data = k8s_secret.string_data.clone().and_then(|data| {
-            //     Some(data.into_iter().map(|(k, _)| (k, "".to_string())).collect())
-            // });
+            let manifest = redact_secret_values(manifest, include_secret_values);
 
             let yaml = serde_yaml::to_value(&manifest).unwrap();
 
@@ -285,6 +288,22 @@ async fn info(db: SqlitePool, execer: Box<dyn ShellExec>) -> Result<(), Box<dyn 
     Ok(())
 }
 
+pub(crate) fn redact_secret_values(mut secret: Secret, include_secret_values: bool) -> Secret {
+    if !include_secret_values {
+        secret.data = secret.data.map(|data| {
+            data.into_iter()
+                .map(|(key, _)| (key, Default::default()))
+                .collect()
+        });
+        secret.string_data = secret.string_data.map(|data| {
+            data.into_iter()
+                .map(|(key, _)| (key, String::new()))
+                .collect()
+        });
+    }
+    secret
+}
+
 impl SystemInfo {
     pub fn cpu_total_millis(&self) -> usize {
         self.num_cpus * 1000
@@ -320,5 +339,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(si.cpu_usage_millis(), 2000);
+    }
+
+    #[test]
+    fn secret_values_are_redacted_by_default_but_available_for_admin_propagation() {
+        use super::*;
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+        use std::collections::BTreeMap;
+
+        let secret = Secret {
+            metadata: ObjectMeta::default(),
+            data: Some(BTreeMap::from([(
+                "binary".to_string(),
+                k8s_openapi::ByteString(b"secret".to_vec()),
+            )])),
+            string_data: Some(BTreeMap::from([(
+                "text".to_string(),
+                "secret-value".to_string(),
+            )])),
+            ..Default::default()
+        };
+        let redacted = redact_secret_values(secret.clone(), false);
+        assert_eq!(redacted.data.unwrap()["binary"].0, Vec::<u8>::new());
+        assert_eq!(redacted.string_data.unwrap()["text"], "");
+        let included = redact_secret_values(secret, true);
+        assert_eq!(included.data.unwrap()["binary"].0, b"secret".to_vec());
+        assert_eq!(included.string_data.unwrap()["text"], "secret-value");
     }
 }

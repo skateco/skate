@@ -1181,10 +1181,70 @@ mod tests {
     use crate::test_helpers;
     use crate::test_helpers::objects::WithPod;
     use k8s_openapi::api::apps::v1::{DeploymentSpec, DeploymentStrategy};
-    use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
+    use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec, Secret};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::cmp::max;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn identical_secret_is_unchanged_with_redacted_node_manifest() {
+        let mut secret = Secret {
+            metadata: ObjectMeta {
+                name: Some("credentials".into()),
+                namespace: Some("default".into()),
+                labels: Some(BTreeMap::from([
+                    (SkateLabels::Name.to_string(), "credentials".into()),
+                    (SkateLabels::Namespace.to_string(), "default".into()),
+                ])),
+                ..Default::default()
+            },
+            string_data: Some(BTreeMap::from([("token".into(), "secret-value".into())])),
+            ..Default::default()
+        };
+        let hash = hash_k8s_resource(&mut secret);
+        let redacted = Secret {
+            string_data: Some(BTreeMap::from([("token".into(), String::new())])),
+            metadata: secret.metadata.clone(),
+            ..Default::default()
+        };
+        let node = NodeState {
+            node_name: "node-1".into(),
+            status: crate::state::state::NodeStatus::Healthy,
+            message: None,
+            host_info: Some(crate::node_client::HostInfo {
+                node_name: "node-1".into(),
+                system_info: Some(crate::skatelet::SystemInfo {
+                    resources: vec![crate::object_list_item::ObjectListItem {
+                        resource_type: ResourceType::Secret,
+                        name: "credentials.default".into(),
+                        manifest_hash: hash,
+                        manifest: Some(serde_yaml::to_value(redacted).unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![node],
+        };
+
+        let identical = DefaultScheduler::plan_secret(&state, &secret).unwrap();
+        assert_eq!(
+            OpType::Unchanged,
+            identical.actions.values().next().unwrap()[0].operation
+        );
+
+        let mut changed = secret.clone();
+        changed.string_data = Some(BTreeMap::from([("token".into(), "new-value".into())]));
+        let changed = DefaultScheduler::plan_secret(&state, &changed).unwrap();
+        assert_eq!(
+            OpType::Clobber,
+            changed.actions.values().next().unwrap()[0].operation
+        );
+    }
 
     #[test]
     fn test_plan_deployment_clean_slate_recreate() {

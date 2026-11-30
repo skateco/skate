@@ -29,7 +29,10 @@ const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
 
 #[async_trait]
 pub trait NodeClient: Send + Sync {
-    async fn get_node_system_info(&self) -> Result<HostInfo, Box<dyn Error>>;
+    async fn get_node_system_info(
+        &self,
+        secret_values: SecretValues,
+    ) -> Result<HostInfo, Box<dyn Error>>;
     async fn install_skatelet(&self, platform: Platform) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
     async fn remove_resource(
@@ -58,6 +61,13 @@ pub trait NodeClient: Send + Sync {
     async fn connect(n: &Node) -> Result<Self, NodeClientError>
     where
         Self: Sized;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SecretValues {
+    #[default]
+    Redacted,
+    Include,
 }
 
 #[derive(Clone)]
@@ -236,14 +246,21 @@ impl NodeClient for RealSsh {
         })
     }
 
-    async fn get_node_system_info(&self) -> Result<HostInfo, Box<dyn Error>> {
+    async fn get_node_system_info(
+        &self,
+        secret_values: SecretValues,
+    ) -> Result<HostInfo, Box<dyn Error>> {
+        let system_info_command = match secret_values {
+            SecretValues::Redacted => "sudo skatelet system info",
+            SecretValues::Include => "sudo skatelet system info --include-secret-values",
+        };
         let command = r#"
 hostname > /tmp/hostname-$$ &
 arch > /tmp/arch-$$ &
 uname -s > /tmp/os-$$ &
 skatelet -V|awk '{print $NF}' > /tmp/skatelet-$$ &
 podman --version|awk '{print $NF}' > /tmp/podman-$$ &
-sudo skatelet system info|base64 -w0 > /tmp/sys-$$ &
+SYSTEM_INFO_COMMAND|base64 -w0 > /tmp/sys-$$ &
 ovs-vsctl --version|head -1| awk '{print $NF}' > /tmp/ovs-$$ &
 
 wait;
@@ -257,8 +274,9 @@ echo podman="$(cat /tmp/podman-$$)";
 echo sys="$(cat /tmp/sys-$$)";
 echo ovs="$(cat /tmp/ovs-$$)";
 "#;
+        let command = command.replace("SYSTEM_INFO_COMMAND", system_info_command);
 
-        let result = self.client.execute(command).await?;
+        let result = self.client.execute(&command).await?;
 
         if result.exit_status > 0 {
             let mut errlines = result.stderr.lines();
@@ -646,11 +664,14 @@ impl NodeClients {
             .collect()
     }
 
-    pub async fn get_nodes_system_info(&self) -> Vec<Result<HostInfo, Box<dyn Error>>> {
+    pub async fn get_nodes_system_info(
+        &self,
+        secret_values: SecretValues,
+    ) -> Vec<Result<HostInfo, Box<dyn Error>>> {
         let fut: FuturesUnordered<_> = self
             .clients
             .iter()
-            .map(|c| c.get_node_system_info())
+            .map(|c| c.get_node_system_info(secret_values))
             .collect();
 
         fut.collect().await

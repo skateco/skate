@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::node_client::NodeClients;
+use crate::node_client::{NodeClients, SecretValues};
 use crate::skate::ConfigFileArgs;
 use crate::state::state::{ClusterState, NodeStatus};
 use crate::util::{CHECKBOX_EMOJI, CROSS_EMOJI};
@@ -66,7 +66,22 @@ impl<D: RefreshDeps> Refresh<D> {
         conns: &NodeClients,
         config: &Config,
     ) -> Result<ClusterState, SkateError> {
-        let host_infos = conns.get_nodes_system_info().await;
+        Self::refreshed_state_with_secret_values(
+            cluster_name,
+            conns,
+            config,
+            SecretValues::Redacted,
+        )
+        .await
+    }
+
+    pub async fn refreshed_state_with_secret_values(
+        cluster_name: &str,
+        conns: &NodeClients,
+        config: &Config,
+        secret_values: SecretValues,
+    ) -> Result<ClusterState, SkateError> {
+        let host_infos = conns.get_nodes_system_info(secret_values).await;
         let (healthy_host_infos, errors): (Vec<_>, Vec<SkateError>) =
             host_infos.into_iter().partition_map(|r| match r {
                 Ok(r) => Either::Left(r),

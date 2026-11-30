@@ -203,7 +203,9 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         .node_connect(&cluster, &node)
         .await
         .map_err(|e| -> Box<dyn Error> { anyhow!("{}", e).into() })?;
-    let info = conn.get_node_system_info().await?;
+    let info = conn
+        .get_node_system_info(crate::node_client::SecretValues::Redacted)
+        .await?;
 
     println!("{:}", &info.platform);
 
@@ -352,7 +354,13 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     config.persist(Some(args.config.skateconfig.clone()))?;
 
     // Refresh state so that we can apply coredns later
-    let state = Refresh::<D>::refreshed_state(&cluster.name, all_conns, &config).await?;
+    let state = Refresh::<D>::refreshed_state_with_secret_values(
+        &cluster.name,
+        all_conns,
+        &config,
+        crate::node_client::SecretValues::Include,
+    )
+    .await?;
 
     install_cluster_manifests(deps, &args.config, &cluster).await?;
 
