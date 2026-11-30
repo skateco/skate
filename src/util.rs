@@ -348,12 +348,28 @@ pub fn apply_play(
         args.push("--network=skate")
     }
 
-    let result = execer.exec("podman", &args, None)?;
+    let (program, args) = play_command(&args, Path::new("/run/systemd/system").exists());
+    let result = execer.exec(program, &args, None)?;
 
     if !result.is_empty() {
         println!("{}", result);
     }
     Ok(())
+}
+
+/// The command that plays a manifest. Under systemd, podman runs in its own transient
+/// scope so everything it starts outlives the caller's unit: fuse-overlayfs (rootful
+/// podman on fuse storage, e.g. sind) and conmon would otherwise stay in the caller's
+/// cgroup, and a gateway connection is a short-lived unit whose cgroup systemd kills
+/// when it ends, taking the containers' filesystems with it (design D8).
+fn play_command<'a>(podman_args: &[&'a str], systemd: bool) -> (&'static str, Vec<&'a str>) {
+    if systemd {
+        let mut args = vec!["--scope", "--quiet", "--collect", "--", "podman"];
+        args.extend_from_slice(podman_args);
+        ("systemd-run", args)
+    } else {
+        ("podman", podman_args.to_vec())
+    }
 }
 
 pub fn version(long: bool) -> String {
@@ -454,9 +470,33 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::util::{SkateLabels, age, get_label_value, orphan_command};
+    use crate::util::{SkateLabels, age, get_label_value, orphan_command, play_command};
     use chrono::{Duration, Local};
     use std::ffi::OsString;
+
+    #[test]
+    fn play_runs_in_its_own_scope_under_systemd() {
+        let podman = ["play", "kube", "/tmp/x.yaml", "--start"];
+        let (program, args) = play_command(&podman, true);
+        assert_eq!(program, "systemd-run");
+        assert_eq!(
+            args,
+            vec![
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+                "podman",
+                "play",
+                "kube",
+                "/tmp/x.yaml",
+                "--start"
+            ]
+        );
+        let (program, args) = play_command(&podman, false);
+        assert_eq!(program, "podman");
+        assert_eq!(args, podman.to_vec());
+    }
 
     #[test]
     fn orphan_runs_as_its_own_systemd_unit() {
