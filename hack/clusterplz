@@ -5,13 +5,20 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 
 POSITIONAL_ARGS=()
 
-multipass_bin=$(which multipass)
-
 if [ -f $SCRIPT_DIR/.clusterplz.env ]; then
   source $SCRIPT_DIR/.clusterplz.env
 fi
 
-SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-${SSH_PRIVATE_KEY}.pub}
+SSH_PRIVATE_KEY=${SSH_PRIVATE_KEY:-}
+SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-${SSH_PRIVATE_KEY:+${SSH_PRIVATE_KEY}.pub}}
+DRIVER=${DRIVER:-multipass}
+DISTRO=${DISTRO:-ubuntu}
+LIMA_BIN=${LIMA_BIN:-limactl}
+SKATEADMIN_PASSWORD=${SKATEADMIN_PASSWORD:-skate-test}
+# SKATEADMIN_PASSWORD defaults to the throwaway test value "skate-test"; set it for any non-disposable nodes.
+# Optional YAML map of namespace grants, inserted under the cluster's policy key
+# for both provisioning and generated client configs (for example hp-test: ...).
+CLUSTERPLZ_POLICY_FILE=${CLUSTERPLZ_POLICY_FILE:-}
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -33,14 +40,63 @@ done
 
 nodes=2
 
+node_names=$(seq "$nodes" | sed 's/^/node-/' | xargs)
+
+if [ "$DRIVER" = multipass ]; then
+    multipass_bin=$(which multipass)
+elif [ "$DRIVER" = lima ]; then
+    command -v "$LIMA_BIN" >/dev/null || { echo >&2 "limactl not found: $LIMA_BIN"; exit 2; }
+else
+    echo >&2 "unsupported DRIVER=$DRIVER (expected multipass or lima)"
+    exit 2
+fi
+
+lima_template_for_distro() {
+    case "$DISTRO" in
+        ubuntu) echo "template:ubuntu-24.04" ;;
+        fedora) echo "template:fedora" ;;
+        *) echo >&2 "unsupported DISTRO=$DISTRO (expected ubuntu or fedora)"; exit 2 ;;
+    esac
+}
+
+lima_start_nodes() {
+    local f key_b64 password_b64 render_dir rendered
+    key_b64=$(base64 < "$SSH_PUBLIC_KEY" | tr -d '\n')
+    password_b64=$(printf '%s' "$SKATEADMIN_PASSWORD" | base64 | tr -d '\n')
+    render_dir=$(mktemp -d -t skate-lima)
+    rendered="$render_dir/skate-node.yaml"
+    # base64 output never contains '|', so it's a safe sed delimiter
+    sed -e "s|__BASE__|$(lima_template_for_distro)|g" \
+        -e "s|__SSH_PUBLIC_KEY_BASE64__|$key_b64|g" \
+        -e "s|__SKATEADMIN_PASSWORD_BASE64__|$password_b64|g" \
+        "$SCRIPT_DIR/lima/skate-node.yaml" > "$rendered"
+    for f in $(seq "$nodes"); do
+        if "$LIMA_BIN" list --json | python3 -c 'import json,sys; n=sys.argv[1]; rows=(json.loads(line) for line in sys.stdin if line.strip()); sys.exit(0 if any(x.get("name")==n for x in rows) else 1)' "node-$f"; then
+            "$LIMA_BIN" start "node-$f"
+        else
+            "$LIMA_BIN" start --name "node-$f" --tty=false "$rendered"
+        fi
+    done
+    rm -rf "$render_dir"
+}
+
+# Lima nodes have two addresses:
+#  - lima0 (vzNAT): reachable from the macOS host -> skate's --host (ssh)
+#  - eth0 (user-v2): shared switch between VMs   -> skate's --peer-host (node-to-node)
+lima_iface_ip() {
+    "$LIMA_BIN" shell "$1" -- sh -c "ip -4 -o addr show dev $2 scope global | awk '{print \$4}' | cut -d/ -f1 | head -n1"
+}
+node_ip() { lima_iface_ip "$1" lima0; }
+peer_ip() { lima_iface_ip "$1" eth0; }
+
 stop_nodes() {
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass stop $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" stop $node_names
+    else multipass stop $node_names; fi
 }
 
 start_nodes() {
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass start $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" start $node_names
+    else multipass start $node_names; fi
 }
 
 snapshot_nodes() {
@@ -54,16 +110,23 @@ snapshot_nodes() {
 }
 
 ensure_public_key() {
-    if [ ! -f $SSH_PUBLIC_KEY ]; then
+    if [ -z "${SSH_PUBLIC_KEY:-}" ] || [ ! -f "$SSH_PUBLIC_KEY" ]; then
          echo >&2 "no public key at $SSH_PUBLIC_KEY, set SSH_PUBLIC_KEY env to point to a valid ssh public key"
         exit 2
     fi
 }
 
 ensure_private_key() {
-    if [ ! -f $SSH_PRIVATE_KEY ]; then
+    if [ -z "${SSH_PRIVATE_KEY:-}" ] || [ ! -f "$SSH_PRIVATE_KEY" ]; then
          echo >&2 "no private key at $SSH_PRIVATE_KEY, set SSH_PRIVATE_KEY env to point to a valid ssh private key"
         exit 2
+    fi
+}
+
+emit_policy() {
+    if [ -n "$CLUSTERPLZ_POLICY_FILE" ]; then
+        [ -f "$CLUSTERPLZ_POLICY_FILE" ] || { echo >&2 "policy file not found: $CLUSTERPLZ_POLICY_FILE"; exit 2; }
+        sed 's/^/      /' "$CLUSTERPLZ_POLICY_FILE"
     fi
 }
 
@@ -72,11 +135,21 @@ case "$POSITIONAL_ARGS" in
 create)
     ensure_public_key
 
+    if [ "$DRIVER" = lima ]; then
+        lima_start_nodes
+        for f in $(seq "$nodes"); do
+            echo "node-$f: host=$(node_ip "node-$f") peer-host=$(peer_ip "node-$f")"
+        done
+        exit 0
+    fi
+
     cat <<EOF >./.cluster-plz.yaml
 users:
   - default
   - name: $(echo $USER)
-    sudo: ALL=(ALL) NOPASSWD:ALL
+    sudo: ALL=(ALL) ALL
+    lock_passwd: false
+    passwd: $(openssl passwd -6 "$SKATEADMIN_PASSWORD")
     ssh_authorized_keys:
     - $(cat $SSH_PUBLIC_KEY)
 packages:
@@ -105,18 +178,20 @@ EOF
     ;;
 info)
     for f in $(seq $nodes); do
-        multipass info node-$f
+        if [ "$DRIVER" = lima ]; then "$LIMA_BIN" list "node-$f"; else multipass info node-$f; fi
     done
     ;;
 snapshot)
+    [ "$DRIVER" != lima ] || { echo >&2 "snapshot not supported with DRIVER=lima"; exit 2; }
     snapshot_nodes
     ;;
 ips)
     for f in $(seq $nodes); do
-        multipass info node-$f | grep IPv4 | awk '{print $2}'
+        if [ "$DRIVER" = lima ]; then node_ip "node-$f"; else multipass info node-$f | grep IPv4 | awk '{print $2}'; fi
     done
     ;;
 restore)
+    [ "$DRIVER" != lima ] || { echo >&2 "restore not supported with DRIVER=lima"; exit 2; }
     stop_nodes
     for f in $(seq $nodes); do
         multipass restore -d "node-${f}.snapshot1"
@@ -130,10 +205,13 @@ stop)
     stop_nodes
     ;;
 remove)
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass delete --purge $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" delete --force $node_names
+    else multipass delete --purge $node_names; fi
     ;;
 shell)
+    if [ "$DRIVER" = lima ]; then
+        exec "$LIMA_BIN" shell node-1
+    fi
     SESSION="clusterplz"
     tmux kill-session -t $SESSION
     tmux new-session -d -s $SESSION
@@ -148,12 +226,63 @@ shell)
     ;;
 skate)
     ensure_private_key
+    if [ "$DRIVER" = lima ]; then
+        skatelet_binary=${SKATELET_BINARY:-$SCRIPT_DIR/../target/linux-aarch64/skatelet}
+        [ -f "$skatelet_binary" ] || { echo >&2 "Linux skatelet not found: $skatelet_binary (run make linux-build)"; exit 2; }
+        config_dir=$(mktemp -d -t skate-clusterplz-config)
+        config_file="$config_dir/config.yaml"
+        cat > "$config_file" <<EOF
+current-context: clusterplz
+clusters:
+  - name: clusterplz
+    admin_user: skateadmin
+    admin_key: $SSH_PRIVATE_KEY
+    default_key: $SSH_PRIVATE_KEY
+    default_user: skate-deploy
+    policy:
+$(emit_policy)
+    nodes: []
+EOF
+        trap 'rm -rf "$config_dir"' EXIT
+        echo "Enter the sudo password for skateadmin on each Lima node; it defaults to skate-test (override with SKATEADMIN_PASSWORD)."
+        for f in $(seq "$nodes"); do
+            name="node-$f"
+            cargo run --bin skate -- create node --name "$name" --host "$(node_ip "$name")" --peer-host "$(peer_ip "$name")" --subnet-cidr "20.${f}.0.0/16" --skatelet-binary "$skatelet_binary" --skateconfig "$config_file"
+        done
+        exit 0
+    fi
     set -euo pipefail
     for f in $(seq $nodes); do
         info=$(multipass info node-$f)
         ip=$(echo "$info" | grep -e '^IPv4:' | awk '{print $2}')
         name=$(echo "$info" | grep -e '^Name:' | awk '{print $2}')
         cargo run --bin skate create node --name $name --host $ip --subnet-cidr "20.${f}.0.0/16" --key $SSH_PRIVATE_KEY --user $USER
+    done
+    ;;
+config)
+    # Prints a skate config for the Lima cluster, e.g. for the e2e tests' SKATE_E2E_CONFIG.
+    [ "$DRIVER" = lima ] || { echo >&2 "config is only supported with DRIVER=lima"; exit 2; }
+    ensure_private_key
+    cat <<EOF
+current-context: clusterplz
+clusters:
+  - name: clusterplz
+    admin_user: skateadmin
+    admin_key: $SSH_PRIVATE_KEY
+    default_key: $SSH_PRIVATE_KEY
+    default_user: skate-deploy
+    policy:
+$(emit_policy)
+    nodes:
+EOF
+    for f in $(seq "$nodes"); do
+        name="node-$f"
+        cat <<EOF
+      - name: $name
+        host: $(node_ip "$name")
+        peer_host: $(peer_ip "$name")
+        subnet_cidr: 20.${f}.0.0/16
+EOF
     done
     ;;
 skatelet)

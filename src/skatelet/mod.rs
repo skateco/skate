@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod apply;
 mod skatelet;
 
@@ -7,8 +8,14 @@ pub(crate) mod database;
 mod delete;
 mod deps;
 pub(crate) mod dns;
+pub(crate) mod gateway;
+mod gateway_client;
+mod gateway_io;
 mod ipvs;
 mod oci;
+pub(crate) mod protocol;
+#[cfg(test)]
+mod protocol_proptest;
 pub(crate) mod services;
 pub(crate) mod system;
 mod template;

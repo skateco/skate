@@ -1,0 +1,710 @@
+//! `skatelet admin setup`: converges a node to a [`NodeSpec`].
+//!
+//! Ported from the per-step `sudo` shell commands `skate create node` used to send.
+//! Each step checks the node first and changes it only on a difference, so a second
+//! run with the same spec changes nothing and restarts nothing.
+
+use super::host::{Host, Outcome, Restart};
+use crate::node_spec::{
+    DEPLOY_GROUP, DEPLOY_USER, NodeSpec, PackageManager, validate_podman_version_req,
+};
+use crate::skatelet::VAR_PATH;
+use crate::skatelet::database::peer::{Peer, delete_peers, list_peers, upsert_peer};
+use anyhow::{Context, anyhow};
+use regex::Regex;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Acquire, SqlitePool};
+use std::path::PathBuf;
+
+const ROOT: (&str, &str) = ("root", "root");
+
+/// Where peers are stored. Defaults to the skatelet database under the host root.
+pub struct SetupOptions {
+    pub db_path: PathBuf,
+}
+
+pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> anyhow::Result<()> {
+    spec.validate().context("invalid node spec")?;
+
+    packages(h, spec)?;
+    userns(h, spec)?;
+    for d in &spec.skate_dirs {
+        h.ensure_dir("skate dirs", &format!("{VAR_PATH}/{d}"), None, None)?;
+    }
+    rsyslog(h, spec)?;
+    if h.ensure_file(
+        "keepalived",
+        "/etc/keepalived/keepalived.conf",
+        spec.keepalived_conf.as_bytes(),
+        0o644,
+        ROOT,
+    )? {
+        h.needs_restart("keepalived.service", Restart::Required);
+    }
+    if h.ensure_file(
+        "peer host",
+        "/var/lib/skate/peer_host",
+        if spec.host == spec.peer_host {
+            b""
+        } else {
+            spec.peer_host.as_bytes()
+        },
+        0o644,
+        ROOT,
+    )? {
+        h.needs_restart("skate-routes.service", Restart::Required);
+    }
+    containers(h, spec)?;
+    peers(h, spec, opts).await?;
+    images(h, spec)?;
+    kernel_security(h, spec)?;
+    dns(h, spec)?;
+    policy(h, spec)?;
+    deploy(h, spec)?;
+    units(h, spec)?;
+    restarts(h)?;
+    Ok(())
+}
+
+fn package_installed(h: &Host, manager: &PackageManager, package: &str) -> bool {
+    match manager {
+        PackageManager::Apt => h
+            .query("dpkg-query", &["-W", "-f=${Status}", package])
+            .is_some_and(|s| s == "install ok installed"),
+        PackageManager::Dnf | PackageManager::None => h.query("rpm", &["-q", package]).is_some(),
+    }
+}
+
+fn packages(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let manager = &spec.packages.manager;
+    let missing: Vec<&str> = spec
+        .packages
+        .install
+        .iter()
+        .filter(|p| !package_installed(h, manager, p))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        h.unchanged("packages", spec.packages.install.join(" "));
+    } else {
+        let manager = manager.clone();
+        h.change(
+            "packages",
+            format!("install {}", missing.join(" ")),
+            |h| match manager {
+                PackageManager::Apt => {
+                    h.run("apt-get", &["update"])?;
+                    let mut args =
+                        vec!["DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y"];
+                    args.extend(&missing);
+                    h.run("env", &args)
+                }
+                PackageManager::Dnf => {
+                    let mut args = vec!["-y", "install"];
+                    args.extend(&missing);
+                    h.run("dnf", &args)
+                }
+                PackageManager::None => Err(anyhow!("no package manager")),
+            },
+        )?;
+    }
+
+    match h.query("podman", &["--version"]) {
+        Some(out) => {
+            let version = out.split_whitespace().last().unwrap_or_default();
+            validate_podman_version_req(version, &spec.packages.podman_version)?;
+        }
+        // in a dry run podman may not be installed yet
+        None if h.dry_run() => {}
+        None => {
+            return Err(anyhow!(
+                "podman not installed, see https://podman.io/docs/installation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates a system group if missing.
+fn ensure_group(h: &mut Host, step: &str, group: &str) -> anyhow::Result<()> {
+    if h.gid(group).is_some() {
+        h.unchanged(step, format!("group {group}"));
+        return Ok(());
+    }
+    h.change(step, format!("create group {group}"), |h| {
+        h.run("groupadd", &["--system", group])
+    })
+}
+
+/// Creates a system account without a home or login shell.
+fn ensure_user(h: &mut Host, step: &str, user: &str, group: Option<&str>) -> anyhow::Result<()> {
+    if h.uid(user).is_some() {
+        h.unchanged(step, format!("user {user}"));
+        return Ok(());
+    }
+    h.change(step, format!("create user {user}"), |h| {
+        let mut args = vec![
+            "--system",
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+        ];
+        if let Some(g) = group {
+            args.extend(["--gid", g]);
+        }
+        args.push(user);
+        h.run("useradd", &args)
+    })
+}
+
+/// Ensures the userns user exists and owns a subuid and subgid range for podman's
+/// `--userns=auto` (design.md D1).
+fn userns(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let user = &spec.userns.user;
+    ensure_user(h, "userns", user, None)?;
+    for file in ["/etc/subuid", "/etc/subgid"] {
+        h.ensure_edit("userns", file, |existing| {
+            let existing = existing.unwrap_or_default();
+            let entry = userns_range_entry(existing, user, spec.userns.range_size)?;
+            let sep = if existing.is_empty() || existing.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            Some(format!("{existing}{sep}{entry}\n"))
+        })?;
+    }
+    Ok(())
+}
+
+/// The line to append to an `/etc/subuid` or `/etc/subgid` file (`existing`) so that
+/// `user` owns at least `size` IDs, or `None` if it already does. The new range starts
+/// above every existing range, so it overlaps none of them.
+///
+/// Lines are `name:start:count`; blank lines, comments and malformed lines are skipped.
+pub fn userns_range_entry(existing: &str, user: &str, size: u64) -> Option<String> {
+    // the start podman's own useradd setup uses on most distros
+    const FIRST_ID: u64 = 100_000;
+
+    let ranges: Vec<(&str, u64, u64)> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            let (name, start, count) = (f.next()?, f.next()?, f.next()?);
+            Some((name, start.parse().ok()?, count.parse().ok()?))
+        })
+        .collect();
+
+    if ranges
+        .iter()
+        .any(|(name, _, count)| *name == user && *count >= size)
+    {
+        return None;
+    }
+
+    let start = ranges
+        .iter()
+        .map(|(_, start, count)| start.saturating_add(*count))
+        .fold(FIRST_ID, u64::max);
+    Some(format!("{user}:{start}:{size}"))
+}
+
+fn rsyslog(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let owner = (spec.rsyslog.user.as_str(), spec.rsyslog.group.as_str());
+    ensure_user(h, "rsyslog", owner.0, Some(owner.1))?;
+    let mut changed = h.ensure_file(
+        "rsyslog",
+        "/etc/rsyslog.d/10-skate.conf",
+        spec.rsyslog.config.as_bytes(),
+        0o644,
+        owner,
+    )?;
+    changed |= h.ensure_file_exists("rsyslog", "/var/log/skate.log", owner)?;
+    // particularly important for fedora
+    changed |= h.ensure_dir("rsyslog", "/var/lib/rsyslog", None, Some(owner))?;
+    if changed {
+        h.needs_restart("rsyslog.service", Restart::Required);
+    }
+    Ok(())
+}
+
+fn containers(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let c = &spec.containers;
+    h.ensure_file(
+        "containers",
+        "/etc/containers/containers.conf",
+        c.containers_conf.as_bytes(),
+        0o644,
+        ROOT,
+    )?;
+
+    match h.query("podman", &["info", "--format", "{{.Host.NetworkBackend}}"]) {
+        Some(b) if b == c.network_backend => {
+            h.unchanged("containers", format!("network backend {b}"))
+        }
+        Some(b) => {
+            // changing the network backend needs a reset
+            h.change(
+                "containers",
+                format!(
+                    "reset podman (network backend {} -> {})",
+                    b, c.network_backend
+                ),
+                |h| h.run("podman", &["system", "reset", "-f"]),
+            )?;
+        }
+        None if h.dry_run() => {}
+        None => return Err(anyhow!("failed to read podman's network backend")),
+    }
+
+    let network = serde_json::to_string_pretty(&spec.network.config)? + "\n";
+    h.ensure_file(
+        "network",
+        &format!("/etc/containers/networks/{}.json", spec.network.name),
+        network.as_bytes(),
+        0o644,
+        ROOT,
+    )?;
+
+    for hook in &spec.oci_hooks {
+        h.ensure_file(
+            "oci hooks",
+            &format!("/etc/containers/oci/hooks.d/{}.json", hook.name),
+            serde_json::to_string(&hook.hook)?.as_bytes(),
+            0o644,
+            ROOT,
+        )?;
+    }
+
+    let registries = c.unqualified_search_registries.clone();
+    let short_name_mode = c.short_name_mode.clone();
+    h.ensure_edit("registries", "/etc/containers/registries.conf", |current| {
+        Some(edit_registries(
+            current.unwrap_or_default(),
+            &registries,
+            short_name_mode.as_deref(),
+        ))
+    })?;
+    Ok(())
+}
+
+/// Adds `unqualified-search-registries` if no such setting exists, and replaces an
+/// existing (possibly commented) `short-name-mode` setting.
+fn edit_registries(current: &str, registries: &[String], short_name_mode: Option<&str>) -> String {
+    let mut out = current.to_string();
+    if !registries.is_empty()
+        && !out
+            .lines()
+            .any(|l| l.trim_start().starts_with("unqualified-search-registries"))
+    {
+        let list = registries
+            .iter()
+            .map(|r| format!("\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // keys must come before any table, so prepend
+        out = format!("unqualified-search-registries = [{list}]\n{out}");
+    }
+    if let Some(mode) = short_name_mode {
+        let re = Regex::new(r"(?m)^#?short-name-mode\s?=.*$").unwrap();
+        out = re
+            .replace_all(&out, format!("short-name-mode=\"{mode}\"").as_str())
+            .into_owned();
+    }
+    out
+}
+
+async fn peers(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> anyhow::Result<()> {
+    let mut want: Vec<(String, String, String)> = spec
+        .peers
+        .iter()
+        .map(|p| (p.node_name.clone(), p.host.clone(), p.subnet_cidr.clone()))
+        .collect();
+    want.sort();
+
+    let current = read_peers(&opts.db_path, h.dry_run()).await?;
+    if current == want {
+        h.unchanged("peers", format!("{} peers", want.len()));
+        return Ok(());
+    }
+    let detail = format!(
+        "set peers: {}",
+        want.iter()
+            .map(|p| p.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if h.dry_run() {
+        h.record("peers", Outcome::Planned, detail);
+    } else {
+        write_peers(&opts.db_path, &want).await?;
+        h.record("peers", Outcome::Changed, detail);
+    }
+    // the unit runs `skatelet routes`, which adds routes to the peers
+    h.needs_restart("skate-routes.service", Restart::Required);
+    Ok(())
+}
+
+async fn read_peers(
+    db_path: &PathBuf,
+    dry_run: bool,
+) -> anyhow::Result<Vec<(String, String, String)>> {
+    if dry_run {
+        // read only: never create the database or run migrations
+        if !db_path.exists() {
+            return Ok(vec![]);
+        }
+        let opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true);
+        let db = SqlitePool::connect_with(opts).await?;
+        let peers = list_peers(&db).await.unwrap_or_default();
+        db.close().await;
+        return Ok(sorted(peers));
+    }
+    let db = open_db(db_path).await?;
+    let peers = list_peers(&db).await?;
+    db.close().await;
+    Ok(sorted(peers))
+}
+
+fn sorted(peers: Vec<Peer>) -> Vec<(String, String, String)> {
+    let mut v: Vec<_> = peers
+        .into_iter()
+        .map(|p| (p.node_name, p.host, p.subnet_cidr))
+        .collect();
+    v.sort();
+    v
+}
+
+async fn open_db(db_path: &PathBuf) -> anyhow::Result<SqlitePool> {
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .create_if_missing(true);
+    let db = SqlitePool::connect_with(opts)
+        .await
+        .with_context(|| format!("failed to open {}", db_path.display()))?;
+    sqlx::migrate!("./migrations").run(&db).await?;
+    Ok(db)
+}
+
+async fn write_peers(db_path: &PathBuf, peers: &[(String, String, String)]) -> anyhow::Result<()> {
+    let db = open_db(db_path).await?;
+    let mut tx = db.begin().await?;
+    delete_peers(tx.acquire().await?).await?;
+    for (node_name, host, subnet_cidr) in peers {
+        let peer = Peer {
+            id: 0,
+            node_name: node_name.clone(),
+            host: host.clone(),
+            subnet_cidr: subnet_cidr.clone(),
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        };
+        upsert_peer(tx.acquire().await?, &peer).await?;
+    }
+    tx.commit().await?;
+    db.close().await;
+    Ok(())
+}
+
+fn images(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    for image in &spec.images {
+        if h.query("podman", &["image", "exists", image]).is_some() {
+            h.unchanged("images", image.as_str());
+        } else {
+            h.change("images", format!("pull {image}"), |h| {
+                h.run("podman", &["pull", image])
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn kernel_security(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    for unit in &spec.disable_units {
+        let enabled = h.query("systemctl", &["is-enabled", unit]).as_deref() == Some("enabled");
+        let active = h.query("systemctl", &["is-active", unit]).as_deref() == Some("active");
+        if enabled || active {
+            h.change("disable units", format!("stop and disable {unit}"), |h| {
+                h.run("systemctl", &["disable", "--now", unit])
+            })?;
+        } else {
+            h.unchanged("disable units", unit.as_str());
+        }
+    }
+
+    if spec.kernel_security.purge_apparmor {
+        if package_installed(h, &PackageManager::Apt, "apparmor") {
+            h.change_best_effort("apparmor", "tear down and purge apparmor", |h| {
+                // fails if apparmor isn't loaded; the purge is what matters
+                let _ = h.run("aa-teardown", &[]);
+                h.run(
+                    "env",
+                    &[
+                        "DEBIAN_FRONTEND=noninteractive",
+                        "apt-get",
+                        "purge",
+                        "-y",
+                        "apparmor",
+                    ],
+                )
+            });
+        } else {
+            h.unchanged("apparmor", "not installed");
+        }
+    }
+
+    if spec.kernel_security.selinux_permissive {
+        match h.query("getenforce", &[]).as_deref() {
+            Some("Enforcing") => {
+                h.change_best_effort("selinux", "setenforce 0", |h| h.run("setenforce", &["0"]))
+            }
+            Some(mode) => h.unchanged("selinux", format!("mode {mode}")),
+            None => h.unchanged("selinux", "not available"),
+        }
+        if h.path("/etc/selinux/config").exists() {
+            let re = Regex::new(r"(?m)^SELINUX=.*$").unwrap();
+            h.ensure_edit("selinux", "/etc/selinux/config", |current| {
+                current.map(|c| re.replace_all(c, "SELINUX=permissive").into_owned())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn dns(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    if h.ensure_file(
+        "dns",
+        "/etc/systemd/resolved.conf.d/skate.conf",
+        spec.dns.resolved_dropin.as_bytes(),
+        0o644,
+        ROOT,
+    )? {
+        h.needs_restart("systemd-resolved.service", Restart::BestEffort);
+    }
+    if h.ensure_file(
+        "dns",
+        "/etc/dnsmasq.d/skate.conf",
+        spec.dns.dnsmasq_dropin.as_bytes(),
+        0o644,
+        ROOT,
+    )? {
+        h.needs_restart("dnsmasq.service", Restart::BestEffort);
+    }
+    Ok(())
+}
+
+/// The policy is root-owned and writable only by root, in a directory only root can
+/// write to.
+fn policy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    h.ensure_dir("policy", "/etc/skate", Some(0o755), Some(ROOT))?;
+    h.ensure_file(
+        "policy",
+        crate::admission::POLICY_PATH,
+        spec.policy.as_bytes(),
+        0o644,
+        ROOT,
+    )?;
+    Ok(())
+}
+
+/// Converges the `skate-deploy` group and user, and writes `~skate-deploy/.ssh/authorized_keys`
+/// with forced-command lines owned by `root:skate-deploy` so the deploy account cannot alter
+/// its own keys.
+fn deploy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let user = spec.deploy.user.as_deref().unwrap_or(DEPLOY_USER);
+    let group = spec.deploy.group.as_deref().unwrap_or(DEPLOY_GROUP);
+    ensure_group(h, "deploy", group)?;
+
+    if h.uid(user).is_some() {
+        h.unchanged("deploy", format!("user {user}"));
+    } else {
+        let home = format!("/home/{user}");
+        // sshd runs forced commands through the user's login shell, so /usr/sbin/nologin
+        // would reject every deploy connection. Use /bin/sh and rely on `restrict` plus
+        // the forced command in authorized_keys for lockdown.
+        h.change("deploy", format!("create user {user}"), |h| {
+            h.run(
+                "useradd",
+                &[
+                    "--system",
+                    "--create-home",
+                    "--home-dir",
+                    &home,
+                    "--gid",
+                    group,
+                    "--password",
+                    "!",
+                    "--shell",
+                    "/bin/sh",
+                    user,
+                ],
+            )
+        })?;
+    }
+
+    let home = h
+        .home_dir(user)
+        .filter(|d| d != "/")
+        .unwrap_or_else(|| format!("/home/{user}"));
+    h.ensure_dir("deploy", &home, Some(0o750), Some(("root", group)))?;
+    let ssh_dir = format!("{home}/.ssh");
+    h.ensure_dir("deploy", &ssh_dir, Some(0o750), Some(("root", group)))?;
+
+    let mut authorized_keys = String::new();
+    for k in &spec.deploy.keys {
+        authorized_keys.push_str(&format!(
+            "restrict,command=\"/usr/local/bin/skatelet gateway-client --id {}\" {}\n",
+            k.id, k.public_key
+        ));
+    }
+    h.ensure_file(
+        "deploy",
+        &format!("{ssh_dir}/authorized_keys"),
+        authorized_keys.as_bytes(),
+        0o640,
+        ("root", group),
+    )?;
+    Ok(())
+}
+
+fn units(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let mut reload = false;
+    for unit in &spec.units {
+        if let Some(content) = &unit.content
+            && h.ensure_file(
+                "units",
+                &format!("/etc/systemd/system/{}", unit.name),
+                content.as_bytes(),
+                0o644,
+                ROOT,
+            )?
+        {
+            reload = true;
+            h.needs_restart(&unit.name, Restart::Required);
+        }
+    }
+    if reload {
+        h.change("units", "systemctl daemon-reload", |h| {
+            h.run("systemctl", &["daemon-reload"])
+        })?;
+    }
+
+    for unit in &spec.units {
+        let name = unit.name.as_str();
+        if unit.enable {
+            if h.query("systemctl", &["is-enabled", name]).as_deref() == Some("enabled") {
+                h.unchanged("units", format!("{name} enabled"));
+            } else {
+                h.change("units", format!("enable {name}"), |h| {
+                    h.run("systemctl", &["enable", name])
+                })?;
+            }
+        }
+        let restart = h.take_restart(name);
+        if unit.start {
+            if h.query("systemctl", &["is-active", name]).as_deref() != Some("active") {
+                h.change("units", format!("start {name}"), |h| {
+                    h.run("systemctl", &["start", name])
+                })?;
+            } else if restart.is_some() {
+                h.change("units", format!("restart {name}"), |h| {
+                    h.run("systemctl", &["restart", name])
+                })?;
+            } else {
+                h.unchanged("units", format!("{name} active"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restarts(h: &mut Host) -> anyhow::Result<()> {
+    for (unit, how) in h.take_restarts() {
+        let detail = format!("restart {unit}");
+        match how {
+            Restart::Required => h.change("restart", detail, |h| {
+                h.run("systemctl", &["restart", &unit])
+            })?,
+            Restart::BestEffort => h.change_best_effort("restart", detail, |h| {
+                h.run("systemctl", &["restart", &unit])
+            }),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn userns_range_allocated_above_existing_ranges() {
+        // Ubuntu default user plus a lima user
+        let existing = "ubuntu:100000:65536\nlima:165536:65536\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:231072:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_allocated_above_out_of_order_ranges() {
+        let existing = "# comment\n\nlima:524288:65536\nubuntu:100000:65536\nbad line\nx:y:z\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:589824:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_on_empty_file_starts_at_100000() {
+        assert_eq!(
+            userns_range_entry("", "containers", 1_000_000),
+            Some("containers:100000:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn userns_range_existing_sufficient_range_kept() {
+        let existing = "ubuntu:100000:65536\ncontainers:200000:1000000\n";
+        assert_eq!(userns_range_entry(existing, "containers", 1_000_000), None);
+        // a larger range is also fine
+        let existing = "containers:200000:2000000\n";
+        assert_eq!(userns_range_entry(existing, "containers", 1_000_000), None);
+    }
+
+    #[test]
+    fn userns_range_too_small_existing_range_extended() {
+        let existing = "ubuntu:100000:65536\ncontainers:165536:65536\n";
+        assert_eq!(
+            userns_range_entry(existing, "containers", 1_000_000),
+            Some("containers:231072:1000000".to_string())
+        );
+    }
+
+    #[test]
+    fn registries_edit_prepends_search_and_sets_short_name_mode() {
+        let current =
+            "# comment\n#short-name-mode = \"enforcing\"\n[[registry]]\nlocation = \"x\"\n";
+        let out = edit_registries(current, &["docker.io".into()], Some("permissive"));
+        assert_eq!(
+            out,
+            "unqualified-search-registries = [\"docker.io\"]\n# comment\nshort-name-mode=\"permissive\"\n[[registry]]\nlocation = \"x\"\n"
+        );
+        // idempotent
+        assert_eq!(
+            edit_registries(&out, &["docker.io".into()], Some("permissive")),
+            out
+        );
+        // an existing search setting is kept
+        let current = "unqualified-search-registries = [\"quay.io\"]\n";
+        assert_eq!(
+            edit_registries(current, &["docker.io".into()], None),
+            current
+        );
+    }
+}

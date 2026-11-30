@@ -8,7 +8,7 @@ use anyhow::anyhow;
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::{Namespace, Pod, PodTemplateSpec, Secret, Service};
+use k8s_openapi::api::core::v1::{Namespace, Pod, PodSpec, PodTemplateSpec, Secret, Service};
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::{Deserialize, Serialize};
@@ -131,73 +131,13 @@ impl SupportedResources {
 
     pub async fn pre_remove_hook(
         &self,
-        node: &NodeState,
-        conns: &NodeClients,
+        _node: &NodeState,
+        _conns: &NodeClients,
     ) -> Result<(), Box<dyn Error>> {
         match self {
-            SupportedResources::Pod(pod) => {
-                let mut errs = vec![];
-                // remove the pod ip from dns on deployed node
-                let ips: Vec<_> = match conns
-                    .find(&node.node_name)
-                    .unwrap()
-                    .execute(
-                        &format!(
-                            "sudo skatelet dns remove --pod-id {}",
-                            &pod.metadata.name.clone().unwrap()
-                        ),
-                        false,
-                    )
-                    .await
-                {
-                    Ok(ips) => {
-                        let ips: Vec<_> = ips.lines().map(|l| l.to_string()).collect();
-                        ips
-                    }
-                    Err(e) => {
-                        errs.push(e);
-                        vec![]
-                    }
-                };
-
-                let labels = pod.metadata.labels.as_ref().ok_or("no labels")?;
-
-                let name = metadata_name(pod);
-                let deployment = labels.get(&SkateLabels::Deployment.to_string());
-                if deployment.is_none() {
-                    return Ok(());
-                }
-                let deployment = deployment.unwrap().clone();
-                let fq_deployment_name = NamespacedName {
-                    name: deployment,
-                    namespace: name.namespace,
-                };
-
-                let cmd = format!(
-                    r#"sudo skatelet ipvs disable-ip {} {} && sudo $(systemctl cat skate-ipvsmon-{}.service|grep ExecStart|sed 's/ExecStart=//')"#,
-                    &fq_deployment_name,
-                    ips.join(" "),
-                    &fq_deployment_name
-                );
-                let res = conns.execute(&cmd).await;
-                res.into_iter().for_each(|(_node, result)| {
-                    if result.is_err() {
-                        let err = result.err().unwrap();
-                        errs.push(err);
-                    }
-                });
-
-                if !errs.is_empty() {
-                    return Err(anyhow!(
-                        errs.iter()
-                            .map(|e| e.to_string())
-                            .collect::<Vec<String>>()
-                            .join(". ")
-                    )
-                    .context("failed to run pre-remove hook")
-                    .into());
-                }
-
+            SupportedResources::Pod(_pod) => {
+                // Pod cleanup is performed by the node's delete handler, where the
+                // DNS and IPVS state live.
                 Ok(())
             }
             _ => Ok(()),
@@ -250,58 +190,50 @@ impl SupportedResources {
             SupportedResources::Namespace(_) => false,
         }
     }
+    /// Rewrites every Secret reference in `spec` from `<name>` to `<name>.<ns>`, the name
+    /// skate stores the Secret under on each node, so that a pod can only reach Secrets of
+    /// its own namespace. Covers env `secretKeyRef` and `envFrom` `secretRef` in containers
+    /// and initContainers, and `secret` volumes. Skatelet's admission rejects any reference
+    /// that isn't of this form.
+    ///
+    /// Not idempotent: `fixup` runs exactly once per resource, in `skate apply`.
+    fn fixup_pod_spec(spec: &mut PodSpec, ns: &str) {
+        let qualify = |name: &mut String| *name = format!("{}.{}", name, ns);
+
+        let containers = spec
+            .containers
+            .iter_mut()
+            .chain(spec.init_containers.iter_mut().flatten());
+        for container in containers {
+            for e in container.env.iter_mut().flatten() {
+                if let Some(key_ref) = e
+                    .value_from
+                    .as_mut()
+                    .and_then(|v| v.secret_key_ref.as_mut())
+                {
+                    qualify(&mut key_ref.name);
+                }
+            }
+            for e in container.env_from.iter_mut().flatten() {
+                if let Some(secret_ref) = e.secret_ref.as_mut() {
+                    qualify(&mut secret_ref.name);
+                }
+            }
+        }
+        for volume in spec.volumes.iter_mut().flatten() {
+            if let Some(name) = volume.secret.as_mut().and_then(|s| s.secret_name.as_mut()) {
+                qualify(name);
+            }
+        }
+    }
+
     fn fixup_pod_template(
-        template: PodTemplateSpec,
+        mut template: PodTemplateSpec,
         ns: &str,
     ) -> Result<PodTemplateSpec, Box<dyn Error>> {
-        let mut template = template.clone();
-        template.spec = match template.spec {
-            Some(ref mut spec) => {
-                // first do env-var secrets
-                spec.containers = spec
-                    .containers
-                    .clone()
-                    .into_iter()
-                    .map(|mut container| {
-                        container.env = container.env.map(|env_list| {
-                            env_list
-                                .into_iter()
-                                .map(|mut e| {
-                                    if let Some(value) = e.value_from.as_mut() {
-                                        if let Some(key_ref) = value.secret_key_ref.as_mut() {
-                                            // the secret names have to be suffixed with .<namespace> in order for them not to be available across namespace
-                                            key_ref.name = format!("{}.{}", &key_ref.name, &ns);
-                                        }
-                                    };
-                                    e
-                                })
-                                .collect()
-                        });
-                        container
-                    })
-                    .collect();
-                // now do volume secrets
-                spec.volumes = spec.volumes.clone().map(|volumes| {
-                    volumes
-                        .into_iter()
-                        .map(|mut volume| {
-                            volume.secret = volume.secret.clone().map(|mut secret| {
-                                secret.secret_name = secret
-                                    .secret_name
-                                    .clone()
-                                    .map(|secret_name| format!("{}.{}", secret_name, ns));
-                                secret
-                            });
-                            volume
-                        })
-                        .collect()
-                });
-
-                Some(spec.clone())
-            }
-            None => None,
-        };
-
+        if let Some(spec) = template.spec.as_mut() {
+            Self::fixup_pod_spec(spec, ns);
+        }
         Ok(template)
     }
 
@@ -417,7 +349,10 @@ impl SupportedResources {
                 p.metadata = Self::fixup_metadata(p.metadata.clone(), None)?;
                 // set name to be name.namespace
                 p.metadata.name = Some(format!("{}", metadata_name(p)));
-                // go through
+                let ns = metadata_name(p).namespace;
+                if let Some(spec) = p.spec.as_mut() {
+                    Self::fixup_pod_spec(spec, &ns);
+                }
                 resource
             }
             SupportedResources::Deployment(ref mut d) => {
@@ -471,7 +406,7 @@ impl SupportedResources {
                 ds.spec = match ds.spec.clone() {
                     Some(mut spec) => {
                         spec.template.metadata = {
-                            let mut meta = spec.template.metadata.clone().unwrap();
+                            let mut meta = spec.template.metadata.clone().unwrap_or_default();
                             // forward the namespace
                             meta.namespace = ds.metadata.namespace.clone();
                             if meta.name.clone().unwrap_or_default().is_empty() {
@@ -512,5 +447,152 @@ impl SupportedResources {
             }
         };
         Ok(resource)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every Secret reference form skate rewrites, as a pod spec indented by `n` spaces.
+    fn secret_refs_spec(n: usize) -> String {
+        let spec = r#"containers:
+- name: app
+  image: busybox
+  env:
+  - name: PLAIN
+    value: x
+  - name: FROM_SECRET
+    valueFrom:
+      secretKeyRef: {name: db, key: password}
+  envFrom:
+  - secretRef: {name: app-env}
+  - configMapRef: {name: config}
+initContainers:
+- name: init
+  image: busybox
+  env:
+  - name: INIT_SECRET
+    valueFrom:
+      secretKeyRef: {name: init-db, key: password}
+  envFrom:
+  - secretRef: {name: init-env}
+volumes:
+- name: certs
+  secret: {secretName: tls}
+- name: scratch
+  emptyDir: {}
+"#;
+        spec.lines()
+            .map(|l| format!("{}{}\n", " ".repeat(n), l))
+            .collect()
+    }
+
+    fn fixed_up(yaml: &str) -> SupportedResources {
+        let v: Value = serde_yaml::from_str(yaml).unwrap();
+        SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+    }
+
+    fn assert_refs_qualified(spec: &PodSpec) {
+        let c = &spec.containers[0];
+        let env = c.env.as_ref().unwrap();
+        assert_eq!(env[0].value.as_deref(), Some("x"));
+        let key_ref = |e: &k8s_openapi::api::core::v1::EnvVar| {
+            e.value_from
+                .as_ref()
+                .unwrap()
+                .secret_key_ref
+                .as_ref()
+                .unwrap()
+                .name
+                .clone()
+        };
+        assert_eq!(key_ref(&env[1]), "db.web");
+        let env_from = c.env_from.as_ref().unwrap();
+        assert_eq!(env_from[0].secret_ref.as_ref().unwrap().name, "app-env.web");
+        // configmaps aren't rewritten
+        assert_eq!(env_from[1].config_map_ref.as_ref().unwrap().name, "config");
+
+        let init = &spec.init_containers.as_ref().unwrap()[0];
+        assert_eq!(key_ref(&init.env.as_ref().unwrap()[0]), "init-db.web");
+        assert_eq!(
+            init.env_from.as_ref().unwrap()[0]
+                .secret_ref
+                .as_ref()
+                .unwrap()
+                .name,
+            "init-env.web"
+        );
+
+        let volumes = spec.volumes.as_ref().unwrap();
+        assert_eq!(
+            volumes[0].secret.as_ref().unwrap().secret_name.as_deref(),
+            Some("tls.web")
+        );
+        assert!(volumes[1].secret.is_none());
+    }
+
+    #[test]
+    fn fixup_qualifies_secret_refs_in_bare_pod() {
+        let r = fixed_up(&format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: app, namespace: web}}\nspec:\n{}",
+            secret_refs_spec(2)
+        ));
+        let SupportedResources::Pod(p) = r else {
+            panic!("expected a pod")
+        };
+        assert_refs_qualified(p.spec.as_ref().unwrap());
+    }
+
+    #[test]
+    fn fixup_qualifies_secret_refs_in_deployment_template() {
+        let r = fixed_up(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: app, namespace: web}}\nspec:\n  selector: {{}}\n  template:\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        let SupportedResources::Deployment(d) = r else {
+            panic!("expected a deployment")
+        };
+        assert_refs_qualified(d.spec.unwrap().template.spec.as_ref().unwrap());
+    }
+
+    #[test]
+    fn fixup_qualifies_secret_refs_in_daemonset_template() {
+        let r = fixed_up(&format!(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: app, namespace: web}}\nspec:\n  selector: {{}}\n  template:\n    metadata: {{}}\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        let SupportedResources::DaemonSet(d) = r else {
+            panic!("expected a daemonset")
+        };
+        assert_refs_qualified(d.spec.unwrap().template.spec.as_ref().unwrap());
+    }
+
+    #[test]
+    fn fixup_accepts_daemonset_template_without_metadata() {
+        // Regression: a DaemonSet whose pod template had no `metadata` panicked in fixup
+        // (Deployments and Jobs already default it).
+        let r = fixed_up(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: app, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - name: app\n        image: busybox\n",
+        );
+        let SupportedResources::DaemonSet(d) = r else {
+            panic!("expected a daemonset")
+        };
+        let meta = d.spec.unwrap().template.metadata.unwrap();
+        assert_eq!(meta.name.as_deref(), Some("app"));
+        assert_eq!(meta.namespace.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn fixup_qualifies_secret_refs_in_cronjob_template() {
+        let r = fixed_up(&format!(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: app, namespace: web}}\nspec:\n  schedule: \"* * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n{}",
+            secret_refs_spec(10)
+        ));
+        let SupportedResources::CronJob(c) = r else {
+            panic!("expected a cronjob")
+        };
+        let template = c.spec.unwrap().job_template.spec.unwrap().template;
+        assert_refs_qualified(template.spec.as_ref().unwrap());
     }
 }

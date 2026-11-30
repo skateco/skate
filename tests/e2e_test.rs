@@ -30,6 +30,37 @@ impl Display for SkateError {
     }
 }
 
+/// The skate context to test, from `SKATE_E2E_CONTEXT` (default `sind`).
+fn e2e_context() -> String {
+    env::var("SKATE_E2E_CONTEXT").unwrap_or_else(|_| "sind".to_string())
+}
+
+/// The cluster's node names, from comma-separated `SKATE_E2E_NODES` (default the sind
+/// nodes).
+fn e2e_nodes() -> Vec<String> {
+    env::var("SKATE_E2E_NODES")
+        .unwrap_or_else(|_| "sind-node-1,sind-node-2".to_string())
+        .split(',')
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// The arguments for one skate invocation. `SKATE_E2E_CONFIG`, if set, is passed as
+/// `--skateconfig`, before any `--` so it isn't part of a node-shell command.
+fn skate_args(command: &str, args: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = [&[command], args]
+        .concat()
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    if let Ok(config) = env::var("SKATE_E2E_CONFIG") {
+        let at = all.iter().position(|a| a == "--").unwrap_or(all.len());
+        all.splice(at..at, ["--skateconfig".to_string(), config]);
+    }
+    all
+}
+
 pub async fn retry<F, Fu, R>(attempts: u8, delay: u64, f: F) -> Result<R, anyhow::Error>
 where
     F: Fn() -> Fu,
@@ -59,8 +90,9 @@ where
     F: Fn(String) -> Fu,
     Fu: Future<Output = Result<R, anyhow::Error>>,
 {
-    let fut: FuturesUnordered<_> = ["sind-node-1", "sind-node-2"]
-        .into_iter()
+    let nodes = e2e_nodes();
+    let fut: FuturesUnordered<_> = nodes
+        .iter()
         .map(|node| async {
             for n in 0..attempts {
                 if n >= 1 {
@@ -101,7 +133,7 @@ async fn skate(command: &str, args: &[&str]) -> Result<(String, String), SkateEr
         [&["skate", command], args].concat().join(" ").green()
     );
     let output = Command::new("./target/debug/skate")
-        .args([&[command], args].concat())
+        .args(skate_args(command, args))
         .output()
         .await
         .map_err(|e| SkateError {
@@ -124,7 +156,7 @@ async fn skate(command: &str, args: &[&str]) -> Result<(String, String), SkateEr
 
 async fn skate_stdout(command: &str, args: &[&str]) -> Result<(), SkateError> {
     let mut child = Command::new("./target/debug/skate")
-        .args([&[command], args].concat())
+        .args(skate_args(command, args))
         .stdout(stdout())
         .stderr(stderr())
         .spawn()
@@ -153,7 +185,7 @@ async fn e2e_test() {
         return;
     }
 
-    skate_stdout("config", &["use-context", "sind"])
+    skate_stdout("config", &["use-context", &e2e_context()])
         .await
         .expect("failed to set context");
 
@@ -165,6 +197,7 @@ async fn e2e_test() {
     test_cronjob().await.expect("failed to test cronjob");
     test_secret().await.expect("failed to test secret");
     test_ingress().await.expect("failed to test ingresses");
+    test_userns().await.expect("failed to test user namespaces");
     test_delete_namespace()
         .await
         .expect("failed to delete namspace");
@@ -182,14 +215,18 @@ async fn test_cluster_creation() -> Result<(), anyhow::Error> {
 
     let state: Value = serde_json::from_str(&stdout)?;
 
-    assert_eq!(state["nodes"].as_array().unwrap().len(), 2);
-    let node1 = state["nodes"][0].clone();
-    let node2 = state["nodes"][1].clone();
-
-    assert_eq!(node1["node_name"], "sind-node-1");
-    assert_eq!(node1["status"], "Healthy");
-    assert_eq!(node2["node_name"], "sind-node-2");
-    assert_eq!(node2["status"], "Healthy");
+    let nodes = state["nodes"].as_array().unwrap();
+    let mut names: Vec<_> = nodes
+        .iter()
+        .map(|n| n["node_name"].as_str().unwrap_or_default().to_string())
+        .collect();
+    names.sort();
+    let mut expected = e2e_nodes();
+    expected.sort();
+    assert_eq!(names, expected);
+    for node in nodes {
+        assert_eq!(node["status"], "Healthy", "{}", node["node_name"]);
+    }
 
     Ok(())
 }
@@ -197,7 +234,17 @@ async fn test_cluster_creation() -> Result<(), anyhow::Error> {
 async fn curl_for_content(node: String, url: String, content: String) -> Result<(), anyhow::Error> {
     let (stdout, _stderr) = skate(
         "node-shell",
-        &[&node, "--", "curl", "--fail", "--silent", &url],
+        // bounded, so an unreachable backend fails this attempt instead of hanging the suite
+        &[
+            &node,
+            "--",
+            "curl",
+            "--fail",
+            "--silent",
+            "--max-time",
+            "5",
+            &url,
+        ],
     )
     .await?;
     if !stdout.contains(&content) {
@@ -364,43 +411,63 @@ async fn test_service() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Counts the real servers of virtual service `vs_host:vs_port` in `/proc/net/ip_vs`,
+/// which lists addresses and ports in hex.
+fn count_lvs_realservers(ip_vs: &str, vs_host: &str, vs_port: u16) -> Result<usize, anyhow::Error> {
+    let ip: std::net::Ipv4Addr = vs_host.parse()?;
+    let service = format!("{:08X}:{:04X}", u32::from(ip), vs_port);
+    let mut lines = ip_vs.lines().skip_while(|l| {
+        !(l.starts_with("TCP") && l.split_whitespace().nth(1) == Some(service.as_str()))
+    });
+    lines
+        .next()
+        .ok_or_else(|| anyhow!("no virtual service {} in {}", service, ip_vs))?;
+    Ok(lines
+        .take_while(|l| l.trim_start().starts_with("->"))
+        .count())
+}
+
 async fn ensure_lvs_realservers(
     vs_host: String,
     vs_port: u16,
     assert_realservers: usize,
 ) -> Result<(), anyhow::Error> {
+    // /proc/net/ip_vs is world-readable, so this needs no sudo (`ipvsadm -L` does)
     let (stdout, _stderr) = skate(
         "node-shell",
-        &[
-            "sind-node-1",
-            "--",
-            "sudo",
-            "ipvsadm",
-            "-L",
-            "-n",
-            "-t",
-            &format!("{}:{}", vs_host, vs_port),
-        ],
+        &[&e2e_nodes()[0], "--", "cat", "/proc/net/ip_vs"],
     )
     .await
-    .map_err(|e| anyhow!(e).context("ipvsadm command failed"))?;
+    .map_err(|e| anyhow!(e).context("reading /proc/net/ip_vs failed"))?;
 
-    let lines = stdout.trim().lines().collect::<Vec<_>>();
+    let realservers = count_lvs_realservers(&stdout, &vs_host, vs_port)?;
 
-    let realservers = lines.iter().skip(3);
-
-    let realservers = realservers.collect::<Vec<_>>();
-
-    if realservers.len() != assert_realservers {
+    if realservers != assert_realservers {
         return Err(anyhow!(
-            "expected {} realservers, got {}: {:?}",
+            "expected {} realservers, got {}: {}",
             assert_realservers,
-            realservers.len(),
             realservers,
+            stdout,
         ));
     }
 
     Ok(())
+}
+
+#[test]
+fn counts_lvs_realservers() {
+    let ip_vs = "IP Virtual Server version 1.2.1 (size=4096)
+Prot LocalAddress:Port Scheduler Flags
+  -> RemoteAddress:Port Forward Weight ActiveConn InActConn
+TCP  0A2A0001:0050 rr
+  -> 14010002:0050      Masq    1      0          0
+  -> 14020003:0050      Masq    1      0          0
+TCP  0A2A0002:0050 rr
+  -> 14010004:0050      Masq    1      0          0
+";
+    assert_eq!(count_lvs_realservers(ip_vs, "10.42.0.1", 80).unwrap(), 2);
+    assert_eq!(count_lvs_realservers(ip_vs, "10.42.0.2", 80).unwrap(), 1);
+    assert!(count_lvs_realservers(ip_vs, "10.42.0.3", 80).is_err());
 }
 
 async fn test_cronjob() -> Result<(), anyhow::Error> {
@@ -509,6 +576,66 @@ async fn test_ingress() -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+/// Parses the `uid=` and `uid_map=` lines the test-userns pod writes. Returns the
+/// container UID and the host UID container UID 0 maps to.
+fn parse_userns_output(logs: &str) -> Result<(u32, u64), anyhow::Error> {
+    let field = |key: &str| {
+        logs.lines()
+            .find_map(|l| l.split_once(key).map(|(_, v)| v.trim().to_string()))
+            .ok_or_else(|| anyhow!("no {} line in logs: {}", key, logs))
+    };
+    let uid = field("uid=")?.parse::<u32>()?;
+    let map = field("uid_map=")?;
+    let map: Vec<u64> = map
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    match map.as_slice() {
+        [0, outside, _] => Ok((uid, *outside)),
+        _ => Err(anyhow!("unexpected uid_map {:?}", map)),
+    }
+}
+
+async fn test_userns() -> Result<(), anyhow::Error> {
+    let root = env::var("CARGO_MANIFEST_DIR")?;
+
+    skate_stdout(
+        "apply",
+        &["-f", &format!("{root}/tests/manifests/test-userns.yaml")],
+    )
+    .await?;
+
+    let (uid, host_uid) = retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-userns", "daemonset/userns"]).await?;
+        println!("{}", stdout);
+        parse_userns_output(&stdout)
+    })
+    .await?;
+
+    // root inside the container...
+    assert_eq!(uid, 0);
+    // ...is an unprivileged host UID, above the regular user range (not the identity
+    // map `0 0 4294967295` of the host user namespace)
+    assert_ne!(host_uid, 0);
+    assert!(
+        host_uid >= 65536,
+        "container root maps to host UID {}",
+        host_uid
+    );
+
+    skate_stdout("delete", &["namespace", "test-userns"]).await?;
+    Ok(())
+}
+
+#[test]
+fn parses_userns_output() {
+    let logs = "2026-11-30T10:00:00Z userns-id uid=0\n2026-11-30T10:00:00Z userns-id uid_map=0 231072 1024\n";
+    assert_eq!(parse_userns_output(logs).unwrap(), (0, 231072));
+    let host = "uid=0\nuid_map=0 0 4294967295\n";
+    assert_eq!(parse_userns_output(host).unwrap(), (0, 0));
+    assert!(parse_userns_output("uid=0\n").is_err());
 }
 
 async fn test_delete_namespace() -> Result<(), anyhow::Error> {

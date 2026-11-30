@@ -1,0 +1,27 @@
+# Lima node template for clusterplz (DRIVER=lima). clusterplz renders the
+# __PLACEHOLDERS__ and starts one VM per node from the rendered copy.
+base: __BASE__
+vmType: vz
+cpus: 2
+memory: 2GiB
+disk: 20GiB
+mounts: []
+# Lima's default containerd/nerdctl install isn't wanted on skate nodes (they use podman).
+containerd:
+  system: false
+  user: false
+networks:
+  - vzNAT: true
+  - lima: user-v2
+provision:
+  - mode: system
+    script: |
+      set -eu
+      useradd --create-home --shell /bin/bash skateadmin 2>/dev/null || true
+      printf '%s:%s\n' skateadmin "$(printf '%s' '__SKATEADMIN_PASSWORD_BASE64__' | base64 -d)" | chpasswd
+      printf '%s\n' 'skateadmin ALL=(ALL) ALL' > /etc/sudoers.d/skateadmin
+      chmod 0440 /etc/sudoers.d/skateadmin
+      install -d -m 0700 -o skateadmin -g skateadmin /home/skateadmin/.ssh
+      printf '%s' '__SSH_PUBLIC_KEY_BASE64__' | base64 -d > /home/skateadmin/.ssh/authorized_keys
+      chown skateadmin:skateadmin /home/skateadmin/.ssh/authorized_keys
+      chmod 0600 /home/skateadmin/.ssh/authorized_keys

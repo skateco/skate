@@ -1,0 +1,23 @@
+---
+# A pod with no host privileges. It runs under --userns=auto, so container root
+# must map to an unprivileged host UID.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: userns
+  namespace: test-userns
+spec:
+  selector: {}
+  template:
+    spec:
+      containers:
+        - name: id
+          image: busybox:1.28
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              echo "uid=$(id -u)";
+              while read inside outside count; do echo "uid_map=$inside $outside $count"; done < /proc/self/uid_map;
+              sleep 3600

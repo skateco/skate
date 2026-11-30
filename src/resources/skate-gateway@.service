@@ -1,0 +1,17 @@
+[Unit]
+Description=Skate deploy gateway connection
+
+[Service]
+ExecStart=/usr/local/bin/skatelet gateway
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+Group=root
+# Deliberately NOT sandboxed (no ProtectSystem, PrivateTmp, ProtectHome,
+# NoNewPrivileges, RestrictSUIDSGID, ...). The gateway starts containers via
+# `podman kube play`, and conmon and the containers inherit this unit's mount
+# namespace and no_new_privs: they would see a read-only host, a private /tmp,
+# and lose setuid. Isolation comes from the socket permissions
+# (root:skate-deploy 0660), the SO_PEERCRED check, the gateway's operation
+# allowlist and default-deny admission. See design D3.

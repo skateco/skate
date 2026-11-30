@@ -100,7 +100,8 @@ impl<D: ClusterDeps> Cluster<D> {
 
         scheduler
             .schedule(all_conns, &mut filtered_state, all_manifests, dry_run)
-            .await?;
+            .await?
+            .check()?;
 
         Ok(())
     }

@@ -13,8 +13,13 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::error::Error;
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+
+/// Service VIP range advertised by keepalived and used by IPVS.
+pub const SERVICE_VIP_CIDR: &str = "10.30.0.0/16";
+const SERVICE_VIP_START: &str = "10.30.0.1";
 
 pub struct ServiceController {
     db: SqlitePool,
@@ -67,19 +72,9 @@ impl ServiceController {
         upsert_resource(&self.db, &object).await?;
 
         // install systemd service and timer
-        let mut handlebars = template::new();
-        ////////////////////////////////////////////////////
-        // template cron-pod.service to /var/lib/state/store/cronjob/<name>/systemd.service
-        ////////////////////////////////////////////////////
-
-        handlebars
-            .register_template_string("unit", include_str!("../resources/skate-ipvsmon.service"))
-            .map_err(|e| anyhow!(e).context("failed to load service template file"))?;
-
-        // cidr is 10.30.0.0/16
         // we just keep incrementing
         // reserve 10.30.0.1 for the empty lvs we have in the root keepalived conf to make it start
-        let service_subnet_start = "10.30.0.1";
+        let service_subnet_start = SERVICE_VIP_START;
 
         let lock_path = format!("{}/keepalived/service-ips.lock", self.skate_var_path);
         let ips_path = format!("{}/keepalived/service-ips", self.skate_var_path);
@@ -120,37 +115,28 @@ impl ServiceController {
             }),
         )?;
 
-        let json = json!({
-            "svc_name":name.to_string(),
-            "ip": ip,
-        });
+        let unit = render_ipvsmon_unit(&name.to_string(), &ip)?;
+        let timer = render_ipvsmon_timer(&name.to_string())?;
 
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(format!(
                 "{}/skate-ipvsmon-{}.service",
                 self.systemd_unit_path, &name
-            ))?;
+            ))?
+            .write_all(unit.as_bytes())?;
 
-        handlebars.render_to_write("unit", &json, file)?;
-
-        handlebars
-            .register_template_string("timer", include_str!("../resources/skate-ipvsmon.timer"))
-            .map_err(|e| anyhow!(e).context("failed to load timer template file"))?;
-        let json: Value = json!({
-            "svc_name":name.to_string(),
-        });
-        let file = fs::OpenOptions::new()
+        fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(format!(
                 "{}/skate-ipvsmon-{}.timer",
                 self.systemd_unit_path, &name
-            ))?;
-        handlebars.render_to_write("timer", &json, file)?;
+            ))?
+            .write_all(timer.as_bytes())?;
         let unit_name = format!("skate-ipvsmon-{}", &name);
 
         self.execer.exec("systemctl", &["daemon-reload"], None)?;
@@ -258,5 +244,72 @@ impl ServiceController {
         .await?;
 
         Ok(())
+    }
+}
+
+fn render_ipvsmon_unit(svc_name: &str, ip: &str) -> Result<String, Box<dyn Error>> {
+    let mut handlebars = template::new_systemd();
+    handlebars
+        .register_template_string("unit", include_str!("../resources/skate-ipvsmon.service"))
+        .map_err(|e| anyhow!(e).context("failed to load service template file"))?;
+    let json = json!({
+        "svc_name": svc_name,
+        "ip": ip,
+    });
+    Ok(handlebars.render("unit", &json)?)
+}
+
+fn render_ipvsmon_timer(svc_name: &str) -> Result<String, Box<dyn Error>> {
+    let mut handlebars = template::new_systemd();
+    handlebars
+        .register_template_string("timer", include_str!("../resources/skate-ipvsmon.timer"))
+        .map_err(|e| anyhow!(e).context("failed to load timer template file"))?;
+    let json: Value = json!({
+        "svc_name": svc_name,
+    });
+    Ok(handlebars.render("timer", &json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::unit_file::assert_no_injected_directives;
+
+    const HOSTILE: &str = "x\nExecStartPre=/bin/sh -c 'id' %n $HOME ; rm -rf /\\";
+
+    #[test]
+    fn ipvsmon_unit_renders_plain_values() {
+        let out = render_ipvsmon_unit("web.default", "10.30.0.2").unwrap();
+        assert!(
+            out.contains("ExecStart=/usr/local/bin/skatelet ipvs sync web.default 10.30.0.2\n"),
+            "{}",
+            out
+        );
+        assert!(!out.contains("--out"), "{}", out);
+        let out = render_ipvsmon_timer("web.default").unwrap();
+        assert!(
+            out.contains("Unit=skate-ipvsmon-web.default.service\n"),
+            "{}",
+            out
+        );
+    }
+
+    #[test]
+    fn ipvsmon_unit_hostile_values_inject_nothing() {
+        let out = render_ipvsmon_unit(HOSTILE, HOSTILE).unwrap();
+        assert_no_injected_directives(&out, include_str!("../resources/skate-ipvsmon.service"));
+        // specifiers, env vars, quotes and command separators are escaped
+        assert!(out.contains(" %%n "), "{}", out);
+        assert!(!out.contains(" %n "), "{}", out);
+        assert!(out.contains(" $$HOME "), "{}", out);
+        assert!(out.contains(r"-c \'id\'"), "{}", out);
+        assert!(out.contains(r" \; "), "{}", out);
+        assert!(!out.contains(" ; "), "{}", out);
+    }
+
+    #[test]
+    fn ipvsmon_timer_hostile_values_inject_nothing() {
+        let out = render_ipvsmon_timer(HOSTILE).unwrap();
+        assert_no_injected_directives(&out, include_str!("../resources/skate-ipvsmon.timer"));
     }
 }

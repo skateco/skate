@@ -1,4 +1,5 @@
 use crate::errors::SkateError;
+use crate::skatelet::admin::{AdminArgs, admin};
 use crate::skatelet::apply;
 use crate::skatelet::apply::{ApplyArgs, ApplyDeps};
 use crate::skatelet::cordon::{CordonArgs, UncordonArgs, cordon, uncordon};
@@ -6,6 +7,8 @@ use crate::skatelet::create::{CreateArgs, CreateDeps, create};
 use crate::skatelet::delete::{DeleteArgs, DeleteDeps, Deleter};
 use crate::skatelet::deps::SkateletDeps;
 use crate::skatelet::dns::{Dns, DnsArgs, DnsDeps};
+use crate::skatelet::gateway::{GatewayDeps, gateway_stdio};
+use crate::skatelet::gateway_client::gateway_client;
 use crate::skatelet::ipvs::{IPVS, IPVSDeps, IpvsArgs};
 use crate::skatelet::oci::{OciArgs, oci};
 use crate::skatelet::peers::{Peers, PeersArgs, PeersDeps};
@@ -14,6 +17,7 @@ use crate::skatelet::system::{SystemArgs, SystemDeps, system};
 use crate::skatelet::template::{TemplateArgs, template};
 use crate::util;
 use anyhow::anyhow;
+use clap::Args;
 use clap::{Parser, Subcommand};
 use log::{LevelFilter, error};
 use sqlx::SqlitePool;
@@ -41,6 +45,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand, IntoStaticStr)]
 enum Commands {
+    #[command(about = "Serve one deploy request in the framed protocol on stdin/stdout")]
+    Gateway,
+    #[command(about = "Relay a deploy session to the gateway, binding the deployer id")]
+    GatewayClient(GatewayClientArgs),
     Apply(ApplyArgs),
     System(SystemArgs),
     Delete(DeleteArgs),
@@ -53,6 +61,17 @@ enum Commands {
     Uncordon(UncordonArgs),
     Routes(RoutesArgs),
     Peers(PeersArgs),
+    #[command(about = "Node administration (runs as root through the admin path)")]
+    Admin(AdminArgs),
+}
+
+#[derive(Debug, Args)]
+struct GatewayClientArgs {
+    #[arg(
+        long,
+        long_help = "Deployer id bound to the SSH key; replaces the id in the client's hello."
+    )]
+    id: String,
 }
 
 pub fn log_panic(info: &PanicHookInfo) {
@@ -94,9 +113,21 @@ impl DnsDeps for SkateletDeps {}
 impl IPVSDeps for SkateletDeps {}
 impl RoutesDeps for SkateletDeps {}
 impl PeersDeps for SkateletDeps {}
+impl GatewayDeps for SkateletDeps {}
 
 pub async fn skatelet() -> Result<(), SkateError> {
     let args = Cli::parse();
+
+    // The relay runs as the deploy user: no database, no logger, no privileged setup.
+    if let Commands::GatewayClient(args) = &args.command {
+        return gateway_client(&args.id).map_err(Into::into);
+    }
+    // Setup creates the skate directories and the database itself, and runs before
+    // rsyslog is configured, so it skips the shared database and logger setup.
+    let args = match args.command {
+        Commands::Admin(args) => return admin(args).await.map_err(Into::into),
+        command => Cli { command },
+    };
 
     let db_path =
         env::var("SKATELET_DB_PATH").unwrap_or_else(|_| "/var/lib/skate/db.sqlite".to_string());
@@ -127,6 +158,8 @@ pub async fn skatelet() -> Result<(), SkateError> {
     let deps = SkateletDeps { db };
 
     let result = match args.command {
+        Commands::Gateway => gateway_stdio(deps).await.map_err(Into::into),
+        Commands::GatewayClient(_) | Commands::Admin(_) => unreachable!("handled before setup"),
         Commands::Apply(args) => apply::apply(deps, args).await,
         Commands::System(args) => system(deps, args).await,
         Commands::Delete(args) => {

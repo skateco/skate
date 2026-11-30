@@ -8,7 +8,8 @@ mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
 
-use crate::node_client::NodeClients;
+use crate::admin_session::{AdminSession, ClusterAdmin};
+use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
@@ -28,10 +29,44 @@ use k8s_openapi::api::networking::v1::Ingress;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct ScheduleResult {
     pub placements: Vec<ScheduledOperation>,
+}
+
+impl ScheduleResult {
+    /// The operations that failed: rejected by a node, unreachable, or unschedulable.
+    pub fn failures(&self) -> Vec<&ScheduledOperation> {
+        self.placements
+            .iter()
+            .filter(|p| p.error.is_some())
+            .collect()
+    }
+
+    /// `Err` naming each failed operation if any failed. Each failure has already been
+    /// printed as it happened, so this is only the summary that sets the exit code.
+    pub fn check(&self) -> Result<(), Box<dyn Error>> {
+        let failures = self.failures();
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let names = failures
+            .iter()
+            .map(|op| match &op.node {
+                Some(n) => format!(
+                    "{} {} on node {}",
+                    op.resource,
+                    op.resource.name(),
+                    n.node_name
+                ),
+                None => format!("{} {}", op.resource, op.resource.name()),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(anyhow!("{} operation(s) failed: {}", failures.len(), names).into())
+    }
 }
 
 #[async_trait(? Send)]
@@ -47,6 +82,9 @@ pub trait Scheduler {
 
 pub struct DefaultScheduler {
     pod_scheduler: PodScheduler,
+    /// Credentials for admin-path operations (`needs_admin_path`). The password is only
+    /// prompted when one is first needed.
+    admin: Arc<AdminSession>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,10 +162,60 @@ pub struct NodeSelection {
 // 1 per node (service, ingress, secret)
 // maybe > 0 per node (daemonset)
 // distributed (pod, cron)
+/// Whether a resource touches a namespace the gateway reserves for admin operations
+/// (`skate`: coredns, ingress, the ClusterIssuer), so it must go through the admin path.
+/// The rule is the gateway's own, so the two can't drift.
+pub(crate) fn needs_admin_path(resource: &SupportedResources) -> bool {
+    crate::skatelet::gateway::resource_namespaces(resource)
+        .iter()
+        .any(|ns| crate::skatelet::gateway::RESERVED_NAMESPACES.contains(&ns.as_str()))
+}
+
+/// Applies a serialized resource on a node, through the gateway unless it targets an
+/// admin-only namespace, in which case it elevates with `admin`.
+pub(crate) async fn apply_on_node(
+    client: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
+    resource: &SupportedResources,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    if needs_admin_path(resource) {
+        client.apply_resource_admin(admin, manifest).await
+    } else {
+        client.apply_resource(manifest).await
+    }
+}
+
+/// Removes a serialized resource from a node, through the gateway unless it targets an
+/// admin-only namespace, in which case it elevates with `admin`.
+pub(crate) async fn remove_on_node(
+    client: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
+    resource: &SupportedResources,
+    manifest: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    if needs_admin_path(resource) {
+        client
+            .remove_resource_by_manifest_admin(admin, manifest)
+            .await
+    } else {
+        client.remove_resource_by_manifest(manifest).await
+    }
+}
+
 impl DefaultScheduler {
+    /// A scheduler with its own admin session, which asks for the sudo password (see
+    /// `AdminSession::for_cli`) if an admin-path resource is scheduled.
     pub fn new() -> Self {
+        Self::with_admin_session(Arc::new(AdminSession::for_cli()))
+    }
+
+    /// A scheduler sharing `admin` with the rest of the command, so the sudo password is
+    /// prompted at most once.
+    pub fn with_admin_session(admin: Arc<AdminSession>) -> Self {
         DefaultScheduler {
             pod_scheduler: PodScheduler::new(),
+            admin,
         }
     }
     fn next_generation(existing: Option<&CatalogueItem>) -> i64 {
@@ -869,6 +957,7 @@ impl DefaultScheduler {
 
     async fn remove_existing(
         conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
         resource: ScheduledOperation,
     ) -> Result<(String, String), Box<dyn Error>> {
         let node = resource
@@ -884,7 +973,8 @@ impl DefaultScheduler {
 
         let manifest =
             serde_yaml::to_string(&resource.resource).context("failed to serialize manifest")?;
-        let remove_result = conn.remove_resource_by_manifest(&manifest).await;
+        let remove_result =
+            remove_on_node(conn.as_ref(), admin, &resource.resource, &manifest).await;
 
         if let Err(hook_err) = hook_result {
             return Err(hook_err);
@@ -901,6 +991,8 @@ impl DefaultScheduler {
         dry_run: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
         let mut result: Vec<ScheduledOperation> = vec![];
+        let cluster_name = state.cluster_name.clone();
+        let admin = self.admin.cluster(&cluster_name);
 
         for (_name, ops) in plan.actions {
             for mut op in ops {
@@ -922,7 +1014,7 @@ impl DefaultScheduler {
                             continue;
                         }
 
-                        match Self::remove_existing(conns, op.clone()).await {
+                        match Self::remove_existing(conns, admin, op.clone()).await {
                             Ok((_, stderr)) => {
                                 // println!("{}", stdout.trim());
                                 if !stderr.is_empty() {
@@ -1048,7 +1140,8 @@ impl DefaultScheduler {
                         let serialized = serde_yaml::to_string(&op.resource)
                             .context("failed to serialize object")?;
 
-                        match client.apply_resource(&serialized).await {
+                        match apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
+                        {
                             Ok((_, stderr)) => {
                                 // if !stdout.trim().is_empty() {
                                 //     stdout.trim().split("\n").for_each(|line| println!("{} - {}", node_name, line));
@@ -1181,10 +1274,233 @@ mod tests {
     use crate::test_helpers;
     use crate::test_helpers::objects::WithPod;
     use k8s_openapi::api::apps::v1::{DeploymentSpec, DeploymentStrategy};
-    use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
+    use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec, Secret};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use std::cmp::max;
     use std::collections::BTreeMap;
+
+    fn fixed_up(yaml: &str) -> Vec<SupportedResources> {
+        serde_yaml::Deserializer::from_str(yaml)
+            .filter_map(|doc| {
+                let v = <serde_yaml::Value as serde::Deserialize>::deserialize(doc).unwrap();
+                if v.is_null() {
+                    return None;
+                }
+                Some(SupportedResources::try_from(&v).unwrap().fixup().unwrap())
+            })
+            .collect()
+    }
+
+    fn planned_pods(plan: ApplyPlan) -> Vec<SupportedResources> {
+        plan.actions
+            .into_values()
+            .flatten()
+            .filter(|op| op.operation == OpType::Create)
+            .map(|op| op.resource)
+            .filter(|r| matches!(r, SupportedResources::Pod(_)))
+            .collect()
+    }
+
+    // Pods the scheduler builds carry skate's own additions (skate.io/* and nodeselector/*
+    // labels, the io.skate annotation, nodeSelector, `.<namespace>` secret names). The
+    // node must admit them.
+    #[test]
+    fn scheduled_infra_pods_are_admitted_under_default_policy() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::embedded_default("/etc/skate/policy.yaml");
+        let other = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+        };
+        for yaml in [
+            include_str!("../manifests/ingress.yaml"),
+            include_str!("../manifests/coredns.yaml"),
+        ] {
+            for r in fixed_up(yaml) {
+                let SupportedResources::DaemonSet(ds) = r else {
+                    panic!("expected a daemonset")
+                };
+                let pods = planned_pods(DefaultScheduler::plan_daemonset(&state, &ds).unwrap());
+                assert_eq!(pods.len(), 2);
+                for pod in pods {
+                    let SupportedResources::Pod(p) = &pod else {
+                        unreachable!()
+                    };
+                    let labels = p.metadata.labels.clone().unwrap_or_default();
+                    assert!(labels.contains_key("nodeselector/skate.io/nodename"));
+                    admit_resource(&policy, &pod).unwrap();
+                    // the skate grant is what admits them
+                    assert!(admit_resource(&other, &pod).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_deployment_pods_are_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        for r in fixed_up(include_str!("../hack/test-deployment.yaml")) {
+            let SupportedResources::Deployment(d) = r else {
+                panic!("expected a deployment")
+            };
+            let pods = planned_pods(DefaultScheduler::plan_deployment(&state, &d).unwrap());
+            assert_eq!(pods.len(), 3);
+            for pod in pods {
+                admit_resource(&policy, &pod).unwrap();
+            }
+        }
+    }
+
+    /// A pod spec, indented by `n` spaces, referencing Secret `db` in every supported way.
+    fn secret_refs_spec(n: usize) -> String {
+        r#"containers:
+- name: app
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {name: db, key: k}
+  envFrom:
+  - secretRef: {name: db}
+initContainers:
+- name: init
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {name: db, key: k}
+  envFrom:
+  - secretRef: {name: db}
+volumes:
+- name: s
+  secret: {secretName: db}
+"#
+        .lines()
+        .map(|l| format!("{}{}\n", " ".repeat(n), l))
+        .collect()
+    }
+
+    #[test]
+    fn scheduled_pod_with_secret_refs_is_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let yaml = format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: app, namespace: web}}\nspec:\n{}",
+            secret_refs_spec(2)
+        );
+        let r = fixed_up(&yaml).remove(0);
+        admit_resource(&policy, &r).unwrap();
+        let SupportedResources::Pod(p) = &r else {
+            panic!("expected a pod")
+        };
+        let ops = DefaultScheduler::plan_pod(&state, p).unwrap();
+        let pods: Vec<_> = ops
+            .into_iter()
+            .filter(|op| op.operation == OpType::Create)
+            .map(|op| op.resource)
+            .collect();
+        assert_eq!(pods.len(), 1);
+        for pod in pods {
+            admit_resource(&policy, &pod).unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduled_deployment_pods_with_secret_refs_are_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let yaml = format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: app, namespace: web}}\nspec:\n  replicas: 2\n  selector: {{}}\n  template:\n    spec:\n{}",
+            secret_refs_spec(6)
+        );
+        let r = fixed_up(&yaml).remove(0);
+        admit_resource(&policy, &r).unwrap();
+        let SupportedResources::Deployment(d) = r else {
+            panic!("expected a deployment")
+        };
+        let pods = planned_pods(DefaultScheduler::plan_deployment(&state, &d).unwrap());
+        assert_eq!(pods.len(), 2);
+        for pod in pods {
+            admit_resource(&policy, &pod).unwrap();
+        }
+    }
+
+    #[test]
+    fn identical_secret_is_unchanged_with_redacted_node_manifest() {
+        let mut secret = Secret {
+            metadata: ObjectMeta {
+                name: Some("credentials".into()),
+                namespace: Some("default".into()),
+                labels: Some(BTreeMap::from([
+                    (SkateLabels::Name.to_string(), "credentials".into()),
+                    (SkateLabels::Namespace.to_string(), "default".into()),
+                ])),
+                ..Default::default()
+            },
+            string_data: Some(BTreeMap::from([("token".into(), "secret-value".into())])),
+            ..Default::default()
+        };
+        let hash = hash_k8s_resource(&mut secret);
+        let redacted = Secret {
+            string_data: Some(BTreeMap::from([("token".into(), String::new())])),
+            metadata: secret.metadata.clone(),
+            ..Default::default()
+        };
+        let node = NodeState {
+            node_name: "node-1".into(),
+            status: crate::state::state::NodeStatus::Healthy,
+            message: None,
+            host_info: Some(crate::node_client::HostInfo {
+                node_name: "node-1".into(),
+                system_info: Some(crate::skatelet::SystemInfo {
+                    resources: vec![crate::object_list_item::ObjectListItem {
+                        resource_type: ResourceType::Secret,
+                        name: "credentials.default".into(),
+                        manifest_hash: hash,
+                        manifest: Some(serde_yaml::to_value(redacted).unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![node],
+        };
+
+        let identical = DefaultScheduler::plan_secret(&state, &secret).unwrap();
+        assert_eq!(
+            OpType::Unchanged,
+            identical.actions.values().next().unwrap()[0].operation
+        );
+
+        let mut changed = secret.clone();
+        changed.string_data = Some(BTreeMap::from([("token".into(), "new-value".into())]));
+        let changed = DefaultScheduler::plan_secret(&state, &changed).unwrap();
+        assert_eq!(
+            OpType::Clobber,
+            changed.actions.values().next().unwrap()[0].operation
+        );
+    }
 
     #[test]
     fn test_plan_deployment_clean_slate_recreate() {
@@ -1447,5 +1763,117 @@ mod tests {
             assert_eq!(OpType::Delete, pod_ops[0].operation);
             assert_eq!(OpType::Create, pod_ops[1].operation);
         }
+    }
+
+    #[tokio::test]
+    async fn skate_namespace_resources_use_the_admin_path() {
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let issuer = fixed_up(include_str!("../hack/test-cluster-issuer.yaml"));
+        let pod = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: apps\nspec:\n  containers: []\n",
+        );
+        let client = MockNodeClient::new("n1");
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        let admin = session.cluster("c");
+        apply_on_node(&client, admin, &issuer[0], "issuer")
+            .await
+            .unwrap();
+        apply_on_node(&client, admin, &pod[0], "pod").await.unwrap();
+        remove_on_node(&client, admin, &issuer[0], "issuer")
+            .await
+            .unwrap();
+        remove_on_node(&client, admin, &pod[0], "pod")
+            .await
+            .unwrap();
+        let calls: Vec<_> = client
+            .calls()
+            .into_iter()
+            .map(|(op, arg)| format!("{} {}", op, arg))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                "apply_resource_admin issuer",
+                "apply_resource pod",
+                "remove_resource_by_manifest_admin issuer",
+                "remove_resource_by_manifest pod",
+            ]
+        );
+    }
+
+    /// `skate apply` of a skate-namespace resource (a ClusterIssuer) on two nodes: the
+    /// scheduler elevates through its admin session, prompting once, and sends the
+    /// manifest on stdin after the password line.
+    #[tokio::test]
+    async fn scheduling_a_skate_namespace_resource_uses_the_admin_session() {
+        use crate::admin_session::testing::{ScriptedPrompt, sudo_ok};
+        use crate::test_helpers::ssh_mocks::{MockNodeClient, MockTransport};
+        let issuer = fixed_up(include_str!("../hack/test-cluster-issuer.yaml"));
+        let transports: Vec<_> = (0..2)
+            .map(|_| {
+                let t = MockTransport::default();
+                t.push_events(sudo_ok("")); // password check
+                t.push_events(sudo_ok("applied\n"));
+                t
+            })
+            .collect();
+        let clients: Vec<MockNodeClient> = transports
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                MockNodeClient::new(&format!("node-{}", i + 1)).with_admin_transport(t.clone())
+            })
+            .collect();
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let mut state = ClusterState {
+            cluster_name: "c".to_string(),
+            nodes: vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+        };
+        let prompt = ScriptedPrompt::new(&["pw"]);
+        let scheduler = DefaultScheduler::with_admin_session(Arc::new(prompt.session()));
+
+        let result = scheduler
+            .schedule(&conns, &mut state, issuer, false)
+            .await
+            .unwrap();
+
+        assert_eq!(result.placements.len(), 2);
+        assert!(result.placements.iter().all(|p| p.error.is_none()));
+        assert_eq!(
+            prompt.prompts(),
+            vec!["sudo password for the admin user on cluster c"]
+        );
+        for (c, t) in clients.iter().zip(&transports) {
+            let ops: Vec<_> = c.calls().into_iter().map(|(op, _)| op).collect();
+            assert_eq!(ops, vec!["apply_resource_admin"]);
+            let calls = t.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].command.starts_with("sudo -k -S -p '' sh -c '"));
+            assert!(calls[1].command.ends_with("\nskatelet apply -'"));
+            let stdin = String::from_utf8(calls[1].stdin.clone()).unwrap();
+            assert!(stdin.starts_with("pw\nSKATE-PAYLOAD-1\n"), "{stdin}");
+            assert!(stdin.contains("kind: ClusterIssuer"));
+            assert!(calls.iter().all(|c| !c.command.contains("pw\n")));
+        }
+    }
+
+    #[test]
+    fn needs_admin_path_follows_the_gateway_reservation() {
+        let in_skate = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\n  namespace: skate\nspec:\n  containers: []\n",
+        );
+        let in_default = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\n  namespace: default\nspec:\n  containers: []\n",
+        );
+        assert!(needs_admin_path(&in_skate[0]));
+        assert!(!needs_admin_path(&in_default[0]));
     }
 }

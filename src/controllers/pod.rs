@@ -1,3 +1,4 @@
+use crate::admission::Policy;
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use crate::util::apply_play;
@@ -14,8 +15,8 @@ impl PodController {
         PodController { execer }
     }
 
-    pub fn apply(&self, pod: &Pod) -> Result<(), Box<dyn Error>> {
-        apply_play(&self.execer, &SupportedResources::Pod(pod.clone()))
+    pub fn apply(&self, pod: &Pod, policy: &Policy) -> Result<(), Box<dyn Error>> {
+        apply_play(&self.execer, policy, &SupportedResources::Pod(pod.clone()))
     }
 
     pub fn delete(&self, pod: &Pod, grace_period: Option<usize>) -> Result<(), Box<dyn Error>> {
@@ -53,6 +54,56 @@ impl PodController {
             return Err(anyhow!("no metadata.name found").into());
         }
 
+        // Remove the pod's DNS address and disable it from its owning deployment's
+        // IPVS set before removing the pod. All commands use fixed argv.
+        let pod_name = id;
+        // Best effort: pods without their own network (hostNetwork, e.g. coredns) have no
+        // infra container and no DNS entry, and a failed DNS cleanup mustn't stop the pod
+        // being removed (it would then block its own replacement).
+        let ips = match self
+            .execer
+            .exec("skatelet", &["dns", "remove", "--pod-id", pod_name], None)
+        {
+            Ok(ips) => ips,
+            Err(e) => {
+                eprintln!("warning: dns cleanup for pod {pod_name} failed: {e}");
+                String::new()
+            }
+        };
+        let labels = self.execer.exec(
+            "podman",
+            &[
+                "pod",
+                "inspect",
+                pod_name,
+                "--format={{index .Labels \"skate.io/deployment\"}}",
+            ],
+            None,
+        )?;
+        if !labels.trim().is_empty() && labels.trim() != "<no value>" {
+            let namespace = self.execer.exec(
+                "podman",
+                &[
+                    "pod",
+                    "inspect",
+                    pod_name,
+                    "--format={{index .Labels \"skate.io/namespace\"}}",
+                ],
+                None,
+            )?;
+            // labels come from the pod, so validate before they reach argv or a unit name
+            crate::validation::validate_namespaced_name(labels.trim(), namespace.trim())?;
+            let deployment = format!("{}.{}", labels.trim(), namespace.trim());
+            let ips: Vec<_> = ips.split_whitespace().collect();
+            if !ips.is_empty() {
+                let mut argv = vec!["ipvs", "disable-ip", &deployment];
+                argv.extend(ips);
+                self.execer.exec("skatelet", &argv, None)?;
+                let unit = format!("skate-ipvsmon-{}.service", deployment);
+                self.execer.exec("systemctl", &["start", &unit], None)?;
+            }
+        }
+
         let grace = grace_period.unwrap_or(10);
 
         let grace_str = format!("{}", grace);
@@ -85,12 +136,92 @@ impl PodController {
 
         let rm_cmd = [vec!["pod", "rm", "--force"], vec![&id]].concat();
 
-        let output = self.execer.exec("podman", &rm_cmd, None)?;
+        let output = match self.execer.exec("podman", &rm_cmd, None) {
+            Ok(output) => output,
+            // podman 4.9 can remove the pod and then fail on its cgroup, when systemd has
+            // already collected the empty pod slice ("Unit machine-libpod_pod_<id>.slice not
+            // loaded"). The pod is gone, so that is not a failed delete.
+            Err(e)
+                if self
+                    .execer
+                    .exec("podman", &["pod", "exists", id], None)
+                    .is_err() =>
+            {
+                eprintln!("{} removed, ignoring: {}", id, e);
+                String::new()
+            }
+            Err(e) => return Err(e),
+        };
 
         if !output.is_empty() {
             println!("{}", output);
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::exec::RecordingExec;
+
+    #[test]
+    fn failed_dns_cleanup_does_not_stop_the_pod_delete() {
+        let execer = RecordingExec::with_responses(&[]).fail_on("skatelet dns remove");
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("dms-coredns-node-1.skate", None)
+            .unwrap();
+        let calls = execer.calls();
+        assert!(
+            calls.iter().any(|c| c.starts_with("podman pod stop")
+                || c.starts_with("podman pod rm")
+                || c.starts_with("podman pod kill")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn deleting_deployment_pod_disables_ips_and_starts_sync_without_shell() {
+        let execer = RecordingExec::with_responses(&["10.0.0.4\n", "web", "default", "", "", ""]);
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("pod-id", None)
+            .unwrap();
+        let calls = execer.calls();
+        assert!(calls.contains(&"skatelet dns remove --pod-id pod-id".into()));
+        assert!(calls.contains(&"skatelet ipvs disable-ip web.default 10.0.0.4".into()));
+        assert!(calls.contains(&"systemctl start skate-ipvsmon-web.default.service".into()));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("sh -c") || c.contains("ExecStart"))
+        );
+    }
+
+    #[test]
+    fn pod_gone_after_failed_rm_is_deleted() {
+        // podman 4.9: `pod rm` removes the pod, then fails because systemd already collected
+        // its slice; `pod exists` then fails too, since the pod is gone.
+        let execer = RecordingExec::default()
+            .fail_on("podman pod rm --force pod-id")
+            .fail_on("podman pod exists pod-id");
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pod("pod-id", None)
+            .unwrap();
+        assert!(
+            execer
+                .calls()
+                .contains(&"podman pod exists pod-id".to_string())
+        );
+    }
+
+    #[test]
+    fn failed_rm_of_a_pod_that_still_exists_is_an_error() {
+        let execer = RecordingExec::default().fail_on("podman pod rm --force pod-id");
+        assert!(
+            PodController::new(Box::new(execer))
+                .delete_podman_pod("pod-id", None)
+                .is_err()
+        );
     }
 }

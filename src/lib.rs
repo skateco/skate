@@ -1,8 +1,11 @@
+mod admin_session;
+mod admission;
 mod apply;
 mod config;
 mod create;
 mod delete;
 mod node_client;
+mod node_spec;
 mod refresh;
 mod scheduler;
 mod skate;
@@ -27,6 +30,7 @@ mod cluster;
 pub mod deps;
 pub mod errors;
 mod exec;
+mod gateway_session;
 mod github;
 mod node_shell;
 mod rollout;
@@ -34,6 +38,7 @@ pub mod sind;
 pub(crate) mod supported_resources;
 mod test_helpers;
 mod upgrade;
+mod validation;
 
 pub use skate::AllDeps;
 pub use skate::skate;

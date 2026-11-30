@@ -120,11 +120,9 @@ impl<D: DeleteDeps> Delete<D> {
             eprintln!("{}", errors.unwrap())
         }
 
-        if conns.is_none() {
-            return Ok(());
-        }
-
-        let conns = conns.unwrap();
+        let Some(conns) = conns else {
+            return Err(anyhow!("failed to create cluster connections").into());
+        };
 
         let mut results = vec![];
         let mut errors = vec![];

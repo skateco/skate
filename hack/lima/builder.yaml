@@ -1,0 +1,21 @@
+# Render __REPO_PATH__ in hack/lima-build before starting the builder.
+base: template:ubuntu-24.04
+vmType: vz
+cpus: 4
+memory: 8GiB
+disk: 40GiB
+mounts:
+  - location: __REPO_PATH__
+    mountPoint: /mnt/skate
+    writable: false
+containerd:
+  system: false
+  user: false
+provision:
+  - mode: system
+    script: |
+      set -eu
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config libssl-dev cmake clang curl ca-certificates
+      su - {{.User}} -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable'
+      install -d -o {{.User}} -g {{.User}} /home/{{.User}}/cargo-target

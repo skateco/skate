@@ -1,10 +1,9 @@
 pub(crate) mod linux;
 
+use crate::admission::{Policy, admit_resource};
 use crate::exec::ShellExec;
 use crate::supported_resources::SupportedResources;
 use anyhow::anyhow;
-use base64::Engine;
-use base64::engine::general_purpose;
 use chrono::{DateTime, Local};
 use deunicode::deunicode_char;
 use fs2::FileExt;
@@ -17,7 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
@@ -260,19 +259,50 @@ pub fn age(date_time: DateTime<Local>) -> String {
     }
 }
 
+/// Starts `cmd` detached from the caller. On a systemd host it runs as its own transient
+/// unit: a plain child stays in the caller's cgroup, and when the caller belongs to a
+/// service (a `skate-gateway@` connection, or the podman running an OCI hook for one)
+/// systemd kills it the moment that unit stops, e.g. `skatelet dns add` from the
+/// poststart hook of a pod applied through the gateway.
 pub fn spawn_orphan_process<I, S>(cmd: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let args: Vec<_> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    // sd_booted(3): systemd is the init system
+    if Path::new("/run/systemd/system").exists() {
+        let started = orphan_command(cmd, &args, true)
+            .status()
+            .is_ok_and(|s| s.success());
+        if started {
+            return;
+        }
+    }
     // The fact that we don't have a `?` or `unrwap` here is intentional
     // This disowns the process, which is what we want.
-    let _ = std::process::Command::new(cmd)
+    let _ = orphan_command(cmd, &args, false).spawn();
+}
+
+fn orphan_command(cmd: &str, args: &[OsString], systemd: bool) -> std::process::Command {
+    let mut command = if systemd {
+        let mut c = crate::exec::command("systemd-run");
+        // --no-block: return once the unit is queued; --collect: no failed unit left behind
+        c.args(["--no-block", "--collect", "--quiet", "--"])
+            .arg(cmd);
+        c
+    } else {
+        crate::exec::command(cmd)
+    };
+    command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+        .stderr(std::process::Stdio::null());
+    command
 }
 pub fn lock_file<T>(
     file: &str,
@@ -298,23 +328,48 @@ fn write_manifest_to_file(manifest: &str) -> Result<String, Box<dyn Error>> {
     Ok(file_path)
 }
 
+/// Plays `object` with `podman play kube`. Admission runs first, so a rejected pod never
+/// reaches podman, and picks the pod's `--userns` mode (design.md D1). Objects that start
+/// no pod (eg a Secret) are played without `--userns`.
 pub fn apply_play(
     execer: &Box<dyn ShellExec>,
+    policy: &Policy,
     object: &SupportedResources,
 ) -> Result<(), Box<dyn Error>> {
+    let userns = admit_resource(policy, object)?;
+
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
 
     let mut args = vec!["play", "kube", &file_path, "--start"];
+    if let Some(userns) = userns {
+        args.push(userns.podman_arg());
+    }
     if !object.host_network() {
         args.push("--network=skate")
     }
 
-    let result = execer.exec("podman", &args, None)?;
+    let (program, args) = play_command(&args, execer.under_systemd());
+    let result = execer.exec(program, &args, None)?;
 
     if !result.is_empty() {
         println!("{}", result);
     }
     Ok(())
+}
+
+/// The command that plays a manifest. Under systemd, podman runs in its own transient
+/// scope so everything it starts outlives the caller's unit: fuse-overlayfs (rootful
+/// podman on fuse storage, e.g. sind) and conmon would otherwise stay in the caller's
+/// cgroup, and a gateway connection is a short-lived unit whose cgroup systemd kills
+/// when it ends, taking the containers' filesystems with it (design D8).
+fn play_command<'a>(podman_args: &[&'a str], systemd: bool) -> (&'static str, Vec<&'a str>) {
+    if systemd {
+        let mut args = vec!["--scope", "--quiet", "--collect", "--", "podman"];
+        args.extend_from_slice(podman_args);
+        ("systemd-run", args)
+    } else {
+        ("podman", podman_args.to_vec())
+    }
 }
 
 pub fn version(long: bool) -> String {
@@ -348,14 +403,6 @@ where
         Some(s) => format!("{}", s),
         None => "-".to_string(),
     }
-}
-
-pub fn transfer_file_cmd(contents: &str, remote_path: &str) -> String {
-    format!(
-        "sudo bash -c -eu 'echo {}| base64 --decode > {}'",
-        general_purpose::STANDARD.encode(contents),
-        remote_path
-    )
 }
 
 pub static RE_CIDR: Lazy<Regex> =
@@ -423,8 +470,65 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::util::{SkateLabels, age, get_label_value};
+    use crate::util::{SkateLabels, age, get_label_value, orphan_command, play_command};
     use chrono::{Duration, Local};
+    use std::ffi::OsString;
+
+    #[test]
+    fn play_runs_in_its_own_scope_under_systemd() {
+        let podman = ["play", "kube", "/tmp/x.yaml", "--start"];
+        let (program, args) = play_command(&podman, true);
+        assert_eq!(program, "systemd-run");
+        assert_eq!(
+            args,
+            vec![
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--",
+                "podman",
+                "play",
+                "kube",
+                "/tmp/x.yaml",
+                "--start"
+            ]
+        );
+        let (program, args) = play_command(&podman, false);
+        assert_eq!(program, "podman");
+        assert_eq!(args, podman.to_vec());
+    }
+
+    #[test]
+    fn orphan_runs_as_its_own_systemd_unit() {
+        // Regression: spawned directly from a poststart hook under skate-gateway@, `skatelet
+        // dns add` shared the gateway's cgroup and was killed when the connection ended,
+        // so gateway-applied pods never got DNS entries.
+        let args = [
+            OsString::from("dns"),
+            OsString::from("add"),
+            OsString::from("id"),
+        ];
+        let c = orphan_command("skatelet", &args, true);
+        assert_eq!(c.get_program(), "systemd-run");
+        let argv: Vec<_> = c.get_args().collect();
+        assert_eq!(
+            argv,
+            [
+                "--no-block",
+                "--collect",
+                "--quiet",
+                "--",
+                "skatelet",
+                "dns",
+                "add",
+                "id"
+            ]
+        );
+
+        let c = orphan_command("skatelet", &args, false);
+        assert_eq!(c.get_program(), "skatelet");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["dns", "add", "id"]);
+    }
 
     #[test]
     fn test_age() {
@@ -456,5 +560,155 @@ mod tests {
     fn test_skate_labels_serialize() {
         assert_eq!("skate.io/name", SkateLabels::Name.to_string());
         assert_eq!("skate.io/daemonset", SkateLabels::Daemonset.to_string());
+    }
+
+    mod apply_play {
+        use crate::admission::Policy;
+        use crate::exec::ShellExec;
+        use crate::supported_resources::SupportedResources;
+        use crate::test_helpers::exec::RecordingExec;
+        use crate::util::apply_play;
+        use k8s_openapi::api::core::v1::{Pod, Secret};
+
+        const POLICY: &str = "/etc/skate/policy.yaml";
+
+        /// A pod in namespace `web`, `spec` (YAML) appended to its spec.
+        fn pod(spec: &str) -> SupportedResources {
+            let yaml = format!(
+                r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app.web
+  namespace: web
+  labels:
+    skate.io/name: app
+    skate.io/namespace: web
+spec:
+  containers:
+  - name: app
+    image: busybox
+{}
+"#,
+                spec
+            );
+            SupportedResources::Pod(serde_yaml::from_str::<Pod>(&yaml).unwrap())
+        }
+
+        fn host_path_pod(read_only: bool) -> SupportedResources {
+            pod(&format!(
+                r#"
+    volumeMounts:
+    - {{name: data, mountPath: /data, readOnly: {}}}
+  volumes:
+  - {{name: data, hostPath: {{path: /var/lib/skate-test/data}}}}
+"#,
+                read_only
+            ))
+        }
+
+        fn web_policy(grant: &str) -> Policy {
+            Policy::parse(
+                &format!("version: 1\nnamespaces:\n  web:\n{}\n", grant),
+                POLICY,
+            )
+            .unwrap()
+        }
+
+        /// The single podman call apply_play made, without the generated manifest path.
+        fn play(policy: &Policy, object: &SupportedResources) -> Vec<String> {
+            let exec = RecordingExec::default();
+            let execer: Box<dyn ShellExec> = Box::new(exec.clone());
+            apply_play(&execer, policy, object).unwrap();
+            let calls = exec.podman_calls();
+            assert_eq!(calls.len(), 1, "{:?}", calls);
+            calls[0]
+                .split(' ')
+                .filter(|a| !a.starts_with("/tmp/skate-"))
+                .map(String::from)
+                .collect()
+        }
+
+        #[test]
+        fn ungranted_pod_plays_with_userns_auto() {
+            assert_eq!(
+                play(&Policy::defaults_only(POLICY), &pod("")),
+                [
+                    "podman",
+                    "play",
+                    "kube",
+                    "--start",
+                    "--userns=auto",
+                    "--network=skate"
+                ]
+            );
+        }
+
+        #[test]
+        fn read_only_host_path_grant_plays_with_userns_auto() {
+            let policy = web_policy(
+                "    hostPath:\n    - prefix: /var/lib/skate-test\n      readOnly: true",
+            );
+            let args = play(&policy, &host_path_pod(true));
+            assert!(args.contains(&"--userns=auto".to_string()), "{:?}", args);
+            assert!(!args.contains(&"--userns=host".to_string()), "{:?}", args);
+        }
+
+        #[test]
+        fn read_write_host_path_grant_plays_with_userns_host() {
+            let policy = web_policy("    hostPath:\n    - prefix: /var/lib/skate-test");
+            let args = play(&policy, &host_path_pod(false));
+            assert!(args.contains(&"--userns=host".to_string()), "{:?}", args);
+            assert!(!args.contains(&"--userns=auto".to_string()), "{:?}", args);
+            // a read-only mount under the same read-write grant keeps isolation
+            let args = play(&policy, &host_path_pod(true));
+            assert!(args.contains(&"--userns=auto".to_string()), "{:?}", args);
+        }
+
+        #[test]
+        fn host_network_grant_plays_with_userns_host() {
+            let policy = web_policy("    hostNetwork: true");
+            assert_eq!(
+                play(&policy, &pod("  hostNetwork: true")),
+                ["podman", "play", "kube", "--start", "--userns=host"]
+            );
+        }
+
+        #[test]
+        fn rejected_pod_is_never_played() {
+            let exec = RecordingExec::default();
+            let execer: Box<dyn ShellExec> = Box::new(exec.clone());
+            let r = apply_play(
+                &execer,
+                &Policy::defaults_only(POLICY),
+                &pod("  hostNetwork: true"),
+            );
+            assert!(r.is_err());
+            assert!(exec.podman_calls().is_empty());
+        }
+
+        #[test]
+        fn secret_plays_without_userns() {
+            let secret: Secret = serde_yaml::from_str(
+                r#"
+apiVersion: v1
+kind: Secret
+metadata:
+  name: creds.web
+  namespace: web
+data:
+  password: aHVudGVyMg==
+"#,
+            )
+            .unwrap();
+            let args = play(
+                &Policy::defaults_only(POLICY),
+                &SupportedResources::Secret(secret),
+            );
+            assert_eq!(
+                args,
+                ["podman", "play", "kube", "--start", "--network=skate"]
+            );
+        }
     }
 }

@@ -1,7 +1,9 @@
+use crate::admission::{Policy, admit_resource};
 use crate::controllers::pod::PodController;
 use crate::exec::ShellExec;
 use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::{ResourceType, delete_resource, upsert_resource};
+use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, get_skate_label_value, metadata_name};
 use k8s_openapi::api::apps::v1::Deployment;
 use sqlx::SqlitePool;
@@ -22,7 +24,15 @@ impl DeploymentController {
         }
     }
 
-    pub async fn apply(&self, deployment: &Deployment) -> Result<(), Box<dyn Error>> {
+    /// Stores the deployment. Its pod template is admitted first, so a template that
+    /// would be rejected when its pods start is rejected now instead.
+    pub async fn apply(
+        &self,
+        deployment: &Deployment,
+        policy: &Policy,
+    ) -> Result<(), Box<dyn Error>> {
+        admit_resource(policy, &SupportedResources::Deployment(deployment.clone()))?;
+
         let ns_name = metadata_name(deployment);
 
         let hash = get_skate_label_value(&deployment.metadata.labels, &SkateLabels::Hash)

@@ -76,6 +76,104 @@ For pods (which affects deployments, daemonsets and cronjobs), see [podman kube 
 For other resources, I'll add some documentation soon.
 Check [./hack/](./hack/) for examples of what's been tested.
 
+## Workload isolation
+
+Skate runs pods with rootful podman, but each pod gets its own user namespace by
+default (`podman kube play --userns=auto`). Root inside a container maps to an
+unprivileged host UID taken from the `containers` user's range in `/etc/subuid` and
+`/etc/subgid`, and no two pods share a range. `skate create node` creates the
+`containers` user and allocates that range (1,000,000 IDs, above every existing entry).
+
+### Host privileges need a grant
+
+Each node checks every pod against an admission policy before it starts it. A pod that
+asks for a host privilege its namespace isn't granted is rejected, and the error names
+the missing grant and the policy file.
+
+A pod runs in the host user namespace (`--userns=host`, container root is host root)
+only when it is admitted and asks for at least one of:
+
+- `securityContext.privileged: true` on any container
+- `hostNetwork`, `hostPID` or `hostIPC`
+- `hostUsers: true`
+- a `hostPath` mounted read-write (including `DirectoryOrCreate`/`FileOrCreate`)
+
+Everything else, including a pod whose only host privilege is a read-only `hostPath`,
+runs with `--userns=auto`. Capabilities, sysctls and seccomp/AppArmor/SELinux overrides
+need grants too, but don't by themselves give host identity. Skate never uses `:U` or
+idmapped mounts, so mounting a host path never changes the ownership of host files.
+
+### The policy
+
+The policy is `/etc/skate/policy.yaml` on each node, owned by root. If the file is
+missing, the node uses the built-in default
+([src/resources/default-policy.yaml](./src/resources/default-policy.yaml)): the `skate`
+namespace gets `hostNetwork` and the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
+host paths that coredns and the ingress need, and every other namespace gets nothing.
+
+To grant namespaces from cluster configuration, add a `policy` map to the cluster.
+Each value uses the policy grant fields shown below. These grants are merged with the
+shipped `skate` entry. `skate` and `defaults` are reserved and cannot be configured;
+unlisted namespaces stay default-deny. For example:
+
+```yaml
+clusters:
+- name: production
+  policy:
+    monitoring:
+      hostPath:
+      - prefix: /proc
+        readOnly: true
+    hp-test:
+      hostPath:
+      - prefix: /var/lib/skate-test
+  nodes: []
+```
+
+Re-running `skate create node` installs policy changes on each node. A namespace's
+entry replaces `defaults`; it isn't merged with it.
+
+<!-- policy-example: tested by src/admission/tests.rs -->
+```yaml
+version: 1
+defaults: {}
+namespaces:
+  skate:
+    hostNetwork: true
+    hostPath:
+      - prefix: /var/lib/skate/dns
+      - prefix: /var/lib/skate/ingress
+  # node-exporter style monitoring: reads /proc, keeps its own user namespace
+  monitoring:
+    hostPath:
+      - prefix: /proc
+        readOnly: true
+  # writes backups to the host, so runs as host root
+  backup:
+    hostPath:
+      - prefix: /srv/backups
+```
+
+Other grants: `privileged`, `hostPID`, `hostIPC`, `hostUsers`, `capabilities` (eg
+`[NET_ADMIN]`), `sysctls` (eg `[net.core.somaxconn]`), `seccompUnconfined`,
+`appArmorUnconfined`, `seLinuxOptions` and `unmaskedProcMount`. A `hostPath` grant
+covers every path under its `prefix`; with `readOnly: true` it covers read-only mounts
+only. Podman annotations (`io.podman.annotations.*` and similar) are always rejected.
+
+### Breaking change: existing data
+
+Under `--userns=auto`, container root can't write files owned by host root. Named
+volumes podman creates for a pod are owned by that pod's mapped UID and work, but data
+written by older skate versions, and root-owned host paths, isn't writable by isolated
+pods. Existing clusters must be recreated; there is no in-place migration.
+
+### Minimum versions
+
+Nodes need podman 4.9.3 or newer and Linux kernel 6.8 or newer (the tested Ubuntu 24.04
+baseline). `skate create node` checks the kernel and any installed podman before it
+changes anything on the node; a podman it installs itself is checked right after. Either
+check fails with the installed and minimum versions.
+
 
 ## Developing
 
@@ -135,3 +233,92 @@ docker run --privileged --rm tonistiigi/binfmt --install amd64
 sudo apt-get install -y gcc make libssl-dev pkg-config protobuf-compiler
 ```
 
+# Node access
+
+Skate uses separate credentials for routine deployment and node administration. The
+cluster's `default-user` and `default-key` are the deploy SSH credentials; per-node
+`user` and `key` override them. `admin-user` and `admin-key` select the administrator
+SSH account and key, with optional per-node `admin-user` and `admin-key` overrides.
+Older configuration files remain valid. If no admin credential is configured, Skate
+falls back to the deploy credential and prints a warning.
+
+Provision deploy public keys in the `skate-deploy` account's `authorized_keys` with
+this forced-command format (the node setup generates it):
+
+```text
+restrict,command="skatelet gateway-client --id <name>" <key>
+```
+
+The gateway accepts one allowlisted request through a root-owned socket. **No
+deploy-path operation ever runs caller-controlled code as the deploy UID.** The
+`skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
+jobs there.
+
+## The sudo password
+
+Admin operations (`create node`, `upgrade node`, `apply`/`delete` in the `skate`
+namespace, `rollout`, `cluster reschedule`) elevate with `sudo -k -S` on the admin
+account, so it needs a sudo password; `NOPASSWD` sudo is refused. By default Skate
+prompts for it on the terminal once per command and asks again if sudo rejects it.
+
+For automation, the global `--sudo-password-stdin` flag reads the password instead as
+the first line of stdin:
+
+```shell
+printf '%s\n' "$PW" | skate create node --sudo-password-stdin --name node-1 ...
+```
+
+Stdin is read once, when the command starts, and anything after the first line is left
+for the command, so `skate apply -f -` takes the password line followed by the
+manifests. A password sudo rejects is an error, not a new prompt. Don't pass the
+password on the command line or in the environment.
+
+`sind create` does this for its nodes. It configures the `sind` cluster with
+`admin_user: skate`, `default_user: skate-deploy`, and `admin_key` and `default_key` both set
+to `--ssh-private-key`
+(the deploy key comes from its `.pub`), and pipes the sudo password to
+`skate create node --sudo-password-stdin`. The password is the first line of
+`--sudo-password-file`, or by default `skate-test`, the test-only password the sind
+images set.
+
+## Test clusters
+
+For Linux builds on an Apple Silicon Mac, run `make linux-build`. This builds
+`skate` and `skatelet` in the persistent `skate-builder` Lima VM and copies them
+to `target/linux-aarch64/`. Stop it with `hack/lima-build stop`; the VM keeps its
+Rust build cache for later runs.
+
+To create a Lima test cluster, provide an SSH key and run:
+
+```sh
+SSH_PRIVATE_KEY=~/.ssh/id_ed25519 SSH_PUBLIC_KEY=~/.ssh/id_ed25519.pub DRIVER=lima DISTRO=ubuntu hack/clusterplz create
+DRIVER=lima hack/clusterplz skate
+```
+
+`skate` prompts for the `skateadmin` sudo password on each node. It defaults to
+`skate-test`; set `SKATEADMIN_PASSWORD` to change it. Remove the cluster with
+`DRIVER=lima hack/clusterplz remove`.
+
+### End-to-end tests
+
+`tests/e2e_test.rs` runs only when `SKATE_E2E` is set. It drives `target/debug/skate`
+against a running cluster, chosen with these environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SKATE_E2E_CONTEXT` | `sind` | skate context to test |
+| `SKATE_E2E_NODES` | `sind-node-1,sind-node-2` | comma-separated node names |
+| `SKATE_E2E_CONFIG` | `~/.skate/config.yaml` | skate config file, passed as `--skateconfig` |
+
+To run it against a Lima cluster, write its config and point the tests at it:
+
+```sh
+SSH_PRIVATE_KEY=~/.ssh/id_ed25519 DRIVER=lima hack/clusterplz config > /tmp/skate-e2e.yaml
+SSH_AUTH_SOCK= SKATE_E2E=1 SKATE_E2E_CONTEXT=clusterplz SKATE_E2E_NODES=node-1,node-2 \
+  SKATE_E2E_CONFIG=/tmp/skate-e2e.yaml cargo test --test e2e_test -- --nocapture
+```
+
+`clusterplz config` prints the `clusterplz` context: `skateadmin` as the admin user,
+`skate-deploy` as the deploy user, and each node's host, peer host and subnet. The
+tests deploy with the deploy key and check nodes with `skate node-shell`, which uses the
+admin key and needs no sudo password.

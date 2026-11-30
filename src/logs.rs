@@ -27,45 +27,6 @@ pub struct LogArgs {
     identifier: String,
 }
 
-impl LogArgs {
-    pub fn to_podman_log_args(&self) -> Vec<String> {
-        let mut cmd: Vec<_> = ["sudo", "podman", "pod", "logs", "--names", "--timestamps"]
-            .map(String::from)
-            .to_vec();
-
-        if self.follow {
-            cmd.push("--follow".to_string());
-        }
-        if self.tail > 0 {
-            let tail = format!("--tail {}", &self.tail);
-            cmd.push(tail);
-        }
-        cmd
-    }
-
-    pub fn to_journalctl_args(&self) -> Vec<String> {
-        let mut cmd: Vec<_> = [
-            "sudo",
-            "journalctl",
-            "--output",
-            "short-iso-precise",
-            "--quiet",
-        ]
-        .map(String::from)
-        .to_vec();
-
-        if self.follow {
-            cmd.push("-f".to_string());
-        }
-        if self.tail > 0 {
-            let tail = format!("-n {}", &self.tail);
-            cmd.push(tail);
-        }
-        cmd.push("-u".to_string());
-        cmd
-    }
-}
-
 pub trait LogsDeps: With<dyn SshManager> {}
 
 pub struct Logs<D: LogsDeps> {
@@ -125,16 +86,10 @@ impl<D: LogsDeps> Logs<D> {
         _ns: String,
         args: &LogArgs,
     ) -> Result<(), SkateError> {
-        let mut cmd = args.to_podman_log_args();
-
-        cmd.push(name.to_string());
-
-        let cmd = cmd.join(" ");
-
         let fut: FuturesUnordered<_> = conns
             .clients
             .iter()
-            .map(|c| c.execute_stdout(&cmd, false, false))
+            .map(|c| c.logs("pod", name, &_ns, args.follow, args.tail))
             .collect();
 
         let result: Vec<_> = fut.collect().await;
@@ -167,29 +122,12 @@ impl<D: LogsDeps> Logs<D> {
         ns: String,
         args: &LogArgs,
     ) -> Result<(), SkateError> {
-        let log_cmd = args.to_podman_log_args().join(" ");
-
-        let cmd = format!(
-            "for id in $(sudo podman pod ls --filter label=skate.io/{}={} --filter label=skate.io/namespace={} -q); do {} $id & done; wait;",
-            resource_type.to_string().to_lowercase(),
-            name,
-            ns,
-            log_cmd
-        );
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(100);
-
+        let kind = resource_type.to_string().to_lowercase();
         let fut: FuturesUnordered<_> = conns
             .clients
             .iter()
-            .map(|c| c.execute_to_sender(&cmd, tx.clone()))
+            .map(|c| c.logs(&kind, name, &ns, args.follow, args.tail))
             .collect();
-
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                print!("{}", msg);
-            }
-        });
 
         let result: Vec<_> = fut.collect().await;
 
@@ -220,24 +158,12 @@ impl<D: LogsDeps> Logs<D> {
         ns: String,
         args: &LogArgs,
     ) -> Result<(), SkateError> {
-        let mut cmd = args.to_journalctl_args();
-        cmd.push(format!("skate-{}-{}.{}.service", resource_type, name, ns));
-
-        let cmd = cmd.join(" ");
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(100);
-
+        let kind = resource_type.to_string().to_lowercase();
         let fut: FuturesUnordered<_> = conns
             .clients
             .iter()
-            .map(|c| c.execute_to_sender(&cmd, tx.clone()))
+            .map(|c| c.logs(&kind, name, &ns, args.follow, args.tail))
             .collect();
-
-        tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                print!("{}", msg);
-            }
-        });
 
         let result: Vec<_> = fut.collect().await;
 

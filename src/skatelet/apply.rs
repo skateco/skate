@@ -10,11 +10,13 @@ use crate::controllers::ingress::IngressController;
 use crate::controllers::pod::PodController;
 use crate::controllers::secret::SecretController;
 use crate::controllers::service::ServiceController;
-use crate::deps::{With, WithDB};
+use crate::deps::{With, WithDB, WithPolicy};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
 use crate::skatelet::VAR_PATH;
 use crate::supported_resources::SupportedResources;
+use crate::validation::validate_resource_names;
+use serde::Deserialize;
 use std::io::Read;
 
 #[derive(Debug, Args)]
@@ -37,7 +39,7 @@ pub enum StdinCommand {
     Stdin {},
 }
 
-pub trait ApplyDeps: With<dyn ShellExec> + WithDB {}
+pub trait ApplyDeps: With<dyn ShellExec> + WithDB + WithPolicy {}
 
 pub async fn apply<D: ApplyDeps>(deps: D, apply_args: ApplyArgs) -> Result<(), SkateError> {
     let manifest = match apply_args.command {
@@ -49,35 +51,61 @@ pub async fn apply<D: ApplyDeps>(deps: D, apply_args: ApplyArgs) -> Result<(), S
         }
     };
 
-    let object: SupportedResources =
-        serde_yaml::from_str(&manifest).expect("failed to deserialize manifest");
-    apply_supported_resource(deps, &object).await
+    let objects = parse_resources(&manifest)?;
+    if objects.len() != 1 {
+        return Err(format!("expected one resource, got {}", objects.len()).into());
+    }
+    apply_supported_resource(deps, &objects[0]).await
 }
 
-async fn apply_supported_resource<D: ApplyDeps>(
+/// Parses every YAML document in `manifest` as a `SupportedResources` in the form the
+/// client sends (already fixed up). Empty documents are skipped. Shared by `skatelet
+/// apply`, `skatelet delete -` and the gateway so they all read manifests the same way.
+pub(crate) fn parse_resources(manifest: &str) -> Result<Vec<SupportedResources>, SkateError> {
+    let mut resources = vec![];
+    for document in serde_yaml::Deserializer::from_str(manifest) {
+        let value = serde_yaml::Value::deserialize(document)
+            .map_err(|e| anyhow::anyhow!(e).context("failed to read manifest document"))?;
+        if value.is_null() {
+            continue;
+        }
+        let resource: SupportedResources = serde_yaml::from_value(value)
+            .map_err(|e| anyhow::anyhow!(e).context("failed to deserialize manifest"))?;
+        resources.push(resource);
+    }
+    Ok(resources)
+}
+
+pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
     deps: D,
     object: &SupportedResources,
 ) -> Result<(), SkateError> {
+    validate_resource_names(object)?;
+
     let execer = With::<dyn ShellExec>::get;
+    // Only resources that play something through podman need the policy, so a broken
+    // policy file doesn't block services or ingresses. Admission itself happens in the
+    // controllers (and `apply_play`), before anything is stored or started.
+    let policy = || deps.get_policy();
 
     match object {
         SupportedResources::Deployment(deployment) => {
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = DeploymentController::new(deps.get_db(), execer(&deps), pod_controller);
-            ctrl.apply(deployment).await?;
+            ctrl.apply(deployment, &policy()?).await?;
         }
         SupportedResources::DaemonSet(daemonset) => {
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = DaemonSetController::new(deps.get_db(), execer(&deps), pod_controller);
-            ctrl.apply(daemonset).await?;
+            ctrl.apply(daemonset, &policy()?).await?;
         }
         SupportedResources::Pod(pod) => {
             let ctrl = PodController::new(execer(&deps));
-            ctrl.apply(pod)?;
+            ctrl.apply(pod, &policy()?)?;
         }
         SupportedResources::Secret(secret) => {
             let ctrl = SecretController::new(execer(&deps));
-            ctrl.apply(secret)?;
+            ctrl.apply(secret, &policy()?)?;
         }
         SupportedResources::Ingress(ingress) => {
             let ctrl = IngressController::new(deps.get_db(), execer(&deps));
@@ -85,7 +113,7 @@ async fn apply_supported_resource<D: ApplyDeps>(
         }
         SupportedResources::CronJob(cron) => {
             let ctrl = CronjobController::new(deps.get_db(), execer(&deps));
-            ctrl.apply(cron).await?;
+            ctrl.apply(cron, &policy()?).await?;
         }
         SupportedResources::Service(service) => {
             let ctrl = ServiceController::new(
@@ -104,4 +132,146 @@ async fn apply_supported_resource<D: ApplyDeps>(
         SupportedResources::Namespace(_) => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::Policy;
+    use crate::skatelet::database::resource::{ResourceType, get_resource};
+    use crate::test_helpers::deps::TestDeps;
+
+    impl ApplyDeps for TestDeps {}
+
+    fn resource(yaml: &str) -> SupportedResources {
+        let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+    }
+
+    fn no_grants() -> Policy {
+        Policy::defaults_only("/etc/skate/policy.yaml")
+    }
+
+    const PRIVILEGED_POD: &str = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: app
+  namespace: web
+spec:
+  containers:
+  - name: app
+    image: busybox
+    securityContext:
+      privileged: true
+"#;
+
+    const PRIVILEGED_TEMPLATE: &str = r#"
+  template:
+    metadata:
+      labels: {app: app}
+    spec:
+      containers:
+      - name: app
+        image: busybox
+        securityContext:
+          privileged: true
+"#;
+
+    #[tokio::test]
+    async fn rejected_pod_never_reaches_podman() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let err = apply_supported_resource(deps.clone(), &resource(PRIVILEGED_POD))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("privileged"), "{}", msg);
+        assert!(msg.contains("\"web\""), "{}", msg);
+        assert!(msg.contains("/etc/skate/policy.yaml"), "{}", msg);
+        assert!(deps.exec.calls().is_empty(), "{:?}", deps.exec.calls());
+    }
+
+    #[tokio::test]
+    async fn admitted_pod_is_played() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let yaml = PRIVILEGED_POD.replace("privileged: true", "privileged: false");
+        apply_supported_resource(deps.clone(), &resource(&yaml))
+            .await
+            .unwrap();
+        let calls = deps.exec.podman_calls();
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        assert!(calls[0].starts_with("podman play kube "), "{:?}", calls);
+    }
+
+    #[tokio::test]
+    async fn pod_rejected_when_policy_cannot_load() {
+        let deps = TestDeps::new(None).await;
+        let yaml = PRIVILEGED_POD.replace("privileged: true", "privileged: false");
+        assert!(
+            apply_supported_resource(deps.clone(), &resource(&yaml))
+                .await
+                .is_err()
+        );
+        assert!(deps.exec.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejected_deployment_template_is_not_stored() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let yaml = format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\n  namespace: web\nspec:\n  replicas: 1\n  selector: {{}}\n{}",
+            PRIVILEGED_TEMPLATE
+        );
+        let err = apply_supported_resource(deps.clone(), &resource(&yaml))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("privileged"), "{}", err);
+        assert!(deps.exec.calls().is_empty());
+        let stored = get_resource(&deps.db, &ResourceType::Deployment, "app", "web")
+            .await
+            .unwrap();
+        assert!(stored.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_daemonset_template_is_not_stored() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let yaml = format!(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata:\n  name: agent\n  namespace: web\nspec:\n  selector: {{}}\n{}",
+            PRIVILEGED_TEMPLATE
+        );
+        let err = apply_supported_resource(deps.clone(), &resource(&yaml))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("privileged"), "{}", err);
+        assert!(deps.exec.calls().is_empty());
+        let stored = get_resource(&deps.db, &ResourceType::DaemonSet, "agent", "web")
+            .await
+            .unwrap();
+        assert!(stored.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_cronjob_is_not_stored_or_run() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let template = PRIVILEGED_TEMPLATE
+            .lines()
+            .map(|l| format!("      {}", l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let yaml = format!(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: backup\n  namespace: web\nspec:\n  schedule: \"* * * * *\"\n  jobTemplate:\n    spec:\n{}",
+            template
+        );
+        let err = apply_supported_resource(deps.clone(), &resource(&yaml))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("privileged"), "{}", err);
+        // no podman, no systemctl
+        assert!(deps.exec.calls().is_empty(), "{:?}", deps.exec.calls());
+        let stored = get_resource(&deps.db, &ResourceType::CronJob, "backup", "web")
+            .await
+            .unwrap();
+        assert!(stored.is_none());
+    }
 }

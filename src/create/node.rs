@@ -1,38 +1,32 @@
-use crate::apply::{Apply, ApplyArgs};
+use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::config::{Cluster, Config, Node};
 use crate::create::CreateDeps;
 use crate::errors::SkateError;
-use crate::node_client::{NodeClient, NodeClients};
+use crate::node_client::{NodeClient, NodeClients, SecretValues};
+use crate::node_spec::{NodeSpec, PODMAN_VERSION_SEMVER_REQUEST, validate_podman_version_req};
 use crate::refresh::Refresh;
 use crate::scheduler::{DefaultScheduler, Scheduler};
-use crate::skate::{ConfigFileArgs, Distribution};
-use crate::skatelet::VAR_PATH;
+use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
-use crate::util::{
-    CHECKBOX_EMOJI, CROSS_EMOJI, ImageTagFormat, RE_CIDR, RE_HOST_SEGMENT, RE_IP,
-    split_container_image, transfer_file_cmd,
-};
-use crate::{oci, template, util};
+use crate::upgrade::{converge_node, skatelet_binary};
+use crate::util::{RE_CIDR, RE_HOST_SEGMENT, RE_IP};
+use crate::validation::validate_resource_names;
 use anyhow::anyhow;
 use clap::Args;
 use itertools::Itertools;
-use k8s_openapi::api::apps::v1::DaemonSet;
-use semver::{Version, VersionReq};
-use serde_json::json;
-use std::collections::HashMap;
+use serde::Deserialize;
 use std::error::Error;
-use std::fs::File;
-use std::io::Write;
+use std::sync::Arc;
 use validator::Validate;
 
 const COREDNS_MANIFEST: &str = include_str!("../../manifests/coredns.yaml");
 const INGRESS_MANIFEST: &str = include_str!("../../manifests/ingress.yaml");
 
-const CONTAINERS_CONF: &str = include_str!("../resources/containers.conf");
-
-const PODMAN_VERSION_SEMVER_REQUEST: &str = ">=3.0.0";
+// The floor tested for userns=auto (design.md D1): Ubuntu 24.04 ships podman 4.9.3 on
+// kernel 6.8. Older versions are unsupported rather than known broken.
+const MIN_KERNEL_VERSION: (u32, u32) = (6, 8);
 
 #[derive(Debug, Args, Validate)]
 pub struct CreateNodeArgs {
@@ -60,106 +54,21 @@ pub struct CreateNodeArgs {
         long_help = "Subnet cidr for podman network (must be unique range per host)"
     )]
     subnet_cidr: String,
+    #[arg(
+        long,
+        long_help = "Install this local skatelet binary instead of the latest release. It must be built for the node's platform."
+    )]
+    skatelet_binary: Option<String>,
 
     #[command(flatten)]
     config: ConfigFileArgs,
 }
 
-trait CommandVariant {
-    fn system_update(&self) -> String;
-    fn install_podman(&self) -> String;
-    fn install_keepalived(&self) -> String;
-    fn remove_kernel_security(&self) -> String;
-
-    fn configure_etc_containers_registries(&self) -> String;
-
-    fn configure_firewall(&self) -> String;
-}
-
-struct UbuntuProvisioner {}
-struct FedoraProvisioner {}
-
-struct FedoraCoreosProvisioner {}
-
-impl CommandVariant for UbuntuProvisioner {
-    fn system_update(&self) -> String {
-        "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y upgrade".into()
-    }
-
-    fn install_podman(&self) -> String {
-        "sudo apt-get install -y podman".into()
-    }
-    fn install_keepalived(&self) -> String {
-        "sudo apt-get install -y keepalived".into()
-    }
-
-    fn remove_kernel_security(&self) -> String {
-        "sudo aa-teardown && sudo apt purge -y apparmor".into()
-    }
-    fn configure_etc_containers_registries(&self) -> String {
-        "".into()
-    }
-
-    fn configure_firewall(&self) -> String {
-        "".into()
-    }
-}
-
-impl CommandVariant for FedoraProvisioner {
-    fn system_update(&self) -> String {
-        // fedora seems to be dodgy here so we don't error if it fails
-        "sudo dnf -y check-update; sudo dnf -y upgrade || exit 0".into()
-    }
-
-    fn install_podman(&self) -> String {
-        "sudo dnf -y install podman".into()
-    }
-
-    fn install_keepalived(&self) -> String {
-        "sudo dnf -y install keepalived".into()
-    }
-
-    fn remove_kernel_security(&self) -> String {
-        "sudo setenforce 0; sudo sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config"
-            .into()
-    }
-
-    fn configure_etc_containers_registries(&self) -> String {
-        r#"sudo bash -c "sed -i 's|^[\#]\?short-name-mode\s\?=.*|short-name-mode=\"permissive\"|g' /etc/containers/registries.conf""#.into()
-    }
-
-    fn configure_firewall(&self) -> String {
-        "sudo systemctl stop firewalld; sudo systemctl disable firewalld".into()
-    }
-}
-
-impl CommandVariant for FedoraCoreosProvisioner {
-    fn system_update(&self) -> String {
-        "".into()
-    }
-
-    fn install_podman(&self) -> String {
-        "".into()
-    }
-
-    fn install_keepalived(&self) -> String {
-        "".into()
-    }
-
-    fn remove_kernel_security(&self) -> String {
-        "sudo setenforce 0; sudo sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config"
-            .into()
-    }
-
-    fn configure_etc_containers_registries(&self) -> String {
-        r#"sudo bash -c "sed -i 's|^[\#]\?short-name-mode\s\?=.*|short-name-mode=\"permissive\"|g' /etc/containers/registries.conf""#.into()
-    }
-
-    fn configure_firewall(&self) -> String {
-        "".into()
-    }
-}
-
+/// Provisions a node: checks it, then stages the skatelet binary and a node spec and
+/// runs `skatelet admin setup` in one password-authenticated sudo elevation (design.md
+/// D5). Then it re-runs setup on the existing nodes so they learn the new peer, and
+/// applies the cluster manifests. Every elevation shares one `AdminSession`, so the sudo
+/// password is prompted once for the whole command.
 pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Result<(), SkateError> {
     args.validate()?;
     let mut config = Config::load(Some(args.config.skateconfig.clone()))?;
@@ -182,6 +91,8 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         port: args.port,
         user: args.user.clone(),
         key: args.key.clone(),
+        admin_user: None,
+        admin_key: None,
         subnet_cidr: args.subnet_cidr.clone(),
     };
 
@@ -196,205 +107,124 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     config.replace_cluster(&cluster)?;
 
-    config.persist(Some(args.config.skateconfig.clone()))?;
-
     let conn = deps
         .get()
-        .node_connect(&cluster, &node)
+        .node_connect_admin(&cluster, &node)
         .await
         .map_err(|e| -> Box<dyn Error> { anyhow!("{}", e).into() })?;
-    let info = conn.get_node_system_info().await?;
+    let info = conn.get_node_bootstrap_info().await?;
 
     println!("{:}", &info.platform);
 
-    match info.skatelet_version.as_ref() {
-        None => {
-            // install skatelet
-            conn.install_skatelet(info.platform.clone()).await?;
-        }
-        Some(v) => {
-            println!(
-                "skatelet version {} already installed {} ",
-                v, CHECKBOX_EMOJI
-            )
-        }
+    // Check the runtime floor before changing anything, on the node or in the config.
+    // A podman that isn't installed yet is checked by setup after installing it.
+    let kernel = conn.execute("uname -r", false).await?;
+    validate_kernel_version(kernel.trim())?;
+    if let Some(version) = info.podman_version.as_ref() {
+        validate_podman_version_req(version, PODMAN_VERSION_SEMVER_REQUEST)?;
     }
-    let provisioner: Box<dyn CommandVariant> = match info.platform.distribution {
-        Distribution::Debian | Distribution::Raspbian | Distribution::Ubuntu => {
-            Box::new(UbuntuProvisioner {})
-        }
-        Distribution::Fedora => Box::new(FedoraProvisioner {}),
-        Distribution::FedoraCoreOs => Box::new(FedoraCoreosProvisioner {}),
-        Distribution::Unknown => {
-            return Err(anyhow!("unknown distribution").into());
-        }
-    };
-
-    conn.execute_stdout(&provisioner.system_update(), true, true)
-        .await?;
-
-    match info.podman_version.as_ref() {
-        Some(version) => {
-            validate_podman_version(version)?;
-
-            println!(
-                "podman version {} already installed {} ",
-                version, CHECKBOX_EMOJI
-            )
-        }
-        // instruct on installing newer podman version
-        None => {
-            let command = provisioner.install_podman();
-
-            let installed = {
-                println!("installing podman");
-                let result = conn.execute_stdout(&command, true, true).await;
-                match result {
-                    Ok(_) => {
-                        println!("podman installed successfully {} ", CHECKBOX_EMOJI);
-                        true
-                    }
-                    Err(e) => {
-                        println!("failed to install podman {} :\n{}", CROSS_EMOJI, e);
-                        false
-                    }
-                }
-            };
-
-            if !installed {
-                return Err(anyhow!(
-                    "podman not installed, see https://podman.io/docs/installation"
-                )
-                .into());
-            }
-        }
+    let spec = NodeSpec::generate(&cluster, &node, &info.platform)?;
+    // Without a deploy key the node would get an empty authorized_keys and no way to
+    // reach the gateway, and later deploy connections fail with confusing auth errors.
+    if spec.deploy.keys.is_empty() {
+        return Err(anyhow!(
+            "no deploy key configured for cluster {}: set deploy_keys, or default_key (whose .pub is used), in the cluster config",
+            cluster.name
+        )
+        .into());
     }
-
-    // enable the restart service
-    conn.execute_stdout("sudo systemctl enable podman-restart.service && sudo systemctl start podman-restart.service", true, true).await?;
-
-    let (all_conns, _) = deps.get().cluster_connect(&cluster).await;
-    let all_conns = &all_conns.unwrap_or(NodeClients { clients: vec![] });
-
-    let skate_dirs: [&str; 4] = [
-        &format!("{VAR_PATH}/ingress"),
-        &format!("{VAR_PATH}/ingress/letsencrypt_storage"),
-        &format!("{VAR_PATH}/dns"),
-        &format!("{VAR_PATH}/keepalived"),
-    ];
-
-    conn.execute_stdout(
-        &format!("sudo mkdir -p {}", skate_dirs.join(" ")),
-        true,
-        true,
-    )
-    .await?;
-
-    // copy rsyslog config
-    conn.execute_stdout(
-        &util::transfer_file_cmd(
-            include_str!("../resources/10-skate.conf"),
-            "/etc/rsyslog.d/10-skate.conf",
-        ),
-        true,
-        true,
-    )
-    .await?;
-
-    // ensure syslog user exists
-    conn.execute_stdout(
-        "sudo useradd syslog -g adm || echo \"syslog user already exists\"",
-        true,
-        true,
-    )
-    .await?;
-
-    conn.execute_stdout(
-        "sudo chown syslog:adm /etc/rsyslog.d/10-skate.conf",
-        true,
-        true,
-    )
-    .await?;
-
-    conn.execute_stdout("sudo touch /var/log/skate.log", true, true)
-        .await?;
-
-    conn.execute_stdout("sudo chown syslog:adm /var/log/skate.log", true, true)
-        .await?;
-    // particularly important for fedora
-    conn.execute_stdout(
-        "sudo mkdir -p /var/lib/rsyslog && sudo chown syslog:adm /var/lib/rsyslog",
-        true,
-        true,
-    )
-    .await?;
-    // restart rsyslog
-    conn.execute_stdout("sudo systemctl restart rsyslog", true, true)
-        .await?;
-
-    let (coredns_image, coredns_tag) = get_coredns_image()?;
-
-    if matches!(coredns_tag, ImageTagFormat::None) {
-        return Err(anyhow!("coredns image tag not found").into());
-    }
-
-    setup_networking(
-        &conn,
-        all_conns,
-        &cluster,
-        &node,
-        coredns_image,
-        coredns_tag,
-        provisioner,
-    )
-    .await?;
+    let spec_json = serde_json::to_vec_pretty(&spec)?;
 
     config.persist(Some(args.config.skateconfig.clone()))?;
 
+    let binary = skatelet_binary(&info.platform, args.skatelet_binary.as_deref()).await?;
+    let session = Arc::new(AdminSession::for_cli());
+    let admin = session.cluster(&cluster.name);
+    conn.admin_provision(admin, Some(&binary), &spec_json)
+        .await?;
+
+    let (all_conns, errors) = deps.get().cluster_connect_admin(&cluster).await;
+    if let Some(errors) = errors {
+        for e in errors.errors {
+            eprintln!("{} - {}", e.node_name, e.error)
+        }
+    }
+    let all_conns = &all_conns.unwrap_or(NodeClients { clients: vec![] });
+
+    // The new node got its peers from its spec. The existing nodes learn about it by
+    // converging to their regenerated specs, which carry the new peer list.
+    for other in all_conns
+        .clients
+        .iter()
+        .filter(|c| c.node_name() != node.name)
+    {
+        reconfigure_node(other.as_ref(), admin, &cluster).await?;
+    }
+
     // Refresh state so that we can apply coredns later
-    let state = Refresh::<D>::refreshed_state(&cluster.name, all_conns, &config).await?;
+    let state = Refresh::<D>::refreshed_state_with_secret_values(
+        &cluster.name,
+        all_conns,
+        &config,
+        SecretValues::Include(admin),
+    )
+    .await?;
 
-    install_cluster_manifests(deps, &args.config, &cluster).await?;
+    let scheduler = DefaultScheduler::with_admin_session(session.clone());
+    install_cluster_manifests_with(deps, &args.config, &cluster, &scheduler).await?;
 
-    propagate_static_resources(&config, all_conns, &node, &state).await?;
+    propagate_static_resources(&scheduler, all_conns, &node, &state).await?;
 
     Ok(())
 }
 
-fn validate_podman_version(version: &str) -> Result<(), Box<dyn Error>> {
-    // HACK since I can't get the request to make semver accept the rc
-    // TODO - check later if the request can be formulated to do this
-    let version = version.split('-').collect_vec();
-    let version = version.get(0).unwrap();
+/// Converges an existing node to its regenerated spec with the skatelet already
+/// installed there. Used for peer and policy changes.
+pub(crate) async fn reconfigure_node(
+    conn: &dyn NodeClient,
+    admin: ClusterAdmin<'_>,
+    cluster: &Cluster,
+) -> Result<(), Box<dyn Error>> {
+    let name = conn.node_name();
+    let node = cluster
+        .nodes
+        .iter()
+        .find(|n| n.name == name)
+        .ok_or_else(|| anyhow!("{} is not in the cluster config", name))?;
+    let info = conn.get_node_bootstrap_info().await?;
+    converge_node(conn, admin, cluster, node, &info.platform, None).await
+}
 
-    let req = VersionReq::parse(PODMAN_VERSION_SEMVER_REQUEST).unwrap();
-    let version = Version::parse(version).unwrap();
+/// Checks `uname -r` output (eg `6.8.0-142-generic`) against `MIN_KERNEL_VERSION`.
+fn validate_kernel_version(installed: &str) -> Result<(), Box<dyn Error>> {
+    let (min_major, min_minor) = MIN_KERNEL_VERSION;
+    let parse_err = || {
+        anyhow!(
+            "failed to parse installed kernel version {:?} (minimum {}.{})",
+            installed,
+            min_major,
+            min_minor
+        )
+    };
+    let release = installed
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()
+        .unwrap_or_default();
+    let mut parts = release.split('.').map(str::parse::<u32>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return Err(parse_err().into());
+    };
 
-    if !req.matches(&version) {
+    if (major, minor) < MIN_KERNEL_VERSION {
         return Err(anyhow!(
-                    "podman version {} does not match constraint {}, see https://podman.io/docs/installation",
-                    version,
-                    PODMAN_VERSION_SEMVER_REQUEST
-                )
-            .into());
+            "installed kernel version {} is below the minimum {}.{}",
+            installed,
+            min_major,
+            min_minor
+        )
+        .into());
     }
     Ok(())
-}
-
-fn get_coredns_image() -> Result<(String, ImageTagFormat), Box<dyn Error>> {
-    let manifest: DaemonSet = serde_yaml::from_str(COREDNS_MANIFEST)?;
-
-    let image = manifest
-        .spec
-        .and_then(|s| s.template.spec.and_then(|t| t.containers[0].image.clone()));
-
-    if image.is_none() {
-        return Err(anyhow!("failed to get coredns image").into());
-    }
-
-    let image = image.unwrap();
-
-    Ok(split_container_image(&image))
 }
 
 // propagate existing resources to new node, such as secrets, ingress, services
@@ -402,7 +232,7 @@ fn get_coredns_image() -> Result<(String, ImageTagFormat), Box<dyn Error>> {
 // TODO - do some kind of lookup and merge
 // could be to take only resources that are the same on all nodes, log others
 async fn propagate_static_resources(
-    _conf: &Config,
+    scheduler: &DefaultScheduler,
     all_conns: &NodeClients,
     node: &Node,
     state: &ClusterState,
@@ -436,12 +266,11 @@ async fn propagate_static_resources(
             .unwrap(),
     ];
 
-    let scheduler = DefaultScheduler::new();
-
     // TODO - remove
     scheduler
         .schedule(all_conns, &mut filtered_state, all_manifests, false)
-        .await?;
+        .await?
+        .check()?;
 
     Ok(())
 }
@@ -482,357 +311,82 @@ fn template_coredns_manifest(config: &Cluster) -> String {
     coredns_yaml
 }
 
+/// Applies the cluster manifests (coredns, nginx ingress) to every node. They live in
+/// the admin-only `skate` namespace, so they go through the admin path.
 pub async fn install_cluster_manifests<D: CreateDeps>(
     deps: &D,
     args: &ConfigFileArgs,
     config: &Cluster,
 ) -> Result<(), Box<dyn Error>> {
+    install_cluster_manifests_with(deps, args, config, &DefaultScheduler::new()).await
+}
+
+/// The cluster manifests: coredns, templated for the cluster's nodes, and nginx ingress.
+///
+/// coredns listens on port 53 and 5533. Port 53 serves .cluster.skate by forwarding to
+/// all coredns instances on port 5553, using the gathersrv plugin.
+fn cluster_manifests(cluster: &Cluster) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+    let mut resources = vec![];
+    for yaml in [
+        template_coredns_manifest(cluster),
+        INGRESS_MANIFEST.to_string(),
+    ] {
+        for doc in serde_yaml::Deserializer::from_str(&yaml) {
+            let value = serde_yaml::Value::deserialize(doc)?;
+            if let serde_yaml::Value::Mapping(_) = value {
+                let resource = SupportedResources::try_from(&value)?.fixup()?;
+                validate_resource_names(&resource).map_err(|e| anyhow!("{}: {}", resource, e))?;
+                resources.push(resource);
+            }
+        }
+    }
+    Ok(resources)
+}
+
+/// Applies the cluster manifests with `scheduler`, so a caller can share its admin
+/// session.
+async fn install_cluster_manifests_with<D: CreateDeps>(
+    deps: &D,
+    args: &ConfigFileArgs,
+    cluster: &Cluster,
+    scheduler: &DefaultScheduler,
+) -> Result<(), Box<dyn Error>> {
     println!("applying cluster manifests");
-    // COREDNS
-    // coredns listens on port 53 and 5533
-    // port 53 serves .cluster.skate by forwarding to all coredns instances on port 5553
-    // uses gathersrv plugin
-    let coredns_yaml = template_coredns_manifest(config);
+    let config = Config::load(Some(args.skateconfig.clone()))?;
+    let resources = cluster_manifests(cluster)?;
 
-    let coredns_yaml_path = format!("/tmp/skate-coredns.yaml");
-    let mut file = File::create(&coredns_yaml_path)?;
-    file.write_all(coredns_yaml.as_bytes())?;
-
-    Apply::<D>::apply(
-        deps,
-        ApplyArgs {
-            filename: vec![coredns_yaml_path],
-            grace_period: 0,
-            config: args.clone(),
-            dry_run: false,
-        },
-    )
-    .await?;
-
-    // nginx ingress
-
-    let nginx_yaml_path = "/tmp/skate-nginx-ingress.yaml".to_string();
-    let mut file = File::create(&nginx_yaml_path)?;
-    file.write_all(INGRESS_MANIFEST.as_bytes())?;
-
-    Apply::<D>::apply(
-        deps,
-        ApplyArgs {
-            filename: vec![nginx_yaml_path],
-            grace_period: 0,
-            config: args.clone(),
-            dry_run: false,
-        },
-    )
-    .await?;
-
-    Ok(())
-}
-
-// TODO don't run things unless they need to be
-async fn setup_networking(
-    conn: &Box<dyn NodeClient>,
-    all_conns: &NodeClients,
-    cluster_conf: &Cluster,
-    node: &Node,
-    coredns_image: String,
-    coredns_tag: ImageTagFormat,
-    provisioner: Box<dyn CommandVariant>,
-) -> Result<(), Box<dyn Error>> {
-    let network_backend = "netavark";
-
-    conn.execute_stdout(&provisioner.install_keepalived(), true, true)
-        .await?;
-    conn.execute_stdout(
-        &util::transfer_file_cmd(
-            include_str!("../resources/keepalived.conf"),
-            "/etc/keepalived/keepalived.conf",
-        ),
-        true,
-        true,
-    )
-    .await?;
-    conn.execute_stdout("sudo systemctl enable keepalived", true, true)
-        .await?;
-    conn.execute_stdout("sudo systemctl start keepalived", true, true)
-        .await?;
-
-    let mut handlebars = template::new();
-    handlebars
-        .register_template_string("containers", CONTAINERS_CONF)
-        .map_err(|e| anyhow!(e).context("failed to load containers conf template"))?;
-
-    let containers_conf = handlebars.render(
-        "containers",
-        &json!({
-            "default_subnet": node.subnet_cidr,
-            "network_backend": network_backend,
-        }),
-    )?;
-
-    conn.execute_stdout(
-        &transfer_file_cmd(&containers_conf, "/etc/containers/containers.conf"),
-        true,
-        true,
-    )
-    .await?;
-
-    let current_backend = conn
-        .execute(
-            "sudo podman info |grep networkBackend: | awk '{print $2}'",
-            true,
-        )
-        .await?;
-    if current_backend.trim() != network_backend {
-        // Since we've changed the network backend we need to reset
-        conn.execute_stdout("sudo podman system reset -f", true, true)
-            .await?;
-    }
-
-    let gateway = node.subnet_cidr.split(".").take(3).join(".") + ".1";
-    // only allocate from ip 10 onwards, reserves 1-9 for other stuff
-
-    match network_backend {
-        "cni" => {
-            return Err(anyhow!("cni is deprecated, use netavark").into());
-        }
-        "netavark" => {
-            setup_netavark(conn, gateway.clone(), node.subnet_cidr.clone()).await?;
-        }
-        _ => {
-            return Err(anyhow!("unknown network backend {}", network_backend).into());
+    let (conns, errors) = deps.get().cluster_connect(cluster).await;
+    if let Some(errors) = errors {
+        for e in errors.errors {
+            eprintln!("{} - {}", e.node_name, e.error)
         }
     }
+    let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
 
-    install_oci_hooks(conn).await?;
-
-    let cmd = "sudo podman run --rm busybox echo '1'";
-    conn.execute_stdout(cmd, true, true).await?;
-
-    let cmd = "sudo bash -c \"grep -q '^unqualified-search-registries' /etc/containers/registries.conf ||  echo 'unqualified-search-registries = [\\\"docker.io\\\"]' >> /etc/containers/registries.conf\"";
-    conn.execute_stdout(cmd, true, true).await?;
-
-    let cmd = provisioner.configure_etc_containers_registries();
-    if !cmd.is_empty() {
-        conn.execute_stdout(&cmd, true, true).await?
-    }
-
-    for conn in &all_conns.clients {
-        // sync peers
-        sync_peers(&conn, cluster_conf).await?
-    }
-
-    let coredns_tag = coredns_tag.to_suffix();
-
-    let cmd = format!(
-        "sudo podman image exists {coredns_image}{coredns_tag} || sudo podman pull {coredns_image}{coredns_tag}"
-    );
-    conn.execute_stdout(&cmd, true, true).await?;
-
-    // In ubuntu 24.04 there's an issue with apparmor and podman
-    // https://bugs.launchpad.net/ubuntu/+source/libpod/+bug/2040483
-
-    let cmd = "sudo systemctl list-unit-files apparmor.service";
-    let apparmor_unit_exists = conn.execute_stdout(cmd, true, true).await;
-
-    if apparmor_unit_exists.is_ok() {
-        conn.execute_stdout("sudo systemctl stop apparmor.service", true, true)
-            .await?;
-        conn.execute_stdout("sudo systemctl disable apparmor.service --now", true, true)
-            .await?;
-    }
-
-    let cmd = provisioner.remove_kernel_security();
-    _ = conn.execute_stdout(&cmd, true, true).await;
-    let cmd = provisioner.configure_firewall();
-    _ = conn.execute_stdout(&cmd, true, true).await;
-
-    // create dropin dir for resolved
-    conn.execute_stdout(
-        "sudo mkdir -p  /etc/systemd/resolved.conf.d/ /etc/dnsmasq.d/",
-        true,
-        true,
-    )
-    .await?;
-
-    conn.execute_stdout(
-        &transfer_file_cmd(
-            "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n",
-            "/etc/systemd/resolved.conf.d/skate.conf",
-        ),
-        true,
-        true,
-    )
-    .await?;
-
-    // no-resolv here is to ensure it respects our localhost upstream, otherwise it'll see localhost
-    // in /etc/resolv.conf and ignore ours
-    conn.execute_stdout(
-        &transfer_file_cmd(
-            "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\n",
-            "/etc/dnsmasq.d/skate.conf",
-        ),
-        true,
-        true,
-    )
-    .await?;
-
-    for dns_service in ["dnsmasq", "systemd-resolved"] {
-        let _ = conn
-            .execute_stdout(&format!("sudo systemctl restart {dns_service}"), true, true)
-            .await;
-    }
-
-    Ok(())
-}
-
-async fn install_oci_hooks(conn: &Box<dyn NodeClient>) -> Result<(), Box<dyn Error>> {
-    conn.execute_stdout("sudo mkdir -p /etc/containers/oci/hooks.d", true, true)
-        .await?;
-
-    let oci_poststart_hook = oci::HookConfig {
-        version: "1.0.0".to_string(),
-        hook: oci::Command {
-            path: "/usr/local/bin/skatelet".to_string(),
-            args: ["skatelet", "oci", "poststart"]
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect(),
-        },
-        when: oci::When {
-            has_bind_mounts: None,
-            annotations: Some(HashMap::from([(
-                "io.container.manager".to_string(),
-                "libpod".to_string(),
-            )])),
-            always: None,
-            commands: None,
-        },
-        stages: vec![oci::Stage::PostStart],
-    };
-    // serialize to /etc/containers/oci/hooks.d/skatelet-poststart.json
-    let serialized = serde_json::to_string(&oci_poststart_hook).unwrap();
-    let path = "/etc/containers/oci/hooks.d/skatelet-poststart.json";
-    conn.execute_stdout(
-        &util::transfer_file_cmd(serialized.as_str(), path),
-        true,
-        true,
-    )
-    .await?;
-
-    let oci_poststop = oci::HookConfig {
-        version: "1.0.0".to_string(),
-        hook: oci::Command {
-            path: "/usr/local/bin/skatelet".to_string(),
-            args: ["skatelet", "oci", "poststop"]
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect(),
-        },
-        when: oci::When {
-            has_bind_mounts: None,
-            annotations: Some(HashMap::from([(
-                "io.container.manager".to_string(),
-                "libpod".to_string(),
-            )])),
-            always: None,
-            commands: None,
-        },
-        stages: vec![oci::Stage::PostStop],
-    };
-    let serialized = serde_json::to_string(&oci_poststop).unwrap();
-    let path = "/etc/containers/oci/hooks.d/skatelet-poststop.json";
-    conn.execute_stdout(
-        &util::transfer_file_cmd(serialized.as_str(), path),
-        true,
-        true,
-    )
-    .await?;
-    Ok(())
-}
-
-async fn setup_netavark(
-    conn: &Box<dyn NodeClient>,
-    gateway: String,
-    subnet_cidr: String,
-) -> Result<(), Box<dyn Error>> {
-    println!("installing netavark");
-    // // The netavark plugin isn't actually used right now but we'll put it there just in case.
-    // // We'll use an oci hook instead.
-    // let netavark_script = general_purpose::STANDARD.encode("#!/bin/sh
-    // exec /usr/local/bin/skatelet-netavark < /dev/stdin
-    // ");
-    //
-    // conn.execute("sudo mkdir -p /usr/lib/netavark").await?;
-    //
-    // let cmd = format!("sudo bash -c 'echo {} | base64 --decode > /usr/lib/netavark/skatelet; chmod +x /usr/lib/netavark/skatelet'", netavark_script);
-    // conn.execute(&cmd).await?;
-    // // check it's ok
-
-    let netavark_config = include_str!("../resources/podman-network-netavark.json")
-        .replace("%%subnet%%", &subnet_cidr)
-        .replace("%%gateway%%", &gateway);
-
-    conn.execute_stdout(
-        &util::transfer_file_cmd(&netavark_config, "/etc/containers/networks/skate.json"),
-        true,
-        true,
-    )
-    .await?;
-    Ok(())
-}
-
-async fn sync_peers(
-    conn: &Box<dyn NodeClient>,
-    cluster_conf: &Cluster,
-) -> Result<(), Box<dyn Error>> {
-    let peers = cluster_conf
-        .nodes
-        .iter()
-        .filter(|n| n.name != conn.node_name())
-        .collect::<Vec<_>>();
-
-    let peers_args = peers
-        .iter()
-        .map(|p| format!("--peer {}:{}:{}", p.name, p.peer_host, p.subnet_cidr))
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    conn.execute_stdout(&format!("sudo skatelet peers set {peers_args}"), true, true)
-        .await?;
-    conn.execute_stdout("sudo skatelet routes", true, true)
-        .await?;
-
-    // Create systemd unit file to call the skate routes file on startup after internet
-    // TODO - only add if different
-    let path = "/etc/systemd/system/skate-routes.service";
-    let unit_file = include_str!("../resources/skate-routes.service");
-
-    conn.execute_stdout(&util::transfer_file_cmd(unit_file, path), true, true)
-        .await?;
-
-    conn.execute_stdout("sudo systemctl daemon-reload", true, true)
-        .await?;
-    conn.execute_stdout("sudo systemctl enable skate-routes.service", true, true)
-        .await?;
-    conn.execute_stdout("sudo systemctl start skate-routes.service", true, true)
-        .await?;
-
+    let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+    scheduler
+        .schedule(&conns, &mut state, resources, false)
+        .await?
+        .check()?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use crate::config::{Cluster, Node};
-    use crate::create::node::{template_coredns_manifest, validate_podman_version};
+    use crate::create::node::{template_coredns_manifest, validate_kernel_version};
     use k8s_openapi::api::apps::v1::DaemonSet;
 
     #[test]
     fn test_should_template_coredns_manifest() {
         let cluster = Cluster {
             name: "".to_string(),
+            admin_user: None,
+            admin_key: None,
             default_user: None,
             default_key: None,
+            deploy_keys: vec![],
+            policy: None,
             nodes: vec![
                 Node {
                     name: "node-1".to_string(),
@@ -938,19 +492,75 @@ pod.cluster.skate:5053 {
     }
 
     #[test]
-    fn test_validate_podman_version() {
+    fn test_validate_kernel_version() {
         let table = [
-            ("2.9.9", false),
-            ("3.0.0", true),
-            ("4.0.0", true),
-            ("5.0.0", true),
-            ("5.0.0-rc99", true),
+            ("5.15.0-91-generic", false),
+            ("6.1.0-18-amd64", false),
+            ("6.7.12", false),
+            ("6.8", true),
+            ("6.8.0-142-generic", true),
+            ("6.8.0-1012-raspi", true),
+            ("6.19.10-300.fc44.aarch64", true),
+            ("6.10.0+rpt-rpi-v8", true),
+            ("7.0.0", true),
+            ("", false),
+            ("6", false),
+            ("garbage", false),
         ];
-
         for (input, expected) in table {
-            let got = validate_podman_version(input);
-            let got = got.is_ok();
-            assert_eq!(got, expected, "input: {}", input);
+            assert_eq!(
+                validate_kernel_version(input).is_ok(),
+                expected,
+                "input: {}",
+                input
+            );
         }
+    }
+
+    #[test]
+    fn kernel_version_error_names_installed_and_minimum() {
+        let msg = validate_kernel_version("5.15.0-91-generic")
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("5.15.0-91-generic"), "{}", msg);
+        assert!(msg.contains("6.8"), "{}", msg);
+    }
+
+    #[tokio::test]
+    async fn cluster_manifests_are_applied_through_the_admin_path() {
+        use crate::scheduler::apply_on_node;
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let cluster = Cluster {
+            name: "c".to_string(),
+            admin_user: None,
+            admin_key: None,
+            default_user: None,
+            default_key: None,
+            deploy_keys: vec![],
+            policy: None,
+            nodes: vec![Node {
+                name: "node-1".to_string(),
+                peer_host: "10.0.0.1".to_string(),
+                ..Default::default()
+            }],
+        };
+        let client = MockNodeClient::new("node-1");
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        let resources = super::cluster_manifests(&cluster).unwrap();
+        let count = resources.len();
+        for r in &resources {
+            apply_on_node(&client, session.cluster("c"), r, "m")
+                .await
+                .unwrap();
+        }
+        assert!(count >= 2);
+        assert!(
+            client
+                .calls()
+                .iter()
+                .all(|(op, _)| op == "apply_resource_admin"),
+            "{:?}",
+            client.calls()
+        );
     }
 }

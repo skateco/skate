@@ -57,6 +57,16 @@ pub struct CreateClusterArgs {
     default_user: Option<String>,
     #[arg(long, long_help = "Default ssh key for connecting to nodes")]
     default_key: Option<String>,
+    #[arg(
+        long,
+        long_help = "Ssh user for admin operations (provisioning, upgrades, the skate namespace). Defaults to the deploy user."
+    )]
+    admin_user: Option<String>,
+    #[arg(
+        long,
+        long_help = "Ssh key for admin operations. Defaults to the deploy key."
+    )]
+    admin_key: Option<String>,
 }
 
 pub trait CreateDeps: With<dyn SshManager> + RefreshDeps + ApplyDeps {}
@@ -80,9 +90,13 @@ impl<D: CreateDeps> Create<D> {
         let mut config = Config::load(Some(args.skateconfig.clone()))?;
 
         let cluster = Cluster {
+            admin_user: args.admin_user,
+            admin_key: args.admin_key,
             default_key: args.default_key,
             default_user: args.default_user,
+            deploy_keys: vec![],
             name: args.name.clone(),
+            policy: None,
             nodes: vec![],
         };
 
@@ -177,13 +191,13 @@ impl<D: CreateDeps> Create<D> {
 
         let conn = conns.find(&node.node_name).unwrap();
 
-        let wait_flag = if args.args.wait { "--wait" } else { "" };
-
-        let cmd = format!(
-            "sudo skatelet create --namespace {} job {} --from {} {}",
-            &args.namespace, &wait_flag, &args.args.from, &args.args.name
-        );
-        conn.execute_stdout(&cmd, false, false).await?;
+        conn.create_job(
+            &args.namespace,
+            &args.args.from,
+            &args.args.name,
+            args.args.wait,
+        )
+        .await?;
         Ok(())
     }
 }

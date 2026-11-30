@@ -2,8 +2,17 @@ use crate::deps::With;
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
 use crate::sind::GlobalArgs;
+use anyhow::anyhow;
 use clap::Args;
 use itertools::Itertools;
+use zeroize::Zeroizing;
+
+/// The sudo password of the `skate` user in the sind images. TEST ONLY: sind nodes are
+/// throwaway local containers, and this password is public.
+pub const SIND_TEST_SUDO_PASSWORD: &str = "skate-test";
+
+/// The ssh user sind nodes are administered as (password sudo).
+const SIND_ADMIN_USER: &str = "skate";
 
 #[derive(Debug, Args, Clone)]
 pub struct CreateArgs {
@@ -29,6 +38,89 @@ pub struct CreateArgs {
         default_value_t = 2
     )]
     nodes: usize,
+    #[arg(
+        long,
+        long_help = "File whose first line is the sudo password of the `skate` user in the node image. Defaults to `skate-test`, the test-only password the sind images set."
+    )]
+    sudo_password_file: Option<String>,
+}
+
+/// The sudo password for the nodes: the first line of `file`, or the sind images'
+/// test-only default.
+fn sudo_password(file: Option<&str>) -> Result<Zeroizing<String>, SkateError> {
+    let Some(file) = file else {
+        return Ok(Zeroizing::new(SIND_TEST_SUDO_PASSWORD.to_string()));
+    };
+    let path = shellexpand::tilde(file).to_string();
+    let f = std::fs::File::open(&path)
+        .map_err(|e| anyhow!("failed to read the sudo password file {}: {}", path, e))?;
+    Ok(crate::admin_session::read_password_line(f).map_err(|e| anyhow!("{}: {:#}", path, e))?)
+}
+
+/// `skate create cluster` arguments: admin as `skate` (password sudo), deploy as
+/// `skate-deploy` with the same key, whose `.pub` becomes the deploy key.
+fn create_cluster_args(cluster: &str, private_key: &str) -> Vec<String> {
+    [
+        "create",
+        "cluster",
+        cluster,
+        "--admin-user",
+        SIND_ADMIN_USER,
+        "--admin-key",
+        private_key,
+        "--default-user",
+        crate::node_spec::DEPLOY_USER,
+        "--default-key",
+        private_key,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// `skate create node` arguments. No `--user`/`--key`: they would override the
+/// cluster's deploy credentials. The sudo password goes on stdin, never here.
+fn create_node_args(
+    name: &str,
+    peer_host: &str,
+    ssh_port: usize,
+    index: usize,
+    skatelet_binary: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "create",
+        "node",
+        "--name",
+        name,
+        "--host",
+        "127.0.0.1",
+        "--peer-host",
+        peer_host,
+        "--port",
+        &ssh_port.to_string(),
+        "--subnet-cidr",
+        &format!("20.{index}.0.0/16"),
+        "--sudo-password-stdin",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(binary) = skatelet_binary {
+        args.push("--skatelet-binary".to_string());
+        args.push(binary.to_string());
+    }
+    args
+}
+
+/// Runs `skate create node`, writing the sudo password as the first line of its stdin.
+fn create_node(
+    shell_exec: &dyn ShellExec,
+    args: &[String],
+    password: &Zeroizing<String>,
+) -> Result<(), SkateError> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    shell_exec.exec_stdout("skate", &args, Some(format!("{}\n", password.as_str())))?;
+    Ok(())
 }
 
 pub trait CreateDeps: With<dyn ShellExec> {}
@@ -40,6 +132,24 @@ pub async fn create<D: CreateDeps>(deps: D, main_args: CreateArgs) -> Result<(),
     let public_key_contents = std::fs::read_to_string(&public_key)
         .map_err(|_| format!("Failed to read public key from {}", public_key))?;
     let private_key = ensure_file(&main_args.ssh_private_key)?;
+    // the deploy key is derived from default_key's .pub
+    ensure_file(&format!("{}.pub", private_key)).map_err(|_| {
+        anyhow!(
+            "{}.pub not found: sind configures the deploy key from the private key's .pub file",
+            private_key
+        )
+    })?;
+    let sudo_password = sudo_password(main_args.sudo_password_file.as_deref())?;
+    let skatelet_binary = main_args
+        .skatelet_binary_path
+        .as_deref()
+        .map(|p| -> Result<String, SkateError> {
+            let p = ensure_file(p)?;
+            let abs =
+                std::fs::canonicalize(&p).map_err(|e| anyhow!("failed to resolve {}: {}", p, e))?;
+            Ok(abs.to_string_lossy().to_string())
+        })
+        .transpose()?;
 
     let tuples = (1..=main_args.nodes)
         .map(|f| (f, format!("sind-node-{}", f)))
@@ -129,11 +239,14 @@ pub async fn create<D: CreateDeps>(deps: D, main_args: CreateArgs) -> Result<(),
     if !cluster_exists {
         // create cluster
         println!("creating cluster {}", main_args.global.cluster);
-        shell_exec.exec_stdout(
-            "skate",
-            &["create", "cluster", &main_args.global.cluster],
-            None,
-        )?;
+        let args = create_cluster_args(&main_args.global.cluster, &private_key);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        shell_exec.exec_stdout("skate", &args, None)?;
+    } else {
+        println!(
+            "using the existing cluster {} in the skate config; it needs admin and deploy credentials (see `skate create cluster --help`)",
+            main_args.global.cluster
+        );
     }
 
     // use cluster as context
@@ -171,25 +284,6 @@ pub async fn create<D: CreateDeps>(deps: D, main_args: CreateArgs) -> Result<(),
             None,
         )?;
 
-        if let Some(skatelet_path) = &main_args.skatelet_binary_path {
-            shell_exec.exec_stdout(
-                "docker",
-                &["exec", &name, "mkdir", "-p", "/var/lib/skate"],
-                None,
-            )?;
-
-            println!("Copying skatelet binary to node {}", name);
-            shell_exec.exec_stdout(
-                "docker",
-                &[
-                    "cp",
-                    skatelet_path,
-                    &format!("{name}:/usr/local/bin/skatelet"),
-                ],
-                None,
-            )?;
-        }
-
         // wait for port to open
 
         let mut result: Result<_, _> = Err("never ran".into());
@@ -214,28 +308,14 @@ pub async fn create<D: CreateDeps>(deps: D, main_args: CreateArgs) -> Result<(),
 
         tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
 
-        shell_exec.exec_stdout(
-            "skate",
-            &[
-                "create",
-                "node",
-                "--name",
-                &name,
-                "--host",
-                "127.0.0.1",
-                "--peer-host",
-                &peer_host,
-                "--port",
-                &ssh_port.to_string(),
-                "--subnet-cidr",
-                &format!("20.{index}.0.0/16"),
-                "--key",
-                &private_key,
-                "--user",
-                "skate",
-            ],
-            None,
-        )?;
+        let args = create_node_args(
+            &name,
+            &peer_host,
+            ssh_port,
+            index,
+            skatelet_binary.as_deref(),
+        );
+        create_node(shell_exec.as_ref(), &args, &sudo_password)?;
     }
 
     Ok(())
@@ -260,4 +340,62 @@ async fn resolvable(
     )
     .await?
     .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::exec::RecordingExec;
+    use crate::test_helpers::tempdir::TempDir;
+
+    #[test]
+    fn cluster_is_administered_as_skate_and_deployed_to_as_skate_deploy() {
+        let args = create_cluster_args("sind", "/tmp/k");
+        assert_eq!(
+            args.join(" "),
+            "create cluster sind --admin-user skate --admin-key /tmp/k --default-user skate-deploy --default-key /tmp/k"
+        );
+    }
+
+    #[test]
+    fn node_args_pass_the_binary_and_ask_for_the_password_on_stdin() {
+        let args = create_node_args("sind-node-1", "172.17.0.2", 2221, 1, Some("/b/skatelet"));
+        assert_eq!(
+            args.join(" "),
+            "create node --name sind-node-1 --host 127.0.0.1 --peer-host 172.17.0.2 --port 2221 --subnet-cidr 20.1.0.0/16 --sudo-password-stdin --skatelet-binary /b/skatelet"
+        );
+        assert!(!args.iter().any(|a| a == "--user" || a == "--key"));
+        let args = create_node_args("n", "1.2.3.4", 2222, 2, None);
+        assert!(!args.iter().any(|a| a == "--skatelet-binary"));
+    }
+
+    #[test]
+    fn create_node_pipes_the_password_on_stdin_not_argv() {
+        let exec = RecordingExec::default();
+        let pw = Zeroizing::new("s3cret".to_string());
+        let args = create_node_args("n", "1.2.3.4", 2222, 2, None);
+        create_node(&exec, &args, &pw).unwrap();
+        let calls = exec.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].starts_with("skate create node"));
+        assert!(!calls[0].contains("s3cret"));
+        assert_eq!(exec.stdins(), vec![Some("s3cret\n".to_string())]);
+    }
+
+    #[test]
+    fn sudo_password_defaults_to_the_test_password_or_reads_the_file() {
+        assert_eq!(sudo_password(None).unwrap().as_str(), "skate-test");
+        let tmp = TempDir::new();
+        let f = tmp.path().join("pw");
+        std::fs::write(&f, "from-file\nignored\n").unwrap();
+        assert_eq!(
+            sudo_password(Some(f.to_str().unwrap())).unwrap().as_str(),
+            "from-file"
+        );
+        let missing = tmp.path().join("missing");
+        let err = sudo_password(Some(missing.to_str().unwrap()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sudo password file"), "{err}");
+    }
 }

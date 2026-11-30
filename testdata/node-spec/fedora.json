@@ -1,0 +1,174 @@
+{
+  "version": 1,
+  "node_name": "node-1",
+  "host": "node-1.example",
+  "peer_host": "192.168.1.11",
+  "distribution": "Fedora",
+  "packages": {
+    "manager": "dnf",
+    "install": [
+      "podman",
+      "keepalived"
+    ],
+    "podman_version": ">=4.9.3"
+  },
+  "kernel_security": {
+    "purge_apparmor": false,
+    "selinux_permissive": true
+  },
+  "containers": {
+    "containers_conf": "[network]\nnetwork_backend = \"netavark\"\ndefault_subnet = \"20.1.0.0/16\"\n[engine]\nhooks_dir = [ \"/etc/containers/oci/hooks.d\" ]\n",
+    "network_backend": "netavark",
+    "unqualified_search_registries": [
+      "docker.io"
+    ],
+    "short_name_mode": "permissive"
+  },
+  "oci_hooks": [
+    {
+      "name": "skatelet-poststart",
+      "hook": {
+        "hook": {
+          "args": [
+            "skatelet",
+            "oci",
+            "poststart"
+          ],
+          "path": "/usr/local/bin/skatelet"
+        },
+        "stages": [
+          "poststart"
+        ],
+        "version": "1.0.0",
+        "when": {
+          "always": null,
+          "annotations": {
+            "io.container.manager": "libpod"
+          },
+          "commands": null,
+          "hasBindMounts": null
+        }
+      }
+    },
+    {
+      "name": "skatelet-poststop",
+      "hook": {
+        "hook": {
+          "args": [
+            "skatelet",
+            "oci",
+            "poststop"
+          ],
+          "path": "/usr/local/bin/skatelet"
+        },
+        "stages": [
+          "poststop"
+        ],
+        "version": "1.0.0",
+        "when": {
+          "always": null,
+          "annotations": {
+            "io.container.manager": "libpod"
+          },
+          "commands": null,
+          "hasBindMounts": null
+        }
+      }
+    }
+  ],
+  "network": {
+    "name": "skate",
+    "subnet_cidr": "20.1.0.0/16",
+    "gateway": "20.1.0.1",
+    "config": {
+      "created": "2024-08-16T13:07:53.009401095+02:00",
+      "dns_enabled": false,
+      "driver": "bridge",
+      "id": "20654766a29930e85f8346498fa3cc95e0eab027ce84f855ffe0ccd339550b97",
+      "internal": false,
+      "ipam_options": {
+        "driver": "host-local"
+      },
+      "ipv6_enabled": false,
+      "name": "skate",
+      "network_interface": "podman1",
+      "subnets": [
+        {
+          "gateway": "20.1.0.1",
+          "subnet": "20.1.0.0/16"
+        }
+      ]
+    }
+  },
+  "dns": {
+    "resolved_dropin": "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n",
+    "dnsmasq_dropin": "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\n"
+  },
+  "rsyslog": {
+    "config": "# RSYSLOG configuration file for skate\n$PrivDropToUser syslog\n$PrivDropToGroup adm\n\n$template precise,\"%timegenerated:1:24:date-rfc3339% %pri-text% %syslogfacility% %HOSTNAME% %syslogtag%%msg%\\n\"\n$ActionFileDefaultTemplate precise\n\n# Log skate generated log messages to file\n\n:syslogtag, startswith, \"skate\" /var/log/skate.log\n\n# comment out the following line to allow skate messages through.\n# Doing so means you'll also get skate messages in /var/log/syslog\n& stop\n\n\n",
+    "user": "syslog",
+    "group": "adm"
+  },
+  "keepalived_conf": "include /var/lib/skate/keepalived/*.conf\n\nvirtual_server 10.30.0.1 {\n}\n",
+  "skate_dirs": [
+    "ingress",
+    "ingress/letsencrypt_storage",
+    "dns",
+    "keepalived"
+  ],
+  "userns": {
+    "user": "containers",
+    "range_size": 1000000
+  },
+  "units": [
+    {
+      "name": "podman-restart.service",
+      "content": null,
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "keepalived.service",
+      "content": null,
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "skate-routes.service",
+      "content": "[Unit]\nDescription=Add static routes for skate\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/skatelet routes\nUser=root\nGroup=root\n\n[Install]\nWantedBy=multi-user.target",
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "skate-gateway.socket",
+      "content": "[Unit]\nDescription=Skate deploy gateway socket\n\n[Socket]\nListenStream=/run/skate/gateway.sock\nAccept=yes\nSocketUser=root\nSocketGroup=skate-deploy\nSocketMode=0660\nDirectoryMode=0755\n\n[Install]\nWantedBy=sockets.target\n",
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "skate-gateway@.service",
+      "content": "[Unit]\nDescription=Skate deploy gateway connection\n\n[Service]\nExecStart=/usr/local/bin/skatelet gateway\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUser=root\nGroup=root\n# Deliberately NOT sandboxed (no ProtectSystem, PrivateTmp, ProtectHome,\n# NoNewPrivileges, RestrictSUIDSGID, ...). The gateway starts containers via\n# `podman kube play`, and conmon and the containers inherit this unit's mount\n# namespace and no_new_privs: they would see a read-only host, a private /tmp,\n# and lose setuid. Isolation comes from the socket permissions\n# (root:skate-deploy 0660), the SO_PEERCRED check, the gateway's operation\n# allowlist and default-deny admission. See design D3.\n",
+      "enable": false,
+      "start": false
+    }
+  ],
+  "disable_units": [
+    "firewalld.service"
+  ],
+  "policy": "# Default skate node admission policy.\n#\n# Grants the `skate` namespace exactly what manifests/ingress.yaml and\n# manifests/coredns.yaml need. Every other namespace gets `defaults`, which grant\n# no host privileges.\nversion: 1\ndefaults: {}\nnamespaces:\n  skate:\n    # both daemonsets run with hostNetwork: true\n    hostNetwork: true\n    hostPath:\n      # coredns: reads and writes the addnhosts file\n      - prefix: /var/lib/skate/dns\n      # nginx-ingress: config, plus letsencrypt_storage below it\n      - prefix: /var/lib/skate/ingress\n",
+  "peers": [
+    {
+      "node_name": "node-2",
+      "host": "192.168.1.12",
+      "subnet_cidr": "20.2.0.0/16"
+    }
+  ],
+  "images": [
+    "ghcr.io/skateco/coredns:2.0.0"
+  ],
+  "deploy": {
+    "user": "skate-deploy",
+    "group": "skate-deploy",
+    "keys": []
+  }
+}

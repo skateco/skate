@@ -1,6 +1,8 @@
+use crate::admission::policy::Grants;
 use crate::errors::SkateError;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::{File, create_dir};
 use std::hash::Hash;
@@ -13,11 +15,26 @@ pub struct Config {
     pub clusters: Vec<Cluster>,
 }
 
-#[derive(Serialize, Deserialize, Hash, Clone)]
+#[derive(Serialize, Deserialize, Hash, Clone, Debug, PartialEq, Eq)]
+pub struct DeployKeyConfig {
+    pub id: String,
+    pub public_key: String,
+}
+
+#[derive(Serialize, Deserialize, Hash, Clone, Default)]
 pub struct Cluster {
     pub name: String,
+    #[serde(default)]
+    pub admin_user: Option<String>,
+    #[serde(default)]
+    pub admin_key: Option<String>,
     pub default_user: Option<String>,
     pub default_key: Option<String>,
+    #[serde(rename = "deploy_keys", default, skip_serializing_if = "Vec::is_empty")]
+    pub deploy_keys: Vec<DeployKeyConfig>,
+    /// Additional admission grants, keyed by namespace. `skate` and `defaults` are reserved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<BTreeMap<String, Grants>>,
     pub nodes: Vec<Node>,
 }
 
@@ -37,6 +54,10 @@ pub struct Node {
     pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_key: Option<String>,
 }
 
 impl Config {
@@ -122,6 +143,58 @@ pub fn ensure_config() -> Result<(), SkateError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_cluster_config_defaults_admin_credentials_to_none() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  default-user: deploy\n  nodes:\n  - name: n\n    host: 127.0.0.1\n    subnet_cidr: 10.0.0.0/24\n",
+        )
+        .unwrap();
+        let cluster = &config.clusters[0];
+        assert_eq!(cluster.admin_user, None);
+        assert_eq!(cluster.admin_key, None);
+        assert_eq!(cluster.policy, None);
+        assert!(cluster.deploy_keys.is_empty());
+        assert_eq!(cluster.nodes[0].admin_user, None);
+        assert_eq!(cluster.nodes[0].admin_key, None);
+    }
+
+    #[test]
+    fn cluster_policy_rejects_unknown_grant_fields() {
+        let err = serde_yaml::from_str::<Config>(
+            "clusters:\n- name: c\n  policy:\n    monitoring:\n      hostPath: []\n      allowEverything: true\n  nodes: []\n",
+        ).err().unwrap();
+        assert!(err.to_string().contains("allowEverything"), "{err}");
+    }
+
+    #[test]
+    fn cluster_config_parses_deploy_keys() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  deploy_keys:\n  - id: ci\n    public_key: ssh-ed25519 AAAA test@ci\n  nodes: []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.clusters[0].deploy_keys,
+            vec![DeployKeyConfig {
+                id: "ci".to_string(),
+                public_key: "ssh-ed25519 AAAA test@ci".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cluster_config_accepts_snake_case_deploy_keys_and_legacy_missing_keys() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: c\nclusters:\n- name: c\n  deploy_keys: []\n  nodes: []\n",
+        )
+        .unwrap();
+        assert!(config.clusters[0].deploy_keys.is_empty());
+    }
 }
 
 impl Config {

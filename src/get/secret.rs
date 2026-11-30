@@ -55,3 +55,27 @@ impl NameFilters for SecretListItem {
         self.namespace.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_output_keeps_keys_and_has_empty_values() {
+        let manifest: Secret = serde_yaml::from_str(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: sample\n  namespace: default\ndata:\n  token: c2VjcmV0\nstringData:\n  password: secret-value\n",
+        )
+        .unwrap();
+        let manifest = crate::skatelet::system::redact_secret_values(manifest, false);
+        let item = ObjectListItem {
+            name: "sample.default".into(),
+            manifest: Some(serde_yaml::to_value(manifest).unwrap()),
+            ..Default::default()
+        };
+        let list_item = SecretListItem::from(item);
+        let output = serde_yaml::to_string(&list_item).unwrap();
+        assert!(output.contains("token:"));
+        assert!(output.contains("password:"));
+        assert!(!output.contains("secret-value"));
+    }
+}
