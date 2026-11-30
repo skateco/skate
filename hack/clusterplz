@@ -5,13 +5,16 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 
 POSITIONAL_ARGS=()
 
-multipass_bin=$(which multipass)
-
 if [ -f $SCRIPT_DIR/.clusterplz.env ]; then
   source $SCRIPT_DIR/.clusterplz.env
 fi
 
-SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-${SSH_PRIVATE_KEY}.pub}
+SSH_PRIVATE_KEY=${SSH_PRIVATE_KEY:-}
+SSH_PUBLIC_KEY=${SSH_PUBLIC_KEY:-${SSH_PRIVATE_KEY:+${SSH_PRIVATE_KEY}.pub}}
+DRIVER=${DRIVER:-multipass}
+DISTRO=${DISTRO:-ubuntu}
+LIMA_BIN=${LIMA_BIN:-limactl}
+SKATEADMIN_PASSWORD=${SKATEADMIN_PASSWORD:-skate-test}
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -33,14 +36,63 @@ done
 
 nodes=2
 
+node_names=$(seq "$nodes" | sed 's/^/node-/' | xargs)
+
+if [ "$DRIVER" = multipass ]; then
+    multipass_bin=$(which multipass)
+elif [ "$DRIVER" = lima ]; then
+    command -v "$LIMA_BIN" >/dev/null || { echo >&2 "limactl not found: $LIMA_BIN"; exit 2; }
+else
+    echo >&2 "unsupported DRIVER=$DRIVER (expected multipass or lima)"
+    exit 2
+fi
+
+lima_template_for_distro() {
+    case "$DISTRO" in
+        ubuntu) echo "template:ubuntu-24.04" ;;
+        fedora) echo "template:fedora" ;;
+        *) echo >&2 "unsupported DISTRO=$DISTRO (expected ubuntu or fedora)"; exit 2 ;;
+    esac
+}
+
+lima_start_nodes() {
+    local f key_b64 password_b64 render_dir rendered
+    key_b64=$(base64 < "$SSH_PUBLIC_KEY" | tr -d '\n')
+    password_b64=$(printf '%s' "$SKATEADMIN_PASSWORD" | base64 | tr -d '\n')
+    render_dir=$(mktemp -d -t skate-lima)
+    rendered="$render_dir/skate-node.yaml"
+    # base64 output never contains '|', so it's a safe sed delimiter
+    sed -e "s|__BASE__|$(lima_template_for_distro)|g" \
+        -e "s|__SSH_PUBLIC_KEY_BASE64__|$key_b64|g" \
+        -e "s|__SKATEADMIN_PASSWORD_BASE64__|$password_b64|g" \
+        "$SCRIPT_DIR/lima/skate-node.yaml" > "$rendered"
+    for f in $(seq "$nodes"); do
+        if "$LIMA_BIN" list --json | python3 -c 'import json,sys; n=sys.argv[1]; rows=(json.loads(line) for line in sys.stdin if line.strip()); sys.exit(0 if any(x.get("name")==n for x in rows) else 1)' "node-$f"; then
+            "$LIMA_BIN" start "node-$f"
+        else
+            "$LIMA_BIN" start --name "node-$f" --tty=false "$rendered"
+        fi
+    done
+    rm -rf "$render_dir"
+}
+
+# Lima nodes have two addresses:
+#  - lima0 (vzNAT): reachable from the macOS host -> skate's --host (ssh)
+#  - eth0 (user-v2): shared switch between VMs   -> skate's --peer-host (node-to-node)
+lima_iface_ip() {
+    "$LIMA_BIN" shell "$1" -- sh -c "ip -4 -o addr show dev $2 scope global | awk '{print \$4}' | cut -d/ -f1 | head -n1"
+}
+node_ip() { lima_iface_ip "$1" lima0; }
+peer_ip() { lima_iface_ip "$1" eth0; }
+
 stop_nodes() {
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass stop $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" stop $node_names
+    else multipass stop $node_names; fi
 }
 
 start_nodes() {
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass start $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" start $node_names
+    else multipass start $node_names; fi
 }
 
 snapshot_nodes() {
@@ -71,6 +123,15 @@ ensure_private_key() {
 case "$POSITIONAL_ARGS" in
 create)
     ensure_public_key
+
+    if [ "$DRIVER" = lima ]; then
+        lima_start_nodes
+        for f in $(seq "$nodes"); do
+            echo "node-$f: host=$(node_ip "node-$f") peer-host=$(peer_ip "node-$f")"
+        done
+        echo "Lima VMs are ready. skate create node is skipped: skate's password-sudo provisioning is not implemented yet."
+        exit 0
+    fi
 
     cat <<EOF >./.cluster-plz.yaml
 users:
@@ -105,18 +166,20 @@ EOF
     ;;
 info)
     for f in $(seq $nodes); do
-        multipass info node-$f
+        if [ "$DRIVER" = lima ]; then "$LIMA_BIN" list "node-$f"; else multipass info node-$f; fi
     done
     ;;
 snapshot)
+    [ "$DRIVER" != lima ] || { echo >&2 "snapshot not supported with DRIVER=lima"; exit 2; }
     snapshot_nodes
     ;;
 ips)
     for f in $(seq $nodes); do
-        multipass info node-$f | grep IPv4 | awk '{print $2}'
+        if [ "$DRIVER" = lima ]; then node_ip "node-$f"; else multipass info node-$f | grep IPv4 | awk '{print $2}'; fi
     done
     ;;
 restore)
+    [ "$DRIVER" != lima ] || { echo >&2 "restore not supported with DRIVER=lima"; exit 2; }
     stop_nodes
     for f in $(seq $nodes); do
         multipass restore -d "node-${f}.snapshot1"
@@ -130,10 +193,13 @@ stop)
     stop_nodes
     ;;
 remove)
-    node_names=$(seq $nodes | sed 's/^/node-/' | xargs)
-    multipass delete --purge $node_names
+    if [ "$DRIVER" = lima ]; then "$LIMA_BIN" delete --force $node_names
+    else multipass delete --purge $node_names; fi
     ;;
 shell)
+    if [ "$DRIVER" = lima ]; then
+        exec "$LIMA_BIN" shell node-1
+    fi
     SESSION="clusterplz"
     tmux kill-session -t $SESSION
     tmux new-session -d -s $SESSION
@@ -147,6 +213,10 @@ shell)
     tmux attach-session -t $SESSION
     ;;
 skate)
+    if [ "$DRIVER" = lima ]; then
+        echo >&2 "skate create node is not supported with DRIVER=lima yet: password-sudo provisioning is not implemented."
+        exit 2
+    fi
     ensure_private_key
     set -euo pipefail
     for f in $(seq $nodes); do
