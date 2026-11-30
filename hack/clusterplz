@@ -16,6 +16,9 @@ DISTRO=${DISTRO:-ubuntu}
 LIMA_BIN=${LIMA_BIN:-limactl}
 SKATEADMIN_PASSWORD=${SKATEADMIN_PASSWORD:-skate-test}
 # SKATEADMIN_PASSWORD defaults to the throwaway test value "skate-test"; set it for any non-disposable nodes.
+# Optional YAML map of namespace grants, inserted under the cluster's policy key
+# for both provisioning and generated client configs (for example hp-test: ...).
+CLUSTERPLZ_POLICY_FILE=${CLUSTERPLZ_POLICY_FILE:-}
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -117,6 +120,13 @@ ensure_private_key() {
     if [ -z "${SSH_PRIVATE_KEY:-}" ] || [ ! -f "$SSH_PRIVATE_KEY" ]; then
          echo >&2 "no private key at $SSH_PRIVATE_KEY, set SSH_PRIVATE_KEY env to point to a valid ssh private key"
         exit 2
+    fi
+}
+
+emit_policy() {
+    if [ -n "$CLUSTERPLZ_POLICY_FILE" ]; then
+        [ -f "$CLUSTERPLZ_POLICY_FILE" ] || { echo >&2 "policy file not found: $CLUSTERPLZ_POLICY_FILE"; exit 2; }
+        sed 's/^/      /' "$CLUSTERPLZ_POLICY_FILE"
     fi
 }
 
@@ -229,6 +239,8 @@ clusters:
     admin_key: $SSH_PRIVATE_KEY
     default_key: $SSH_PRIVATE_KEY
     default_user: skate-deploy
+    policy:
+$(emit_policy)
     nodes: []
 EOF
         trap 'rm -rf "$config_dir"' EXIT
@@ -259,6 +271,8 @@ clusters:
     admin_key: $SSH_PRIVATE_KEY
     default_key: $SSH_PRIVATE_KEY
     default_user: skate-deploy
+    policy:
+$(emit_policy)
     nodes:
 EOF
     for f in $(seq "$nodes"); do

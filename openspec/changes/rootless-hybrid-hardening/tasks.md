@@ -47,7 +47,7 @@
 
 ## 7. Deploy access path (L3)
 
-- [ ] 7.1 Add `skate-gateway.socket` (`Accept=yes`, `SocketGroup=skate-deploy`, mode 0660) and an unsandboxed `skate-gateway@.service` (containers it starts inherit any sandbox; see design D3). Verified by: a gateway request succeeds through the socket on a test node, and a pod it starts can write a granted hostPath and pull an image.
+- [x] 7.1 Add `skate-gateway.socket` (`Accept=yes`, `SocketGroup=skate-deploy`, mode 0660) and an unsandboxed `skate-gateway@.service` (containers it starts inherit any sandbox; see design D3). Verified by: a gateway request succeeds through the socket on a test node, and a pod it starts can write a granted hostPath and pull an image.
 - [x] 7.2 Have the gateway check `SO_PEERCRED` group membership. Verified by: a test node where a non-deploy user connecting to the socket is refused.
 - [x] 7.3 Split config into an admin pair (`admin-user`/`admin-key`) and a deploy pair (the existing `default-user`/`default-key`, with node overrides), and make each command pick the correct pair. Verified by: unit tests on credential selection for apply and create node.
 - [x] 7.4 Document the deploy-key setup and the invariant from design.md D3 (no caller-controlled code as the deploy UID). Verified by: the docs include the authorized_keys line format produced by setup.
@@ -61,11 +61,11 @@
 - [x] 8.5 Verify the binary checksum before install, and abort without touching the existing binary on mismatch. Verified by: a test node run with a tampered binary aborts.
 - [x] 8.6 Route upgrades, peer changes and policy changes through the admin path, and remove the `sudo skatelet peers set` and `routes` calls from the deploy path. Verified by: a grep shows no internal skatelet subcommands called from the client deploy path.
 - [x] 8.7 Update hack/clusterplz and the install scripts so they no longer configure `NOPASSWD:ALL`, and document admin provisioning in README.md. Verified by: a clusterplz cluster provisions end to end with password sudo.
-- [ ] 8.8 Let admins grant namespaces: add a policy section (per-namespace grants, same schema as policy.yaml) to the cluster config, merge it with the shipped `skate` grants into the node spec's policy, and reject a config that tries to change the `skate` grants. Verified by: spec generation tests for an added `monitoring` grant and a rejected `skate` override; on a Lima node, re-running create node installs the grant and a pod in that namespace can write its granted hostPath (closing 7.1's remaining check).
+- [x] 8.8 Let admins grant namespaces: add a policy section (per-namespace grants, same schema as policy.yaml) to the cluster config, merge it with the shipped `skate` grants into the node spec's policy, and reject a config that tries to change the `skate` grants. Verified by: spec generation tests for an added `monitoring` grant and a rejected `skate` override; on a Lima node, re-running create node installs the grant and a pod in that namespace can write its granted hostPath (closing 7.1's remaining check).
 
 ## 9. Integration checks
 
-- [ ] 9.1 Run the e2e suite on a freshly provisioned cluster (`cargo test --test e2e_test`) with all hack/test-*.yaml manifests. Verified by: everything passes with `userns=auto` and the default policy.
+- [x] 9.1 Run the e2e suite on a freshly provisioned cluster (`cargo test --test e2e_test`) with all hack/test-*.yaml manifests. Verified by: everything passes with `userns=auto` and the default policy.
 - [ ] 9.2 On a test cluster, attempt each attack path from the specs using only the deploy key: a privileged pod, `hostPath: /`, a podman annotation, a name injection, running a shell, using sudo, setting peers, and reading a secret. Verified by: every attempt is refused and audited.
 - [ ] 9.3 Confirm `openspec validate rootless-hybrid-hardening --strict` passes, and update the design and specs for anything implementation changed.
 - [x] 9.4 Make the e2e harness target any cluster: read the skate context and node names from environment variables (defaulting to today's `sind` values), and document running it against a Lima clusterplz cluster. Verified by: `SKATE_E2E=1 cargo test --test e2e_test` passes against the Lima cluster, including the userns test from 4.4.
