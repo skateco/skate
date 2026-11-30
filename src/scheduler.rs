@@ -1267,6 +1267,88 @@ mod tests {
         }
     }
 
+    /// A pod spec, indented by `n` spaces, referencing Secret `db` in every supported way.
+    fn secret_refs_spec(n: usize) -> String {
+        r#"containers:
+- name: app
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {name: db, key: k}
+  envFrom:
+  - secretRef: {name: db}
+initContainers:
+- name: init
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {name: db, key: k}
+  envFrom:
+  - secretRef: {name: db}
+volumes:
+- name: s
+  secret: {secretName: db}
+"#
+        .lines()
+        .map(|l| format!("{}{}\n", " ".repeat(n), l))
+        .collect()
+    }
+
+    #[test]
+    fn scheduled_pod_with_secret_refs_is_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let yaml = format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: app, namespace: web}}\nspec:\n{}",
+            secret_refs_spec(2)
+        );
+        let r = fixed_up(&yaml).remove(0);
+        admit_resource(&policy, &r).unwrap();
+        let SupportedResources::Pod(p) = &r else {
+            panic!("expected a pod")
+        };
+        let ops = DefaultScheduler::plan_pod(&state, p).unwrap();
+        let pods: Vec<_> = ops
+            .into_iter()
+            .filter(|op| op.operation == OpType::Create)
+            .map(|op| op.resource)
+            .collect();
+        assert_eq!(pods.len(), 1);
+        for pod in pods {
+            admit_resource(&policy, &pod).unwrap();
+        }
+    }
+
+    #[test]
+    fn scheduled_deployment_pods_with_secret_refs_are_admitted_without_grants() {
+        use crate::admission::{Policy, admit_resource};
+        let policy = Policy::defaults_only("/etc/skate/policy.yaml");
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let yaml = format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: app, namespace: web}}\nspec:\n  replicas: 2\n  selector: {{}}\n  template:\n    spec:\n{}",
+            secret_refs_spec(6)
+        );
+        let r = fixed_up(&yaml).remove(0);
+        admit_resource(&policy, &r).unwrap();
+        let SupportedResources::Deployment(d) = r else {
+            panic!("expected a deployment")
+        };
+        let pods = planned_pods(DefaultScheduler::plan_deployment(&state, &d).unwrap());
+        assert_eq!(pods.len(), 2);
+        for pod in pods {
+            admit_resource(&policy, &pod).unwrap();
+        }
+    }
+
     #[test]
     fn identical_secret_is_unchanged_with_redacted_node_manifest() {
         let mut secret = Secret {

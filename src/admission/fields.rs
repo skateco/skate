@@ -10,7 +10,8 @@
 //
 // `Opaque` subtrees are accepted without inspection. They are used only for
 // scheduling-only fields (`affinity`, `topologySpreadConstraints`) that podman ignores,
-// and for `status`, which podman never reads.
+// for `status`, which podman never reads, and for `imagePullSecrets`, which secrets.rs
+// always rejects with its own message.
 
 use serde_json::Value;
 
@@ -273,7 +274,8 @@ const POD_SPEC: Shape = obj(&[
             ("options", List(&obj(&[("name", Leaf), ("value", Leaf)]))),
         ]),
     ),
-    ("imagePullSecrets", List(&obj(&[("name", Leaf)]))),
+    // always rejected, with an explanation, in secrets.rs
+    ("imagePullSecrets", Opaque),
     ("serviceAccount", Leaf),
     ("serviceAccountName", Leaf),
     ("automountServiceAccountToken", Leaf),

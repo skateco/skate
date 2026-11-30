@@ -745,3 +745,98 @@ fn non_pod_resources_pass() {
     let r = load_manifest(yaml, None).remove(0);
     admit_resource(&no_grants(), &r).unwrap();
 }
+
+// --- Secret references -----------------------------------------------------------------
+
+/// A pod in `web` referencing `name` in every supported way.
+fn secret_ref_pod(name: &str) -> Pod {
+    pod(&format!(
+        r#"
+containers:
+- name: app
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {{name: "{name}", key: k}}
+  envFrom:
+  - secretRef: {{name: "{name}"}}
+initContainers:
+- name: init
+  image: busybox
+  env:
+  - name: A
+    valueFrom:
+      secretKeyRef: {{name: "{name}", key: k}}
+  envFrom:
+  - secretRef: {{name: "{name}"}}
+volumes:
+- name: s
+  secret: {{secretName: "{name}"}}
+"#
+    ))
+}
+
+const SECRET_REF_PATHS: [&str; 5] = [
+    "spec.containers[0].env[0].valueFrom.secretKeyRef.name",
+    "spec.containers[0].envFrom[0].secretRef.name",
+    "spec.initContainers[0].env[0].valueFrom.secretKeyRef.name",
+    "spec.initContainers[0].envFrom[0].secretRef.name",
+    "spec.volumes[0].secret.secretName",
+];
+
+#[test]
+fn same_namespace_secret_refs_admitted() {
+    admit_pod(&no_grants(), "web", &secret_ref_pod("db.web")).unwrap();
+}
+
+#[test]
+fn cross_namespace_secret_refs_rejected() {
+    let e = denied(&no_grants(), &secret_ref_pod("db.kube-system"));
+    assert!(e.missing.is_empty());
+    assert_eq!(e.violations.len(), SECRET_REF_PATHS.len(), "{}", e);
+    for (v, path) in e.violations.iter().zip(SECRET_REF_PATHS) {
+        assert!(v.starts_with(path), "{} should start with {}", v, path);
+        assert!(v.contains("\"db.kube-system\""), "{}", v);
+        assert!(v.contains("namespace \"kube-system\""), "{}", v);
+    }
+    let msg = e.to_string();
+    for want in ["\"app.web\"", "\"web\"", "\"db.kube-system\""] {
+        assert!(msg.contains(want), "{} missing from {}", want, msg);
+    }
+}
+
+#[test]
+fn unqualified_or_malformed_secret_refs_rejected() {
+    for name in ["db", "db.web.extra", "DB.web", ".web", "db."] {
+        let e = denied(&no_grants(), &secret_ref_pod(name));
+        assert_eq!(
+            e.violations.len(),
+            SECRET_REF_PATHS.len(),
+            "{}: {}",
+            name,
+            e
+        );
+        for v in &e.violations {
+            assert!(v.contains(&format!("{:?}", name)), "{}", v);
+            assert!(v.contains("must be <name>.web"), "{}", v);
+        }
+    }
+}
+
+#[test]
+fn image_pull_secrets_rejected() {
+    let e = denied(
+        &no_grants(),
+        &pod("imagePullSecrets:\n- name: regcred.web\n"),
+    );
+    assert_eq!(e.violations.len(), 1, "{}", e);
+    let v = &e.violations[0];
+    assert!(
+        v.starts_with("spec.imagePullSecrets is not supported"),
+        "{}",
+        v
+    );
+    assert!(v.contains("podman kube play"), "{}", v);
+    assert!(v.contains("on each node"), "{}", v);
+}

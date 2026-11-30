@@ -4,11 +4,14 @@
 // 1. fields.rs: the serialized pod must only contain allowlisted fields (default-deny).
 // 2. classify.rs: work out the host privileges the pod needs, and reject anything no
 //    grant can allow (eg podman annotations).
-// 3. here: subtract the namespace's grants; anything left over rejects the pod.
+// 3. secrets.rs: Secret references must stay within the pod's namespace, and
+//    imagePullSecrets is rejected.
+// 4. here: subtract the namespace's grants; anything left over rejects the pod.
 
 mod classify;
 mod fields;
 pub mod policy;
+mod secrets;
 
 pub use classify::Privilege;
 pub use policy::{POLICY_PATH, Policy, load_node_policy};
@@ -118,6 +121,8 @@ pub fn admit_pod(policy: &Policy, namespace: &str, pod: &Pod) -> Result<(), Admi
             namespace
         ));
     }
+
+    violations.extend(secrets::check(pod, namespace));
 
     let classification = classify::classify(pod);
     violations.extend(classification.violations);
