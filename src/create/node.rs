@@ -124,6 +124,15 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         validate_podman_version_req(version, PODMAN_VERSION_SEMVER_REQUEST)?;
     }
     let spec = NodeSpec::generate(&cluster, &node, &info.platform)?;
+    // Without a deploy key the node would get an empty authorized_keys and no way to
+    // reach the gateway, and later deploy connections fail with confusing auth errors.
+    if spec.deploy.keys.is_empty() {
+        return Err(anyhow!(
+            "no deploy key configured for cluster {}: set deploy_keys, or default_key (whose .pub is used), in the cluster config",
+            cluster.name
+        )
+        .into());
+    }
     let spec_json = serde_json::to_vec_pretty(&spec)?;
 
     config.persist(Some(args.config.skateconfig.clone()))?;

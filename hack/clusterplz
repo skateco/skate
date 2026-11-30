@@ -107,14 +107,14 @@ snapshot_nodes() {
 }
 
 ensure_public_key() {
-    if [ ! -f $SSH_PUBLIC_KEY ]; then
+    if [ -z "${SSH_PUBLIC_KEY:-}" ] || [ ! -f "$SSH_PUBLIC_KEY" ]; then
          echo >&2 "no public key at $SSH_PUBLIC_KEY, set SSH_PUBLIC_KEY env to point to a valid ssh public key"
         exit 2
     fi
 }
 
 ensure_private_key() {
-    if [ ! -f $SSH_PRIVATE_KEY ]; then
+    if [ -z "${SSH_PRIVATE_KEY:-}" ] || [ ! -f "$SSH_PRIVATE_KEY" ]; then
          echo >&2 "no private key at $SSH_PRIVATE_KEY, set SSH_PRIVATE_KEY env to point to a valid ssh private key"
         exit 2
     fi
