@@ -4,7 +4,7 @@ use crate::create::CreateDeps;
 use crate::errors::SkateError;
 use crate::node_client::{NodeClient, NodeClients, SecretValues};
 use crate::node_spec::{NodeSpec, PODMAN_VERSION_SEMVER_REQUEST, validate_podman_version_req};
-use crate::refresh::Refresh;
+use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
@@ -161,20 +161,44 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         reconfigure_node(other.as_ref(), admin, &cluster).await?;
     }
 
-    // Refresh state so that we can apply coredns later
-    let state = Refresh::<D>::refreshed_state_with_secret_values(
-        &cluster.name,
-        all_conns,
-        &config,
-        SecretValues::Include(admin),
-    )
-    .await?;
-
     let scheduler = DefaultScheduler::with_admin_session(session.clone());
     install_cluster_manifests_with(deps, &args.config, &cluster, &scheduler).await?;
 
-    propagate_static_resources(&scheduler, all_conns, &node, &state).await?;
+    propagate_to_new_node(deps, &config, &cluster, &node, &session, &scheduler).await?;
 
+    Ok(())
+}
+
+/// Copies the cluster's Ingresses, Services and Secrets to the new `node`. Connects
+/// over the deploy path, since resources outside the `skate` namespace are applied
+/// through the gateway, which admin-only connections can't reach. Secrets are read with
+/// their values through each deploy connection's admin side; otherwise the new node
+/// would get redacted copies.
+async fn propagate_to_new_node<D: RefreshDeps>(
+    deps: &D,
+    config: &Config,
+    cluster: &Cluster,
+    node: &Node,
+    session: &AdminSession,
+    scheduler: &DefaultScheduler,
+) -> Result<(), SkateError> {
+    let (conns, errors) = deps.get().cluster_connect(cluster).await;
+    if let Some(errors) = errors {
+        for e in errors.errors {
+            eprintln!("{} - {}", e.node_name, e.error)
+        }
+    }
+    let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
+
+    let state = Refresh::<D>::refreshed_state_with_secret_values(
+        &cluster.name,
+        &conns,
+        config,
+        SecretValues::Include(session.cluster(&cluster.name)),
+    )
+    .await?;
+
+    propagate_static_resources(scheduler, &conns, node, &state).await?;
     Ok(())
 }
 
@@ -369,6 +393,98 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
         .await?
         .check()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod propagation_tests {
+    use super::*;
+    use crate::deps::{SshManager, With};
+    use crate::node_client::{NodeClientError, NodeClientErrors};
+    use crate::refresh::RefreshDeps;
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+    use async_trait::async_trait;
+
+    /// Hands out `client` on the deploy path, which carries the admin connection too;
+    /// the admin-only path panics, since its connections can't reach the gateway.
+    struct DeploySsh {
+        client: MockNodeClient,
+    }
+
+    #[async_trait]
+    impl SshManager for DeploySsh {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            panic!("not used")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            (
+                Some(NodeClients {
+                    clients: vec![Box::new(self.client.clone())],
+                }),
+                None,
+            )
+        }
+        async fn cluster_connect_admin(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            panic!("admin-only connections can't apply resources through the gateway")
+        }
+    }
+
+    struct TestDeps {
+        client: MockNodeClient,
+    }
+    impl With<dyn SshManager> for TestDeps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(DeploySsh {
+                client: self.client.clone(),
+            })
+        }
+    }
+    impl RefreshDeps for TestDeps {}
+
+    // Services and Secrets outside the `skate` namespace are applied through the
+    // gateway, which admin-only connections can't reach; Secrets must still be read
+    // with their values, or the new node would get redacted copies.
+    #[tokio::test]
+    async fn propagation_uses_deploy_connections_and_reads_secret_values() {
+        let node = Node {
+            name: "node-1".to_string(),
+            host: "127.0.0.1".to_string(),
+            subnet_cidr: "20.1.0.0/16".to_string(),
+            ..Default::default()
+        };
+        let cluster = Cluster {
+            name: "test".to_string(),
+            nodes: vec![node.clone()],
+            ..Default::default()
+        };
+        let config = Config {
+            current_context: Some("test".to_string()),
+            clusters: vec![cluster.clone()],
+        };
+        let client = MockNodeClient::new("node-1");
+        let deps = TestDeps {
+            client: client.clone(),
+        };
+        let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
+        let scheduler = DefaultScheduler::with_admin_session(session.clone());
+
+        propagate_to_new_node(&deps, &config, &cluster, &node, &session, &scheduler)
+            .await
+            .unwrap();
+
+        let calls = client.calls();
+        assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
+        assert!(calls[0].1.starts_with("Include"), "{calls:?}");
+    }
 }
 
 #[cfg(test)]
