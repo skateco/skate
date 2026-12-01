@@ -677,6 +677,19 @@ impl DefaultScheduler {
     }
 
     fn plan_secret(state: &ClusterState, secret: &Secret) -> Result<ApplyPlan, Box<dyn Error>> {
+        let redacted = secret
+            .string_data
+            .iter()
+            .flatten()
+            .any(|(_, v)| v == crate::skatelet::system::REDACTED_SECRET_VALUE);
+        if redacted {
+            return Err(format!(
+                "refusing to apply Secret {}: it holds redacted values ({}), which would overwrite the real ones",
+                metadata_name(secret),
+                crate::skatelet::system::REDACTED_SECRET_VALUE
+            )
+            .into());
+        }
         let mut new_secret = secret.clone();
 
         let mut actions = vec![];
@@ -1440,6 +1453,30 @@ volumes:
         for pod in pods {
             admit_resource(&policy, &pod).unwrap();
         }
+    }
+
+    #[test]
+    fn redacted_secret_is_never_applied() {
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some("credentials".into()),
+                namespace: Some("default".into()),
+                labels: Some(BTreeMap::from([
+                    (SkateLabels::Name.to_string(), "credentials".into()),
+                    (SkateLabels::Namespace.to_string(), "default".into()),
+                ])),
+                ..Default::default()
+            },
+            string_data: Some(BTreeMap::from([("token".into(), "secret-value".into())])),
+            ..Default::default()
+        };
+        let redacted = crate::skatelet::system::redact_secret_values(secret, false);
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![],
+        };
+        let err = DefaultScheduler::plan_secret(&state, &redacted).unwrap_err();
+        assert!(err.to_string().contains("redacted"), "{err}");
     }
 
     #[test]

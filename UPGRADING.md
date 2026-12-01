@@ -95,6 +95,13 @@ On v1.0.0 nodes, values are shown as empty strings instead, so a Secret looks em
 `-o yaml`/`-o json` output even though the node still holds its values. Redaction runs
 on the node, so `<redacted>` appears once the nodes run skatelet v1.0.1 or newer.
 
+#### `cluster reschedule` on v1.0.0 and v1.0.1 erases Secret values
+
+On v1.0.0 and v1.0.1, `skate cluster reschedule` read Secrets redacted and re-applied
+them, overwriting every Secret on every node with empty or `<redacted>` values. If you
+ran it, re-apply each Secret from its source manifest with a fixed version of skate.
+The scheduler now refuses to apply a Secret holding `<redacted>`.
+
 #### Deploy commands exit non-zero on any node failure
 
 If any node rejects or fails an operation, `skate apply` (and the other deploy
