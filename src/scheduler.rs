@@ -1458,11 +1458,11 @@ volumes:
             ..Default::default()
         };
         let hash = hash_k8s_resource(&mut secret);
-        let redacted = Secret {
-            string_data: Some(BTreeMap::from([("token".into(), String::new())])),
-            metadata: secret.metadata.clone(),
-            ..Default::default()
-        };
+        let redacted = crate::skatelet::system::redact_secret_values(secret.clone(), false);
+        assert_eq!(
+            redacted.string_data.as_ref().unwrap()["token"],
+            crate::skatelet::system::REDACTED_SECRET_VALUE
+        );
         let node = NodeState {
             node_name: "node-1".into(),
             status: crate::state::state::NodeStatus::Healthy,

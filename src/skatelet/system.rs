@@ -1,5 +1,6 @@
 pub(crate) mod podman;
 
+use std::collections::BTreeMap;
 use std::env::consts::ARCH;
 use std::error::Error;
 use sysinfo::{DiskKind, Disks, RefreshKind, System};
@@ -296,18 +297,35 @@ pub(crate) async fn info_json(
     Ok(serde_json::to_string(&info)?)
 }
 
+/// Shown in place of every Secret value that has been redacted.
+pub(crate) const REDACTED_SECRET_VALUE: &str = "<redacted>";
+
+/// Replaces Secret values with [`REDACTED_SECRET_VALUE`] unless `include_secret_values` is set.
+///
+/// Keys from both `data` and `stringData` are moved into `stringData` (and `data` is
+/// cleared), because `data` values are bytes and are printed base64-encoded, which would
+/// hide the marker. Callers compare Secrets via the `skate.io/hash` label, not the
+/// redacted manifest.
 pub(crate) fn redact_secret_values(mut secret: Secret, include_secret_values: bool) -> Secret {
-    if !include_secret_values {
-        secret.data = secret.data.map(|data| {
-            data.into_iter()
-                .map(|(key, _)| (key, Default::default()))
-                .collect()
-        });
-        secret.string_data = secret.string_data.map(|data| {
-            data.into_iter()
-                .map(|(key, _)| (key, String::new()))
-                .collect()
-        });
+    if include_secret_values {
+        return secret;
+    }
+    let keys: BTreeMap<String, String> = secret
+        .data
+        .take()
+        .into_iter()
+        .flat_map(|data| data.into_keys())
+        .chain(
+            secret
+                .string_data
+                .take()
+                .into_iter()
+                .flat_map(|data| data.into_keys()),
+        )
+        .map(|key| (key, REDACTED_SECRET_VALUE.to_string()))
+        .collect();
+    if !keys.is_empty() {
+        secret.string_data = Some(keys);
     }
     secret
 }
@@ -368,8 +386,11 @@ mod tests {
             ..Default::default()
         };
         let redacted = redact_secret_values(secret.clone(), false);
-        assert_eq!(redacted.data.unwrap()["binary"].0, Vec::<u8>::new());
-        assert_eq!(redacted.string_data.unwrap()["text"], "");
+        assert_eq!(redacted.data, None);
+        let string_data = redacted.string_data.unwrap();
+        assert_eq!(string_data.len(), 2);
+        assert_eq!(string_data["binary"], REDACTED_SECRET_VALUE);
+        assert_eq!(string_data["text"], REDACTED_SECRET_VALUE);
         let included = redact_secret_values(secret, true);
         assert_eq!(included.data.unwrap()["binary"].0, b"secret".to_vec());
         assert_eq!(included.string_data.unwrap()["text"], "secret-value");

@@ -61,7 +61,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_output_keeps_keys_and_has_empty_values() {
+    fn secret_output_keeps_keys_and_shows_redacted_marker() {
         let manifest: Secret = serde_yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: sample\n  namespace: default\ndata:\n  token: c2VjcmV0\nstringData:\n  password: secret-value\n",
         )
@@ -77,5 +77,8 @@ mod tests {
         assert!(output.contains("token:"));
         assert!(output.contains("password:"));
         assert!(!output.contains("secret-value"));
+        assert!(!output.contains("c2VjcmV0"));
+        assert!(output.contains("token: <redacted>"));
+        assert!(output.contains("password: <redacted>"));
     }
 }
