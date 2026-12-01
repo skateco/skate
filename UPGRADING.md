@@ -108,8 +108,11 @@ prints the Secret as YAML. Values under `data` are base64.
 
 On v1.0.0 and v1.0.1, `skate cluster reschedule` read Secrets redacted and re-applied
 them, overwriting every Secret on every node with empty or `<redacted>` values. If you
-ran it, re-apply each Secret from its source manifest with skate v1.0.2 or newer.
+ran it, re-apply each Secret from its source manifest with skate v1.0.3 or newer.
 The scheduler now refuses to apply a Secret holding `<redacted>`.
+
+Don't use `cluster reschedule` on v1.0.2: it keeps Secret values, but fails to apply
+any workload with `Permission denied`. Use v1.0.3 or newer.
 
 #### Deploy commands exit non-zero on any node failure
 
