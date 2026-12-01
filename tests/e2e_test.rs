@@ -154,6 +154,52 @@ async fn skate(command: &str, args: &[&str]) -> Result<(String, String), SkateEr
     Ok((stdout, stderr))
 }
 
+/// The admin sudo password, from `SKATE_E2E_SUDO_PASSWORD` (default `skate-test`, the
+/// test-only password the sind images set).
+fn e2e_sudo_password() -> String {
+    env::var("SKATE_E2E_SUDO_PASSWORD").unwrap_or_else(|_| "skate-test".to_string())
+}
+
+/// Runs an admin command, feeding the sudo password through `--sudo-password-stdin`.
+async fn skate_admin(command: &str, args: &[&str]) -> Result<(String, String), SkateError> {
+    use tokio::io::AsyncWriteExt;
+    let args = [args, &["--sudo-password-stdin"]].concat();
+    println!(
+        "running command: {}",
+        [&["skate", command], args.as_slice()]
+            .concat()
+            .join(" ")
+            .green()
+    );
+    let to_err = |e: std::io::Error| SkateError {
+        exit_code: -1,
+        message: e.to_string(),
+    };
+    let mut child = Command::new("./target/debug/skate")
+        .args(skate_args(command, &args))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(to_err)?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin
+        .write_all(format!("{}\n", e2e_sudo_password()).as_bytes())
+        .await
+        .map_err(to_err)?;
+    drop(stdin);
+    let output = child.wait_with_output().await.map_err(to_err)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        return Err(SkateError {
+            exit_code: output.status.code().unwrap_or_default(),
+            message: format!("{stderr}{stdout}"),
+        });
+    }
+    Ok((stdout, stderr))
+}
+
 async fn skate_stdout(command: &str, args: &[&str]) -> Result<(), SkateError> {
     let mut child = Command::new("./target/debug/skate")
         .args(skate_args(command, args))
@@ -514,6 +560,10 @@ async fn test_cronjob() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+// Values of tests/manifests/test-secret.yaml, base64 as in its `data`.
+const TEST_SECRET_VALUES: [(&str, &str); 2] =
+    [("username", "dXNlcg=="), ("password", "NTRmNDFkMTJlOGZh")];
+
 async fn test_secret() -> Result<(), anyhow::Error> {
     let root = env::var("CARGO_MANIFEST_DIR")?;
 
@@ -542,6 +592,79 @@ async fn test_secret() -> Result<(), anyhow::Error> {
         }
     }
 
+    // the deploy path never returns values
+    let (stdout, _) = skate(
+        "get",
+        &["secret", "sssh", "-n", "test-secret", "-o", "json"],
+    )
+    .await?;
+    let secret: Value = serde_json::from_str(&stdout)?;
+    for (key, _) in TEST_SECRET_VALUES {
+        assert_eq!(secret["stringData"][key], "<redacted>", "{stdout}");
+    }
+    assert!(secret["data"].is_null(), "{stdout}");
+
+    assert_secret_values_stored().await?;
+
+    // reschedule re-applies every resource; it must not replace Secret values with the
+    // redacted copies the deploy path returns
+    skate_admin("cluster", &["reschedule"]).await?;
+    assert_secret_values_stored().await?;
+
+    Ok(())
+}
+
+/// The admin path returns the manifest's real values, and in sind every node's podman
+/// store holds them.
+async fn assert_secret_values_stored() -> Result<(), anyhow::Error> {
+    let (stdout, _) = skate_admin(
+        "get",
+        &[
+            "secret",
+            "sssh",
+            "-n",
+            "test-secret",
+            "--show-values",
+            "-o",
+            "json",
+        ],
+    )
+    .await?;
+    let secret: Value = serde_json::from_str(&stdout)?;
+    for (key, value) in TEST_SECRET_VALUES {
+        assert_eq!(secret["data"][key], value, "{key}");
+    }
+
+    if e2e_context() != "sind" {
+        return Ok(());
+    }
+    for node in e2e_nodes() {
+        let output = Command::new("docker")
+            .args([
+                "exec",
+                &node,
+                "podman",
+                "secret",
+                "inspect",
+                "--showsecret",
+                "--format",
+                "{{.SecretData}}",
+                "sssh.test-secret",
+            ])
+            .output()
+            .await?;
+        assert!(
+            output.status.success(),
+            "{node}: podman secret inspect failed"
+        );
+        let stored = String::from_utf8_lossy(&output.stdout);
+        for (key, value) in TEST_SECRET_VALUES {
+            assert!(
+                stored.contains(value),
+                "{node}: stored Secret lost its {key} value"
+            );
+        }
+    }
     Ok(())
 }
 
