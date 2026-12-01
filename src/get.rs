@@ -8,8 +8,11 @@ mod pod;
 mod secret;
 mod service;
 
+use crate::admin_session::AdminSession;
 use crate::config::Config;
+use crate::node_client::SecretValues;
 use crate::refresh::Refresh;
+use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -114,6 +117,17 @@ pub struct GetObjectArgs {
     output: Option<OutputFormat>,
 }
 
+#[derive(Clone, Debug, Args)]
+pub struct GetSecretArgs {
+    #[command(flatten)]
+    object: GetObjectArgs,
+    #[arg(
+        long,
+        long_help = "Show the Secret's values instead of `<redacted>`. Needs a Secret name. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin). Output defaults to yaml."
+    )]
+    show_values: bool,
+}
+
 #[derive(Clone, Debug, Subcommand)]
 pub enum GetCommands {
     #[command(alias("pods"))]
@@ -129,7 +143,7 @@ pub enum GetCommands {
     #[command(alias("cronjobs"))]
     Cronjob(GetObjectArgs),
     #[command(alias("secrets"))]
-    Secret(GetObjectArgs),
+    Secret(GetSecretArgs),
     #[command(alias("services"))]
     Service(GetObjectArgs),
 }
@@ -307,11 +321,51 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
     async fn get_secrets(
         &self,
         global_args: GetArgs,
-        args: GetObjectArgs,
+        args: GetSecretArgs,
     ) -> Result<(), SkateError> {
-        let lister = ResourceLister::<SecretListItem>::new();
-        self.get_resource_objects(ResourceType::Secret, global_args, args, lister)
+        if !args.show_values {
+            let lister = ResourceLister::<SecretListItem>::new();
+            return self
+                .get_resource_objects(ResourceType::Secret, global_args, args.object, lister)
+                .await;
+        }
+        let config = Config::load(Some(args.object.config.skateconfig.clone()))?;
+        self.get_secret_values(&config, args.object, &AdminSession::for_cli())
             .await
+    }
+
+    /// `get secret <name> --show-values`: the deploy path only ever returns redacted
+    /// Secrets, so this reads them over the admin credential, elevating with `session`.
+    async fn get_secret_values(
+        &self,
+        config: &Config,
+        mut args: GetObjectArgs,
+        session: &AdminSession,
+    ) -> Result<(), SkateError> {
+        if args.id.is_none() {
+            return Err(anyhow!("--show-values needs a Secret name").into());
+        }
+        args.output.get_or_insert(OutputFormat::Yaml);
+
+        let cluster = config.active_cluster(args.config.context.clone())?;
+        let (conns, errors) = self.deps.get().cluster_connect_admin(cluster).await;
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
+        }
+        let conns = conns.ok_or_else(|| anyhow!("failed to connect to any node"))?;
+
+        let state = Refresh::<D>::refreshed_state_with_secret_values(
+            &cluster.name,
+            &conns,
+            config,
+            SecretValues::Include(session.cluster(&cluster.name)),
+        )
+        .await?;
+
+        let objects =
+            ResourceLister::<SecretListItem>::new().list(ResourceType::Secret, &args, &state);
+        Self::print_objects(objects, &args);
+        Ok(())
     }
 
     async fn get_services(
@@ -322,5 +376,130 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         let lister = ResourceLister::<ServiceListItem>::new();
         self.get_resource_objects(ResourceType::Service, global_args, args, lister)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Cluster, Node};
+    use crate::node_client::{NodeClientErrors, NodeClients};
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+    use async_trait::async_trait;
+
+    /// Hands out `client` on the admin path only; the deploy path panics.
+    struct AdminOnlySsh {
+        client: MockNodeClient,
+    }
+
+    #[async_trait]
+    impl SshManager for AdminOnlySsh {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn crate::node_client::NodeClient>, crate::node_client::NodeClientError>
+        {
+            panic!("deploy path used")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            panic!("deploy path used")
+        }
+        async fn cluster_connect_admin(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            (
+                Some(NodeClients {
+                    clients: vec![Box::new(self.client.clone())],
+                }),
+                None,
+            )
+        }
+    }
+
+    struct TestDeps {
+        client: MockNodeClient,
+    }
+    impl With<dyn SshManager> for TestDeps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(AdminOnlySsh {
+                client: self.client.clone(),
+            })
+        }
+    }
+    impl GetDeps for TestDeps {}
+    impl refresh::RefreshDeps for TestDeps {}
+
+    fn config() -> Config {
+        Config {
+            current_context: Some("test".to_string()),
+            clusters: vec![Cluster {
+                name: "test".to_string(),
+                nodes: vec![Node {
+                    name: "node-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    subnet_cidr: "20.1.0.0/16".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn args(id: Option<&str>) -> GetObjectArgs {
+        GetObjectArgs {
+            config: ConfigFileArgs {
+                skateconfig: String::new(),
+                context: None,
+            },
+            namespace: Some("homepage".to_string()),
+            id: id.map(str::to_string),
+            output: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn show_values_reads_secrets_over_the_admin_path() {
+        let client = MockNodeClient::new("node-1");
+        let get = Get {
+            deps: TestDeps {
+                client: client.clone(),
+            },
+        };
+        get.get_secret_values(
+            &config(),
+            args(Some("config")),
+            &AdminSession::with_password(Some("pw".to_string().into())),
+        )
+        .await
+        .unwrap();
+        let calls = client.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].0, "get_node_system_info");
+        assert!(calls[0].1.starts_with("Include"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn show_values_needs_a_secret_name_and_does_not_connect() {
+        let client = MockNodeClient::new("node-1");
+        let get = Get {
+            deps: TestDeps {
+                client: client.clone(),
+            },
+        };
+        let err = get
+            .get_secret_values(
+                &config(),
+                args(None),
+                &AdminSession::with_password(Some("pw".to_string().into())),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("needs a Secret name"), "{err}");
+        assert!(client.calls().is_empty());
     }
 }

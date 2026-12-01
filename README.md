@@ -256,6 +256,10 @@ deploy-path operation ever runs caller-controlled code as the deploy UID.** The
 `skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
 jobs there.
 
+Secrets read over the deploy path show every value as `<redacted>`. To read the values,
+`skate get secret <name> -n <namespace> --show-values` goes over the admin credential
+instead and needs the sudo password.
+
 ## The sudo password
 
 Admin operations (`create node`, `upgrade node`, `apply`/`delete` in the `skate`
