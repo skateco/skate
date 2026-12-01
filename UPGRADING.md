@@ -1,0 +1,134 @@
+# Upgrading
+
+## v0.5.x to v1.0.0
+
+v1.0.0 hardens nodes: pods get their own user namespace, a node-side admission policy
+decides which host privileges a pod may have, and node access is split into an admin
+credential and a deploy credential. See [Workload isolation](./README.md#workload-isolation)
+and [Node access](./README.md#node-access) for how each works.
+
+**There is no in-place upgrade.** Existing clusters must be recreated with v1.0.0.
+`skate upgrade node` does not take a v0.5.x node to v1.0.0.
+
+### What breaks
+
+#### Existing data isn't writable by pods
+
+Pods run with `podman kube play --userns=auto`, so root inside a container is an
+unprivileged UID on the host. Volumes and host paths written by v0.5.x, and anything
+else owned by host root, can't be written by an isolated pod. Named volumes that podman
+creates under v1.0.0 work as before.
+
+A pod runs as host root only when its namespace is granted a host privilege and the pod
+uses one (for example a read-write `hostPath`). Skate never uses `:U` or idmapped mounts,
+so it won't change the ownership of existing files for you.
+
+#### Pods that use host privileges are rejected until granted
+
+Each node checks every pod against `/etc/skate/policy.yaml` and rejects anything not
+granted. Apart from the `skate` namespace, which gets what coredns and the ingress need,
+every namespace is granted nothing. Manifests that worked on v0.5.x are now rejected if
+they use any of:
+
+- `privileged`, `hostNetwork`, `hostPID`, `hostIPC` or `hostUsers`
+- `hostPath` volumes, or any volume type other than named volumes
+- added capabilities, devices, `procMount` or `sysctls`
+- unconfined seccomp, AppArmor or SELinux settings
+- `io.podman.annotations.*` and similar Podman annotations (always rejected)
+
+Pod fields the admission gate doesn't recognise are rejected too. Grant what each
+namespace needs in the cluster's `policy` map before applying (see
+[The policy](./README.md#the-policy)).
+
+#### Resource names must be DNS-1123
+
+Namespaces and names must be DNS-1123 labels (pod names and `metadata.name` may be
+subdomains). Names that v0.5.x accepted, such as ones with uppercase letters or
+underscores, are rejected by the client and by the node.
+
+#### Admin and deploy access are separate
+
+v0.5.x used one SSH account with sudo for everything. v1.0.0 uses two:
+
+- **Admin**: `create node`, `upgrade node`, `refresh`, `rollout`, `cluster reschedule`,
+  and `apply`/`delete` in the `skate` namespace. Uses `admin-user`/`admin-key` and
+  elevates with `sudo -k -S`, so the admin account needs a **sudo password**. Skate
+  refuses `NOPASSWD` sudo. You're prompted once per command; use
+  `--sudo-password-stdin` in scripts.
+- **Deploy**: `apply`, `delete`, `get`, `describe`, `logs`, `cordon` and job creation
+  outside the `skate` namespace. Uses `default-user`/`default-key` (or per-node
+  `user`/`key`). It connects as the `skate-deploy` account that `skate create node`
+  creates, has no sudo, and can only reach the skatelet gateway through a forced
+  command.
+
+Update each cluster in `~/.skate/config.yaml`:
+
+```yaml
+clusters:
+- name: home
+  admin-user: alice            # an existing account with password sudo
+  admin-key: ~/.ssh/id_ed25519
+  default-user: skate-deploy   # always skate-deploy
+  default-key: ~/.ssh/id_ed25519
+  nodes:
+  - name: node-1
+    host: 192.168.1.10
+    subnet-cidr: 20.1.0.0/16
+```
+
+- Set `default-user` to `skate-deploy`, and remove per-node `user` overrides that name
+  another account. Deploy commands that connect as your own login fail with
+  `Permission denied` on the gateway socket.
+- `skate create node` installs `<default-key>.pub` (or the keys listed in
+  `deploy_keys`) for `skate-deploy`. The admin and deploy keys can be the same key.
+- Without `admin-user`/`admin-key`, Skate prints a warning and uses the deploy
+  credential for admin commands. Those commands then fail, because `skate-deploy` has
+  no sudo. Configure the admin credential.
+
+#### Secret values can't be read back
+
+`skate get secret` returns each Secret's keys with every value replaced by an empty
+string, so a redacted Secret looks empty in `-o yaml`/`-o json` output even though the
+node still holds its values. Secrets can still be created, updated and listed. Keep the
+source of each Secret outside the cluster.
+
+#### Deploy commands exit non-zero on any node failure
+
+If any node rejects or fails an operation, `skate apply` (and the other deploy
+commands) print each failure and exit non-zero. Check scripts that treat a partial
+failure as success.
+
+#### Client and nodes must be the same version
+
+All node access now goes through skatelet's versioned gateway protocol. A client and a
+node with different protocol versions fail at the handshake, so a v0.5.x client can't
+manage v1.0.0 nodes, or the reverse.
+
+#### Higher minimum versions
+
+Nodes need Linux 6.8 or newer and Podman 4.9.3 or newer (the Ubuntu 24.04 baseline).
+`skate create node` checks both before it changes anything on the node.
+
+### Upgrade steps
+
+1. Back up any data your workloads keep in volumes or host paths, and the source of
+   every Secret.
+2. Check that each node runs Linux 6.8+ and has (or can install) Podman 4.9.3+.
+3. Create an admin account with password sudo on each node, and add your admin SSH
+   key to it.
+4. Install the v1.0.0 `skate` client.
+5. Update `~/.skate/config.yaml` as shown above: `admin-user`/`admin-key`,
+   `default-user: skate-deploy`, and a `policy` map for any namespace that needs host
+   privileges.
+6. Make sure every resource name is DNS-1123, and remove Podman annotations from your
+   manifests.
+7. Recreate the cluster on clean nodes (or nodes with all v0.5.x skate state removed)
+   with `skate create node` for each node. This installs skatelet, the gateway, the
+   policy and the `skate-deploy` account.
+8. Restore data, making it writable by the pod's mapped UID or granting the namespace
+   a read-write `hostPath` if it must stay owned by host root.
+9. Re-apply your manifests.
+
+### Rolling back
+
+Reinstall the v0.5.x `skate` client and skatelet, and recreate the cluster with them.

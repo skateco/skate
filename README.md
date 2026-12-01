@@ -55,6 +55,8 @@ Lets-encrypt provides the certificates.
 
 See the [quickstart](https://skateco.github.io/docs/getting-started/) for a guide on how to get started.
 
+Upgrading from v0.5.x? v1.0.0 needs the cluster recreated; see [UPGRADING.md](./UPGRADING.md).
+
 Or leeroy jenkins it:
 
 ```shell
