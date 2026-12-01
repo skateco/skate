@@ -247,6 +247,9 @@ async fn e2e_test() {
         .expect("failed to test create node propagation");
     test_ingress().await.expect("failed to test ingresses");
     test_userns().await.expect("failed to test user namespaces");
+    test_delete_deployment_without_service()
+        .await
+        .expect("failed to delete a deployment without a service");
     test_delete_namespace()
         .await
         .expect("failed to delete namspace");
@@ -815,6 +818,28 @@ fn parses_userns_output() {
     let host = "uid=0\nuid_map=0 0 4294967295\n";
     assert_eq!(parse_userns_output(host).unwrap(), (0, 0));
     assert!(parse_userns_output("uid=0\n").is_err());
+}
+
+/// Removing a deployment's pods must not depend on a Service of the same name: without
+/// one there's no ipvsmon unit, and pod removal used to fail on it.
+async fn test_delete_deployment_without_service() -> Result<(), anyhow::Error> {
+    let root = env::var("CARGO_MANIFEST_DIR")?;
+    skate_stdout(
+        "apply",
+        &[
+            "-f",
+            &format!("{root}/tests/manifests/test-no-service.yaml"),
+        ],
+    )
+    .await?;
+    let (stdout, _) = skate("get", &["pods", "-n", "test-no-service"]).await?;
+    assert_eq!(stdout.lines().skip(1).count(), 2, "{stdout}");
+
+    skate_stdout("delete", &["deployment", "lonely", "-n", "test-no-service"]).await?;
+
+    let (stdout, _) = skate("get", &["pods", "-n", "test-no-service"]).await?;
+    assert_eq!(stdout.lines().skip(1).count(), 0, "{stdout}");
+    Ok(())
 }
 
 async fn test_delete_namespace() -> Result<(), anyhow::Error> {
