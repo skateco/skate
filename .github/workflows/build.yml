@@ -337,7 +337,7 @@ jobs:
   create-release:
     needs: [build, e2e-test]
     runs-on: ubuntu-latest
-    if: github.ref_type == 'tag'
+    if: startsWith(github.event.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/create-gh-release-action@v1
@@ -346,7 +346,6 @@ jobs:
   release:
     needs: [create-release ]
     runs-on: ubuntu-latest
-    if: github.ref_type == 'tag'
     strategy:
       matrix:
         include:
@@ -382,7 +381,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       packages: write
-    if: github.ref_type == 'tag'
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
