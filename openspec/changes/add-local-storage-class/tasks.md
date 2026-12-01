@@ -35,5 +35,5 @@
 
 ## 7. Integration
 
-- [ ] 7.1 Add an e2e test: apply a pod with a PVC, write a file, start and stop other pods on the node, recreate the pod by editing it, and check it can append to the file. Verify with `cargo test --test e2e_test`.
-- [ ] 7.2 Add an e2e test that cordoning the home node makes the apply fail with the PVC-specific error. Verify with `cargo test --test e2e_test`.
+- [x] 7.1 Add an e2e test: apply a pod with a PVC, write a file, start and stop other pods on the node, recreate the pod by editing it, and check it can append to the file. Verify with `cargo test --test e2e_test`.
+- [x] 7.2 Add an e2e test that cordoning the home node makes the apply fail with the PVC-specific error. Verify with `cargo test --test e2e_test`.
