@@ -59,9 +59,10 @@ impl<D: ClusterDeps> Cluster<D> {
             .await
     }
 
-    /// Re-applies every resource in the cluster. Reads state over the admin path with
-    /// Secret values included: the deploy path redacts them, and re-applying a redacted
-    /// Secret would overwrite its values on every node.
+    /// Re-applies every resource in the cluster. Reads state with Secret values included,
+    /// through each deploy connection's admin side: the gateway redacts them, and
+    /// re-applying a redacted Secret would overwrite its values on every node. Workloads
+    /// are applied through the gateway, which only the deploy connection can reach.
     async fn reschedule_with(
         &self,
         config: &Config,
@@ -70,7 +71,7 @@ impl<D: ClusterDeps> Cluster<D> {
     ) -> Result<(), SkateError> {
         let cluster = config.active_cluster(config.current_context.clone())?;
 
-        let (conns, errors) = self.deps.get().cluster_connect_admin(cluster).await;
+        let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
         if let Some(errors) = errors {
             eprintln!("{}", errors)
         }
@@ -136,13 +137,14 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use async_trait::async_trait;
 
-    /// Hands out `client` on the admin path only; the deploy path panics.
-    struct AdminOnlySsh {
+    /// Hands out `client` on the deploy path, which carries the admin connection too;
+    /// the admin-only path panics, since its connections can't reach the gateway.
+    struct DeploySsh {
         client: MockNodeClient,
     }
 
     #[async_trait]
-    impl SshManager for AdminOnlySsh {
+    impl SshManager for DeploySsh {
         async fn node_connect(
             &self,
             _: &ClusterConfig,
@@ -154,18 +156,18 @@ mod tests {
             &self,
             _: &ClusterConfig,
         ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
-            panic!("deploy path used")
-        }
-        async fn cluster_connect_admin(
-            &self,
-            _: &ClusterConfig,
-        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
             (
                 Some(NodeClients {
                     clients: vec![Box::new(self.client.clone())],
                 }),
                 None,
             )
+        }
+        async fn cluster_connect_admin(
+            &self,
+            _: &ClusterConfig,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            panic!("admin-only connections can't apply workloads through the gateway")
         }
     }
 
@@ -174,7 +176,7 @@ mod tests {
     }
     impl With<dyn SshManager> for TestDeps {
         fn get(&self) -> Box<dyn SshManager> {
-            Box::new(AdminOnlySsh {
+            Box::new(DeploySsh {
                 client: self.client.clone(),
             })
         }
@@ -198,10 +200,11 @@ mod tests {
         }
     }
 
-    // Rescheduling re-applies what it read, so reading Secrets redacted over the deploy
-    // path would overwrite every Secret with its redacted copy.
+    // Rescheduling re-applies what it read, so reading Secrets redacted would overwrite
+    // every Secret with its redacted copy. Workloads still go through the gateway, so it
+    // connects over the deploy path and reads Secrets through that connection's admin side.
     #[tokio::test]
-    async fn reschedule_reads_secret_values_over_the_admin_path() {
+    async fn reschedule_reads_secret_values_over_deploy_connections() {
         let client = MockNodeClient::new("node-1");
         let cluster = Cluster {
             deps: TestDeps {
