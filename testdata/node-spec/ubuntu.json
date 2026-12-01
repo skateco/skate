@@ -120,6 +120,10 @@
     "user": "containers",
     "range_size": 1000000
   },
+  "pinned_id_region": {
+    "base": 102400000,
+    "size": 1048576
+  },
   "units": [
     {
       "name": "podman-restart.service",

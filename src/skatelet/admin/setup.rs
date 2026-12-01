@@ -10,6 +10,7 @@ use crate::node_spec::{
 };
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::peer::{Peer, delete_peers, list_peers, upsert_peer};
+use crate::storage::pinned_region_entry;
 use anyhow::{Context, anyhow};
 use regex::Regex;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -25,8 +26,12 @@ pub struct SetupOptions {
 
 pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> anyhow::Result<()> {
     spec.validate().context("invalid node spec")?;
+    // refuse before changing anything (spec: "leaves the node unchanged")
+    check_pinned_region(h, spec)?;
 
     packages(h, spec)?;
+    // before the `containers` range, so on a fresh node that range starts above it
+    pinned_region(h, spec)?;
     userns(h, spec)?;
     for d in &spec.skate_dirs {
         h.ensure_dir("skate dirs", &format!("{VAR_PATH}/{d}"), None, None)?;
@@ -166,6 +171,48 @@ fn userns(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         h.ensure_edit("userns", file, |existing| {
             let existing = existing.unwrap_or_default();
             let entry = userns_range_entry(existing, user, spec.userns.range_size)?;
+            let sep = if existing.is_empty() || existing.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            Some(format!("{existing}{sep}{entry}\n"))
+        })?;
+    }
+    Ok(())
+}
+
+const SUBID_FILES: [&str; 2] = ["/etc/subuid", "/etc/subgid"];
+
+/// Fails, naming the entry, if an existing subuid or subgid entry overlaps the cluster's
+/// pinned ID region.
+fn check_pinned_region(h: &Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let Some(region) = &spec.pinned_id_region else {
+        return Ok(());
+    };
+    for file in SUBID_FILES {
+        let existing = match std::fs::read_to_string(h.path(file)) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(anyhow!(e).context(format!("failed to read {file}"))),
+        };
+        pinned_region_entry(&existing, region).map_err(|e| anyhow!("{file}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Reserves the cluster's pinned ID region (`skate-pinned:<base>:<size>`) in
+/// `/etc/subuid` and `/etc/subgid`, so no other allocator hands its IDs out (design D2).
+/// Podman doesn't need the entry: pinned pods map their block explicitly.
+fn pinned_region(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
+    let Some(region) = spec.pinned_id_region else {
+        return Ok(());
+    };
+    for file in SUBID_FILES {
+        h.ensure_edit("pinned ids", file, |existing| {
+            let existing = existing.unwrap_or_default();
+            // overlaps were refused by check_pinned_region
+            let entry = pinned_region_entry(existing, &region).ok().flatten()?;
             let sep = if existing.is_empty() || existing.ends_with('\n') {
                 ""
             } else {

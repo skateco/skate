@@ -971,3 +971,36 @@ fn readme_policy_example_is_admitted() {
         }
     }
 }
+
+#[test]
+fn pvc_volumes_of_the_pods_namespace_are_admitted() {
+    let p = pod(r#"
+containers:
+- name: app
+  image: busybox
+volumes:
+- name: a
+  persistentVolumeClaim: {claimName: skate-web_data}
+- name: b
+  persistentVolumeClaim: {claimName: skate-web_data_2}
+- name: legacy
+  persistentVolumeClaim: {claimName: data}
+"#);
+    admit_pod(&no_grants(), "web", &p).unwrap();
+}
+
+#[test]
+fn pvc_volumes_of_other_namespaces_are_rejected() {
+    for claim in [
+        "skate-blog_data",
+        "skate-blog_data_0",
+        "x_y",
+        "skate-web_data_x",
+    ] {
+        let p = pod(&format!(
+            "containers:\n- name: app\n  image: busybox\nvolumes:\n- name: a\n  persistentVolumeClaim: {{claimName: {claim}}}\n"
+        ));
+        let e = denied(&no_grants(), &p);
+        assert!(e.to_string().contains(claim), "{}", e);
+    }
+}

@@ -14,6 +14,7 @@ use crate::controllers::daemonset::DaemonSetController;
 use crate::controllers::deployment::DeploymentController;
 use crate::controllers::ingress::IngressController;
 use crate::controllers::pod::PodController;
+use crate::controllers::pvc::{PvcController, StorageClassController};
 use crate::controllers::secret::SecretController;
 use crate::controllers::service::ServiceController;
 use crate::deps::{With, WithDB};
@@ -48,6 +49,7 @@ pub enum DeleteResourceCommands {
     Service(DeleteResourceArgs),
     Clusterissuer(DeleteResourceArgs),
     Namespace(DeleteResourceArgs),
+    Persistentvolumeclaim(DeleteResourceArgs),
 }
 
 #[derive(Debug, Args, Clone)]
@@ -79,6 +81,7 @@ impl DeleteArgs {
             "service" => DeleteResourceCommands::Service(resource_args),
             "clusterissuer" => DeleteResourceCommands::Clusterissuer(resource_args),
             "namespace" => DeleteResourceCommands::Namespace(resource_args),
+            "persistentvolumeclaim" => DeleteResourceCommands::Persistentvolumeclaim(resource_args),
             _ => return Err(format!("unsupported kind for delete: {:?}", kind)),
         };
         Ok(DeleteArgs {
@@ -108,7 +111,8 @@ impl<D: DeleteDeps> Deleter<D> {
             | DeleteResourceCommands::Daemonset(resource_args)
             | DeleteResourceCommands::Service(resource_args)
             | DeleteResourceCommands::Clusterissuer(resource_args)
-            | DeleteResourceCommands::Namespace(resource_args) => {
+            | DeleteResourceCommands::Namespace(resource_args)
+            | DeleteResourceCommands::Persistentvolumeclaim(resource_args) => {
                 validate_namespaced_name(&resource_args.name, &resource_args.namespace)?
             }
         }
@@ -146,6 +150,18 @@ impl<D: DeleteDeps> Deleter<D> {
             DeleteResourceCommands::Namespace(resource_args) => {
                 self.delete_namespace(args.clone(), resource_args.clone())
                     .await
+            }
+            DeleteResourceCommands::Persistentvolumeclaim(resource_args) => {
+                self.manifest_delete(
+                    &SupportedResources::PersistentVolumeClaim(
+                        k8s_openapi::api::core::v1::PersistentVolumeClaim {
+                            metadata: Self::deletion_metadata(resource_args.clone()),
+                            ..Default::default()
+                        },
+                    ),
+                    args.termination_grace_period,
+                )
+                .await
             }
         }
     }
@@ -358,6 +374,16 @@ impl<D: DeleteDeps> Deleter<D> {
                 let ctrl = ClusterIssuerController::new(self.deps.get_db(), ingress_controller);
                 ctrl.delete(issuer).await?;
             }
+            SupportedResources::PersistentVolumeClaim(pvc) => {
+                PvcController::new(self.deps.get_db(), self.execer())
+                    .delete(pvc)
+                    .await?;
+            }
+            SupportedResources::StorageClass(class) => {
+                StorageClassController::new(self.deps.get_db())
+                    .delete(class)
+                    .await?;
+            }
             SupportedResources::Namespace(ns) => {
                 // find all resources within the ns in the db
                 // run manifest delete on all of those
@@ -366,8 +392,13 @@ impl<D: DeleteDeps> Deleter<D> {
                     Some(n) => n,
                     None => return Err(SkateError::String("no metadata name".to_string())),
                 };
-                let resources =
+                let mut resources =
                     list_resources_by_namespace(&self.deps.get_db(), name.as_str()).await?;
+                // PVCs last: their volumes can't be removed while the namespace's pods
+                // still use them
+                resources.sort_by_key(|r| {
+                    r.resource_type == crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim
+                });
 
                 for resource in resources {
                     let str_manifest = serde_yaml::to_string(&resource.manifest)?;

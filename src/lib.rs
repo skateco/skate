@@ -14,6 +14,7 @@ mod util;
 
 mod get;
 mod state;
+mod storage;
 
 mod config_cmd;
 mod controllers;

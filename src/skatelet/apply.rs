@@ -8,6 +8,7 @@ use crate::controllers::daemonset::DaemonSetController;
 use crate::controllers::deployment::DeploymentController;
 use crate::controllers::ingress::IngressController;
 use crate::controllers::pod::PodController;
+use crate::controllers::pvc::{PvcController, StorageClassController};
 use crate::controllers::secret::SecretController;
 use crate::controllers::service::ServiceController;
 use crate::deps::{With, WithDB, WithPolicy};
@@ -130,6 +131,16 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
             ctrl.apply(issuer).await?;
         }
         SupportedResources::Namespace(_) => {}
+        SupportedResources::PersistentVolumeClaim(pvc) => {
+            PvcController::new(deps.get_db(), execer(&deps))
+                .apply(pvc)
+                .await?;
+        }
+        SupportedResources::StorageClass(class) => {
+            StorageClassController::new(deps.get_db())
+                .apply(class)
+                .await?;
+        }
     }
     Ok(())
 }

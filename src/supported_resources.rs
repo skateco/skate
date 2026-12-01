@@ -8,14 +8,20 @@ use anyhow::anyhow;
 use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::{Namespace, Pod, PodSpec, PodTemplateSpec, Secret, Service};
+use k8s_openapi::api::core::v1::{
+    Namespace, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Secret, Service,
+};
 use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::collections::HashMap;
 use std::error::Error;
 use strum_macros::Display;
+
+/// The namespace StorageClasses are recorded under. They are cluster-scoped.
+pub const STORAGE_CLASS_NAMESPACE: &str = "skate";
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, Display, Clone)]
 pub enum SupportedResources {
@@ -37,6 +43,10 @@ pub enum SupportedResources {
     ClusterIssuer(ClusterIssuer),
     #[strum(serialize = "Namespace")]
     Namespace(Namespace),
+    #[strum(serialize = "PersistentVolumeClaim")]
+    PersistentVolumeClaim(PersistentVolumeClaim),
+    #[strum(serialize = "StorageClass")]
+    StorageClass(StorageClass),
 }
 
 impl Into<ResourceType> for &SupportedResources {
@@ -51,6 +61,8 @@ impl Into<ResourceType> for &SupportedResources {
             SupportedResources::Service(_) => ResourceType::Service,
             SupportedResources::ClusterIssuer(_) => ResourceType::ClusterIssuer,
             SupportedResources::Namespace(_) => ResourceType::Namespace,
+            SupportedResources::PersistentVolumeClaim(_) => ResourceType::PersistentVolumeClaim,
+            SupportedResources::StorageClass(_) => ResourceType::StorageClass,
         }
     }
 }
@@ -101,6 +113,14 @@ impl TryFrom<&Value> for SupportedResources {
                 } else if api_version == ClusterIssuer::API_VERSION && kind == ClusterIssuer::KIND {
                     let clusterissuer: ClusterIssuer = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::ClusterIssuer(clusterissuer))
+                } else if api_version == PersistentVolumeClaim::API_VERSION
+                    && kind == PersistentVolumeClaim::KIND
+                {
+                    let pvc: PersistentVolumeClaim = serde::Deserialize::deserialize(value)?;
+                    Ok(SupportedResources::PersistentVolumeClaim(pvc))
+                } else if api_version == StorageClass::API_VERSION && kind == StorageClass::KIND {
+                    let class: StorageClass = serde::Deserialize::deserialize(value)?;
+                    Ok(SupportedResources::StorageClass(class))
                 } else {
                     Err(anyhow!(format!(
                         "unsupported resource: version {}, kind {}",
@@ -126,6 +146,8 @@ impl SupportedResources {
             SupportedResources::Service(s) => metadata_name(s),
             SupportedResources::ClusterIssuer(c) => metadata_name(c),
             SupportedResources::Namespace(n) => metadata_name(n),
+            SupportedResources::PersistentVolumeClaim(p) => metadata_name(p),
+            SupportedResources::StorageClass(c) => metadata_name(c),
         }
     }
 
@@ -188,6 +210,8 @@ impl SupportedResources {
             SupportedResources::Service(_) => false,
             SupportedResources::ClusterIssuer(_) => false,
             SupportedResources::Namespace(_) => false,
+            SupportedResources::PersistentVolumeClaim(_) => false,
+            SupportedResources::StorageClass(_) => false,
         }
     }
     /// Rewrites every Secret reference in `spec` from `<name>` to `<name>.<ns>`, the name
@@ -445,6 +469,26 @@ impl SupportedResources {
                 ns.metadata = Self::fixup_metadata(ns.metadata.clone(), None)?;
                 resource
             }
+            SupportedResources::PersistentVolumeClaim(ref mut pvc) => {
+                if pvc.metadata.name.clone().unwrap_or_default().is_empty() {
+                    return Err(anyhow!("metadata.name is empty").into());
+                }
+                if pvc.metadata.namespace.is_none() {
+                    return Err(anyhow!("metadata.namespace is empty").into());
+                }
+                pvc.metadata = Self::fixup_metadata(pvc.metadata.clone(), None)?;
+                resource
+            }
+            SupportedResources::StorageClass(ref mut class) => {
+                if class.metadata.name.clone().unwrap_or_default().is_empty() {
+                    return Err(anyhow!("metadata.name is empty").into());
+                }
+                // cluster-scoped: kept with skate's own cluster config, so applying one
+                // takes the admin path, like a ClusterIssuer
+                class.metadata.namespace = Some(STORAGE_CLASS_NAMESPACE.to_string());
+                class.metadata = Self::fixup_metadata(class.metadata.clone(), None)?;
+                resource
+            }
         };
         Ok(resource)
     }
@@ -530,6 +574,42 @@ volumes:
             Some("tls.web")
         );
         assert!(volumes[1].secret.is_none());
+    }
+
+    #[test]
+    fn parses_and_fixes_up_a_pvc() {
+        let r = fixed_up(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: {requests: {storage: 1Gi}}\n",
+        );
+        let SupportedResources::PersistentVolumeClaim(p) = &r else {
+            panic!("expected a pvc")
+        };
+        let labels = p.metadata.labels.clone().unwrap();
+        assert_eq!(labels["skate.io/name"], "db-data");
+        assert_eq!(labels["skate.io/namespace"], "web");
+        assert_eq!(p.metadata.name.as_deref(), Some("db-data"));
+        assert_eq!(crate::storage::pvc_size(p).as_deref(), Some("1Gi"));
+        assert_eq!(r.to_string(), "PersistentVolumeClaim");
+        let t: ResourceType = (&r).into();
+        assert_eq!(t, ResourceType::PersistentVolumeClaim);
+    }
+
+    #[test]
+    fn parses_and_fixes_up_a_storage_class() {
+        let r = fixed_up(
+            "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: fast\n  annotations: {storageclass.kubernetes.io/is-default-class: \"true\"}\nprovisioner: skate.io/local\n",
+        );
+        let SupportedResources::StorageClass(c) = &r else {
+            panic!("expected a storage class")
+        };
+        assert_eq!(
+            c.metadata.namespace.as_deref(),
+            Some(STORAGE_CLASS_NAMESPACE)
+        );
+        assert_eq!(c.metadata.labels.clone().unwrap()["skate.io/name"], "fast");
+        assert_eq!(r.to_string(), "StorageClass");
+        let t: ResourceType = (&r).into();
+        assert_eq!(t, ResourceType::StorageClass);
     }
 
     #[test]

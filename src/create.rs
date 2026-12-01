@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use node::CreateNodeArgs;
 
-mod node;
+pub(crate) mod node;
 
 #[derive(Debug, Args)]
 pub struct CreateArgs {
@@ -97,6 +97,7 @@ impl<D: CreateDeps> Create<D> {
             deploy_keys: vec![],
             name: args.name.clone(),
             policy: None,
+            pinned_id_region: None,
             nodes: vec![],
         };
 

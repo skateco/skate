@@ -185,6 +185,7 @@ mod tests {
                 default_key: None,
                 deploy_keys: vec![],
                 policy: None,
+                pinned_id_region: None,
                 nodes: vec![Node {
                     name: "node-1".to_string(),
                     host: "127.0.0.1".to_string(),
@@ -267,6 +268,7 @@ mod tests {
         };
         let mut state = ClusterState {
             cluster_name: "test".to_string(),
+            pinned_region: None,
             nodes: vec![node_state("node-1")],
         };
         schedule_resources(&DefaultScheduler::new(), &conns, &mut state, objects, false).await

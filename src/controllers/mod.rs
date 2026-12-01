@@ -4,5 +4,6 @@ pub(crate) mod daemonset;
 pub(crate) mod deployment;
 pub(crate) mod ingress;
 pub(crate) mod pod;
+pub(crate) mod pvc;
 pub(crate) mod secret;
 pub(crate) mod service;

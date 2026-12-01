@@ -96,6 +96,7 @@ impl<D: RefreshDeps> Refresh<D> {
             Ok(state) => state,
             Err(_) => ClusterState {
                 cluster_name: cluster_name.to_string(),
+                pinned_region: None,
                 nodes: vec![],
             },
         };

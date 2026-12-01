@@ -210,6 +210,21 @@ pub enum ResourceType {
     #[strum(serialize = "nodes", serialize = "node", to_string = "node")]
     Node,
     #[strum(
+        serialize = "persistentvolumeclaims",
+        serialize = "persistentvolumeclaim",
+        serialize = "pvcs",
+        serialize = "pvc",
+        to_string = "persistentvolumeclaim"
+    )]
+    PersistentVolumeClaim,
+    #[strum(
+        serialize = "storageclasses",
+        serialize = "storageclass",
+        serialize = "sc",
+        to_string = "storageclass"
+    )]
+    StorageClass,
+    #[strum(
         serialize = "namespaces",
         serialize = "namespace",
         to_string = "namespace"
@@ -240,6 +255,16 @@ mod tests {
             ("daemonsets", ResourceType::DaemonSet),
             ("DaemonSet", ResourceType::DaemonSet),
             ("DaemonSets", ResourceType::DaemonSet),
+            ("pvc", ResourceType::PersistentVolumeClaim),
+            ("pvcs", ResourceType::PersistentVolumeClaim),
+            ("PersistentVolumeClaim", ResourceType::PersistentVolumeClaim),
+            (
+                "persistentvolumeclaims",
+                ResourceType::PersistentVolumeClaim,
+            ),
+            ("StorageClass", ResourceType::StorageClass),
+            ("storageclasses", ResourceType::StorageClass),
+            ("sc", ResourceType::StorageClass),
         ];
 
         for (input, expect) in table {
@@ -251,6 +276,13 @@ mod tests {
                     panic!("{}: {}", *expect, e);
                 }
             }
+        }
+        // the kind name round-trips, so records list under their own type
+        for t in [
+            ResourceType::PersistentVolumeClaim,
+            ResourceType::StorageClass,
+        ] {
+            assert_eq!(ResourceType::from_str(&t.to_string()).unwrap(), t);
         }
     }
 }

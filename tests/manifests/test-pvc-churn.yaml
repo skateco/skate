@@ -1,0 +1,20 @@
+---
+# Pods without volumes on node %NODE%, started and stopped to take --userns=auto
+# blocks while the PVC's pod is being recreated.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: churn
+  namespace: test-pvc-churn
+spec:
+  replicas: 3
+  selector: {}
+  template:
+    spec:
+      nodeSelector:
+        skate.io/nodename: "%NODE%"
+      containers:
+        - name: churn
+          image: busybox:1.28
+          imagePullPolicy: IfNotPresent
+          command: [/bin/sh, -c, "sleep 3600"]

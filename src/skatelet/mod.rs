@@ -16,6 +16,8 @@ mod oci;
 pub(crate) mod protocol;
 #[cfg(test)]
 mod protocol_proptest;
+#[cfg(test)]
+mod pvc_tests;
 pub(crate) mod services;
 pub(crate) mod system;
 mod template;
