@@ -107,6 +107,15 @@ impl OpType {
         }
         .to_string()
     }
+
+    /// What applying the operation did, for log lines: a clobber replaces an existing
+    /// resource, so it's an update, not a creation.
+    pub fn applied(&self) -> &'static str {
+        match self {
+            OpType::Clobber => "updated",
+            _ => "created",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1136,10 +1145,11 @@ impl DefaultScheduler {
                             let _ = state.reconcile_object_creation(&op.resource, &node_name)?;
                             if !op.silent {
                                 println!(
-                                    "{} {} {} created on node {}",
+                                    "{} {} {} {} on node {}",
                                     op.operation.symbol(),
                                     &op.resource,
                                     &op.resource.name(),
+                                    op.operation.applied(),
                                     node_name
                                 );
                             }
@@ -1169,10 +1179,11 @@ impl DefaultScheduler {
 
                                 if !op.silent {
                                     println!(
-                                        "{} {} {} created on node {}",
+                                        "{} {} {} {} on node {}",
                                         op.operation.symbol(),
                                         op.resource,
                                         &op.resource.name(),
+                                        op.operation.applied(),
                                         node_name
                                     );
                                 }
@@ -1453,6 +1464,12 @@ volumes:
         for pod in pods {
             admit_resource(&policy, &pod).unwrap();
         }
+    }
+
+    #[test]
+    fn clobber_is_logged_as_an_update() {
+        assert_eq!(OpType::Clobber.applied(), "updated");
+        assert_eq!(OpType::Create.applied(), "created");
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub enum SkateError {
     SerdeJson(#[from] serde_json::Error),
     #[error("Error: {0}")]
     Ssh(#[from] NodeClientError),
-    #[error("Error: {0:?}")]
+    #[error("{}", format_multi(.0))]
     Multi(Vec<SkateError>),
     #[error("Error: {}", .0)]
     ValidationErrors(#[from] ValidationErrors),
@@ -39,8 +39,37 @@ pub enum SkateError {
     Unknown,
 }
 
+/// One line per error, each without its own `Error: ` prefix.
+fn format_multi(errors: &[SkateError]) -> String {
+    let lines: Vec<String> = errors
+        .iter()
+        .map(|e| {
+            let s = e.to_string();
+            format!("  {}", s.strip_prefix("Error: ").unwrap_or(&s))
+        })
+        .collect();
+    format!("Error: {} errors:\n{}", errors.len(), lines.join("\n"))
+}
+
 impl From<String> for SkateError {
     fn from(value: String) -> Self {
         Self::String(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_lists_each_error_once_without_debug_noise() {
+        let err = SkateError::Multi(vec![
+            SkateError::Boxed("node-1: sudo rejected the password".into()),
+            SkateError::String("node-2: unreachable".into()),
+        ]);
+        assert_eq!(
+            err.to_string(),
+            "Error: 2 errors:\n  node-1: sudo rejected the password\n  node-2: unreachable"
+        );
     }
 }

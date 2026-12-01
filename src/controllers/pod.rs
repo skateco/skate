@@ -96,11 +96,19 @@ impl PodController {
             let deployment = format!("{}.{}", labels.trim(), namespace.trim());
             let ips: Vec<_> = ips.split_whitespace().collect();
             if !ips.is_empty() {
+                // Best effort, like the DNS cleanup: a deployment needn't have a Service
+                // of the same name, and then there's no IPVS set or ipvsmon unit. Failing
+                // here would leave the pod running.
                 let mut argv = vec!["ipvs", "disable-ip", &deployment];
                 argv.extend(ips);
-                self.execer.exec("skatelet", &argv, None)?;
                 let unit = format!("skate-ipvsmon-{}.service", deployment);
-                self.execer.exec("systemctl", &["start", &unit], None)?;
+                let disabled = self
+                    .execer
+                    .exec("skatelet", &argv, None)
+                    .and_then(|_| self.execer.exec("systemctl", &["start", &unit], None));
+                if let Err(e) = disabled {
+                    eprintln!("warning: ipvs cleanup for pod {pod_name} failed: {e}");
+                }
             }
         }
 
@@ -196,6 +204,28 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("sh -c") || c.contains("ExecStart"))
         );
+    }
+
+    // A deployment needn't have a Service of the same name, and then there is no ipvsmon
+    // unit to start; the pod must still be removed.
+    #[test]
+    fn deployment_pod_without_a_service_is_still_deleted() {
+        for failing in [
+            "systemctl start skate-ipvsmon-web.default.service",
+            "skatelet ipvs disable-ip web.default",
+        ] {
+            let execer =
+                RecordingExec::with_responses(&["10.0.0.4\n", "web", "default", "", "", ""])
+                    .fail_on(failing);
+            PodController::new(Box::new(execer.clone()))
+                .delete_podman_pod("pod-id", None)
+                .unwrap_or_else(|e| panic!("{failing}: {e}"));
+            let calls = execer.calls();
+            assert!(
+                calls.iter().any(|c| c.starts_with("podman pod rm")),
+                "{failing}: {calls:?}"
+            );
+        }
     }
 
     #[test]
