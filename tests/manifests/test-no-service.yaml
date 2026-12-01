@@ -1,0 +1,16 @@
+---
+# A deployment with no Service of the same name, so removing its pods has no
+# IPVS set or ipvsmon unit to update.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lonely
+  namespace: test-no-service
+spec:
+  replicas: 2
+  selector: {}
+  template:
+    spec:
+      containers:
+        - name: echo
+          image: nginx:1.14.2
