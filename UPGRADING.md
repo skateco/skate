@@ -85,7 +85,7 @@ clusters:
   credential for admin commands. Those commands then fail, because `skate-deploy` has
   no sudo. Configure the admin credential.
 
-#### Secret values can't be read back
+#### Secret values are redacted on the deploy path
 
 `skate get secret` returns each Secret's keys with every value shown as `<redacted>`,
 all under `stringData` (keys from `data` move there too). Secrets can still be created,
@@ -95,11 +95,20 @@ On v1.0.0 nodes, values are shown as empty strings instead, so a Secret looks em
 `-o yaml`/`-o json` output even though the node still holds its values. Redaction runs
 on the node, so `<redacted>` appears once the nodes run skatelet v1.0.1 or newer.
 
+To read a Secret's values, use the admin credential:
+
+```shell
+skate get secret config -n homepage --show-values
+```
+
+It asks for the admin sudo password (or takes it from `--sudo-password-stdin`) and
+prints the Secret as YAML. Values under `data` are base64.
+
 #### `cluster reschedule` on v1.0.0 and v1.0.1 erases Secret values
 
 On v1.0.0 and v1.0.1, `skate cluster reschedule` read Secrets redacted and re-applied
 them, overwriting every Secret on every node with empty or `<redacted>` values. If you
-ran it, re-apply each Secret from its source manifest with a fixed version of skate.
+ran it, re-apply each Secret from its source manifest with skate v1.0.2 or newer.
 The scheduler now refuses to apply a Secret holding `<redacted>`.
 
 #### Deploy commands exit non-zero on any node failure
