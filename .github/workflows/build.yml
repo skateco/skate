@@ -337,7 +337,8 @@ jobs:
   create-release:
     needs: [build, e2e-test]
     runs-on: ubuntu-latest
-    if: startsWith(github.event.ref, 'refs/tags/v')
+    # always() so a skipped ancestor (e.g. images-sind when images/ is unchanged) doesn't skip the release
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' && needs.e2e-test.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
       - uses: taiki-e/create-gh-release-action@v1
@@ -346,6 +347,7 @@ jobs:
   release:
     needs: [create-release ]
     runs-on: ubuntu-latest
+    if: ${{ always() && needs.create-release.result == 'success' }}
     strategy:
       matrix:
         include:
@@ -379,6 +381,7 @@ jobs:
   fcos-image:
     needs: [ release ]
     runs-on: ubuntu-latest
+    if: ${{ always() && needs.release.result == 'success' }}
     permissions:
       packages: write
     env:
