@@ -87,10 +87,13 @@ clusters:
 
 #### Secret values can't be read back
 
-`skate get secret` returns each Secret's keys with every value replaced by an empty
-string, so a redacted Secret looks empty in `-o yaml`/`-o json` output even though the
-node still holds its values. Secrets can still be created, updated and listed. Keep the
-source of each Secret outside the cluster.
+`skate get secret` returns each Secret's keys with every value shown as `<redacted>`,
+all under `stringData` (keys from `data` move there too). Secrets can still be created,
+updated and listed. Keep the source of each Secret outside the cluster.
+
+On v1.0.0 nodes, values are shown as empty strings instead, so a Secret looks empty in
+`-o yaml`/`-o json` output even though the node still holds its values. Redaction runs
+on the node, so `<redacted>` appears once the nodes run skatelet v1.0.1 or newer.
 
 #### Deploy commands exit non-zero on any node failure
 
