@@ -242,6 +242,9 @@ async fn e2e_test() {
     test_service().await.expect("failed to test service");
     test_cronjob().await.expect("failed to test cronjob");
     test_secret().await.expect("failed to test secret");
+    test_create_node_propagates_secrets()
+        .await
+        .expect("failed to test create node propagation");
     test_ingress().await.expect("failed to test ingresses");
     test_userns().await.expect("failed to test user namespaces");
     test_delete_namespace()
@@ -666,6 +669,59 @@ async fn assert_secret_values_stored() -> Result<(), anyhow::Error> {
         }
     }
     Ok(())
+}
+
+/// Re-running `create node` copies the cluster's Secrets to a node that lacks them, with
+/// their values. sind only: it removes the Secret from a node's podman store and needs
+/// the sind port and subnet layout.
+async fn test_create_node_propagates_secrets() -> Result<(), anyhow::Error> {
+    if e2e_context() != "sind" {
+        return Ok(());
+    }
+    let node = "sind-node-2";
+    let removed = Command::new("docker")
+        .args(["exec", node, "podman", "secret", "rm", "sssh.test-secret"])
+        .output()
+        .await?;
+    assert!(
+        removed.status.success(),
+        "failed to remove the Secret from {node}"
+    );
+
+    let peer_host = Command::new("docker")
+        .args([
+            "inspect",
+            "-f",
+            "{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            node,
+        ])
+        .output()
+        .await?;
+    let peer_host = String::from_utf8_lossy(&peer_host.stdout)
+        .trim()
+        .to_string();
+
+    // the arguments sind used for its second node
+    let mut args = vec![
+        "node",
+        "--name",
+        node,
+        "--host",
+        "127.0.0.1",
+        "--peer-host",
+        &peer_host,
+        "--port",
+        "2222",
+        "--subnet-cidr",
+        "20.2.0.0/16",
+    ];
+    let skatelet = env::var("SKATELET_PATH").ok();
+    if let Some(path) = &skatelet {
+        args.extend(["--skatelet-binary", path]);
+    }
+    skate_admin("create", &args).await?;
+
+    assert_secret_values_stored().await
 }
 
 async fn test_ingress() -> Result<(), anyhow::Error> {
