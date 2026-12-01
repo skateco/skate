@@ -284,29 +284,21 @@ pub async fn create<D: CreateDeps>(deps: D, main_args: CreateArgs) -> Result<(),
             None,
         )?;
 
-        // wait for port to open
-
+        // Docker's port proxy accepts TCP before sshd is listening in the container, so
+        // wait for sshd's banner rather than an open port.
         let mut result: Result<_, _> = Err("never ran".into());
-        for _ in 0..10 {
-            println!("Attempting to connect to node...");
-            result = resolvable("127.0.0.1".into(), ssh_port as u32, 5).await;
+        for _ in 0..SSH_READY_ATTEMPTS {
+            println!("Waiting for sshd on {}...", name);
+            result = ssh_ready("127.0.0.1", ssh_port as u32, 5).await;
             if result.is_ok() {
                 break;
             }
-            // sleep
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
 
-        if result.is_err() {
-            return Err(format!(
-                "Failed to connect to 127.0.0.1:{} => {:?}",
-                ssh_port,
-                result.err()
-            )
-            .into());
+        if let Err(e) = result {
+            return Err(format!("sshd on 127.0.0.1:{} never became ready: {}", ssh_port, e).into());
         }
-
-        tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
 
         let args = create_node_args(
             &name,
@@ -329,17 +321,26 @@ pub fn ensure_file(path: &str) -> Result<String, SkateError> {
     Ok(path)
 }
 
-async fn resolvable(
-    ip: String,
+/// How many times `create` checks a node's sshd, a second apart, before giving up.
+const SSH_READY_ATTEMPTS: u32 = 60;
+
+/// Succeeds once whatever listens on `ip:port` sends an SSH identification banner.
+async fn ssh_ready(
+    ip: &str,
     port: u32,
     timeout_seconds: u64,
-) -> Result<tokio::net::TcpStream, Box<dyn std::error::Error + Send + Sync>> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_seconds),
-        tokio::net::TcpStream::connect(format!("{}:{}", ip, port)),
-    )
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_seconds), async {
+        let mut stream = tokio::net::TcpStream::connect(format!("{}:{}", ip, port)).await?;
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).await?;
+        if &buf != b"SSH-" {
+            return Err("not an SSH banner".into());
+        }
+        Ok(())
+    })
     .await?
-    .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
 }
 
 #[cfg(test)]
@@ -347,6 +348,30 @@ mod tests {
     use super::*;
     use crate::test_helpers::exec::RecordingExec;
     use crate::test_helpers::tempdir::TempDir;
+    use tokio::io::AsyncWriteExt;
+
+    async fn listener_sending(reply: &'static [u8]) -> u32 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port() as u32;
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.write_all(reply).await;
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn ssh_ready_when_banner_is_sent() {
+        let port = listener_sending(b"SSH-2.0-OpenSSH_9.6\r\n").await;
+        assert!(ssh_ready("127.0.0.1", port, 2).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn not_ssh_ready_when_connection_is_closed_without_banner() {
+        // what docker's port proxy does before sshd listens in the container
+        let port = listener_sending(b"").await;
+        assert!(ssh_ready("127.0.0.1", port, 2).await.is_err());
+    }
 
     #[test]
     fn cluster_is_administered_as_skate_and_deployed_to_as_skate_deploy() {
