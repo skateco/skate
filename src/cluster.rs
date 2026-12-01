@@ -1,7 +1,8 @@
+use crate::admin_session::AdminSession;
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::node_client::NodeClients;
+use crate::node_client::{NodeClients, SecretValues};
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
@@ -9,6 +10,7 @@ use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
 use clap::{Args, Subcommand};
 use std::error::Error;
+use std::sync::Arc;
 
 #[derive(Debug, Args)]
 pub struct ClusterArgs {
@@ -53,18 +55,36 @@ impl<D: ClusterDeps> Cluster<D> {
 
     pub async fn reschedule(&self, args: RescheduleArgs) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
+        self.reschedule_with(&config, args.dry_run, Arc::new(AdminSession::for_cli()))
+            .await
+    }
 
+    /// Re-applies every resource in the cluster. Reads state over the admin path with
+    /// Secret values included: the deploy path redacts them, and re-applying a redacted
+    /// Secret would overwrite its values on every node.
+    async fn reschedule_with(
+        &self,
+        config: &Config,
+        dry_run: bool,
+        session: Arc<AdminSession>,
+    ) -> Result<(), SkateError> {
         let cluster = config.active_cluster(config.current_context.clone())?;
 
-        let ssh_mgr = self.deps.get();
-
-        let (conns, _) = ssh_mgr.cluster_connect(cluster).await;
-
+        let (conns, errors) = self.deps.get().cluster_connect_admin(cluster).await;
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
+        }
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
-        let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+        let state = Refresh::<D>::refreshed_state_with_secret_values(
+            &cluster.name,
+            &conns,
+            config,
+            SecretValues::Include(session.cluster(&cluster.name)),
+        )
+        .await?;
 
-        self.propagate_existing_resources(&conns, None, &state, args.dry_run)
+        self.propagate_existing_resources(&conns, None, &state, dry_run, session)
             .await?;
 
         Ok(())
@@ -76,6 +96,7 @@ impl<D: ClusterDeps> Cluster<D> {
         exclude_donor_node: Option<&str>,
         state: &ClusterState,
         dry_run: bool,
+        session: Arc<AdminSession>,
     ) -> Result<(), Box<dyn Error>> {
         let catalogue = state.catalogue(None, &[], None, None);
 
@@ -96,7 +117,7 @@ impl<D: ClusterDeps> Cluster<D> {
             filtered_state.nodes.len()
         );
 
-        let scheduler = DefaultScheduler::new();
+        let scheduler = DefaultScheduler::with_admin_session(session);
 
         scheduler
             .schedule(all_conns, &mut filtered_state, all_manifests, dry_run)
@@ -104,5 +125,96 @@ impl<D: ClusterDeps> Cluster<D> {
             .check()?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Cluster as ClusterConfig, Node};
+    use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors};
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+    use async_trait::async_trait;
+
+    /// Hands out `client` on the admin path only; the deploy path panics.
+    struct AdminOnlySsh {
+        client: MockNodeClient,
+    }
+
+    #[async_trait]
+    impl SshManager for AdminOnlySsh {
+        async fn node_connect(
+            &self,
+            _: &ClusterConfig,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            panic!("deploy path used")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &ClusterConfig,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            panic!("deploy path used")
+        }
+        async fn cluster_connect_admin(
+            &self,
+            _: &ClusterConfig,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            (
+                Some(NodeClients {
+                    clients: vec![Box::new(self.client.clone())],
+                }),
+                None,
+            )
+        }
+    }
+
+    struct TestDeps {
+        client: MockNodeClient,
+    }
+    impl With<dyn SshManager> for TestDeps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(AdminOnlySsh {
+                client: self.client.clone(),
+            })
+        }
+    }
+    impl RefreshDeps for TestDeps {}
+    impl ClusterDeps for TestDeps {}
+
+    fn config() -> Config {
+        Config {
+            current_context: Some("test".to_string()),
+            clusters: vec![ClusterConfig {
+                name: "test".to_string(),
+                nodes: vec![Node {
+                    name: "node-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    subnet_cidr: "20.1.0.0/16".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    // Rescheduling re-applies what it read, so reading Secrets redacted over the deploy
+    // path would overwrite every Secret with its redacted copy.
+    #[tokio::test]
+    async fn reschedule_reads_secret_values_over_the_admin_path() {
+        let client = MockNodeClient::new("node-1");
+        let cluster = Cluster {
+            deps: TestDeps {
+                client: client.clone(),
+            },
+        };
+        let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
+        cluster
+            .reschedule_with(&config(), true, session)
+            .await
+            .unwrap();
+        let calls = client.calls();
+        assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
+        assert!(calls[0].1.starts_with("Include"), "{calls:?}");
     }
 }
