@@ -146,11 +146,33 @@ pub fn read_manifests(filenames: Vec<String>) -> Result<Vec<SupportedResources>,
         for document in serde_yaml::Deserializer::from_str(&str_file) {
             let value = Value::deserialize(document).expect("failed to read document");
             if let Value::Mapping(_) = &value {
-                result.push(SupportedResources::try_from(&value)?)
+                result.extend(resources_from_document(&value)?)
             }
         }
     }
     Ok(result)
+}
+
+/// A document is either a single resource or a `kind: List` whose `items` are
+/// each a resource (the shape `skate get -o yaml` emits). Nested Lists are not supported.
+fn resources_from_document(value: &Value) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+    let is_list = value.get("kind").and_then(Value::as_str) == Some("List");
+    let items = match value.get("items") {
+        Some(Value::Sequence(items)) if is_list => items,
+        _ => return Ok(vec![SupportedResources::try_from(value)?]),
+    };
+    items
+        .iter()
+        .map(|item| {
+            if !matches!(item, Value::Mapping(_)) {
+                return Err(anyhow!("List items must be mappings").into());
+            }
+            if item.get("kind").and_then(Value::as_str) == Some("List") {
+                return Err(anyhow!("nested Lists are not supported").into());
+            }
+            SupportedResources::try_from(item)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -310,5 +332,48 @@ mod tests {
             cronjob("backup", "default"),
         ])
         .await;
+    }
+
+    #[test]
+    fn read_manifests_expands_list_items() {
+        let yaml = r#"apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: web
+      namespace: default
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: api
+      namespace: default
+"#;
+        let path = std::env::temp_dir().join(format!(
+            "skate-read-manifests-list-{}-{}.yaml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, yaml).unwrap();
+        let result = read_manifests(vec![path.to_string_lossy().to_string()]);
+        let _ = fs::remove_file(&path);
+        let resources = result.unwrap();
+        assert_eq!(resources.len(), 2);
+        assert!(
+            resources
+                .iter()
+                .all(|r| matches!(r, SupportedResources::Service(_)))
+        );
+    }
+
+    #[test]
+    fn resources_from_document_rejects_nested_list() {
+        let value: Value =
+            serde_yaml::from_str("kind: List\nitems:\n  - kind: List\n    items: []\n").unwrap();
+        assert!(resources_from_document(&value).is_err());
     }
 }

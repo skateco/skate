@@ -1,3 +1,4 @@
+mod all;
 mod cronjob;
 mod daemonset;
 mod deployment;
@@ -25,6 +26,7 @@ use crate::skate::ConfigFileArgs;
 
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
+pub use crate::get::all::GetAllArgs;
 use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetLister;
 use crate::get::deployment::DeploymentLister;
@@ -113,6 +115,13 @@ pub struct GetObjectArgs {
     pub(crate) config: ConfigFileArgs,
     #[arg(long, short, long_help = "Filter by resource namespace")]
     pub(crate) namespace: Option<String>,
+    #[arg(
+        long,
+        short = 'A',
+        conflicts_with = "namespace",
+        long_help = "List resources in every namespace except skate's internal `skate` namespace. This is the default without -n; `get all` also lists StorageClasses and ClusterIssuers."
+    )]
+    pub(crate) all_namespaces: bool,
     #[arg()]
     pub(crate) id: Option<String>,
     #[arg(long, short, long_help = "Output format. One of: (json, yaml, name)")]
@@ -150,6 +159,11 @@ pub enum GetCommands {
     Service(GetObjectArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(GetObjectArgs),
+    /// Every resource kind `skate apply` takes, except Pods: Deployments, DaemonSets,
+    /// CronJobs, Services, Ingresses, Secrets, PVCs, StorageClasses and ClusterIssuers.
+    /// With `-o yaml`, the output can be applied again.
+    #[command()]
+    All(GetAllArgs),
 }
 
 pub trait GetDeps: With<dyn SshManager> {}
@@ -170,6 +184,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,
             GetCommands::Service(args) => self.get_services(global_args, args).await,
+            GetCommands::All(args) => self.get_all(args).await,
             GetCommands::Pvc(args) => {
                 let lister = ResourceLister::<PvcListItem>::new();
                 self.get_resource_objects(
@@ -401,31 +416,16 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use async_trait::async_trait;
 
-    /// Hands out `client` on the admin path only; the deploy path panics.
-    struct AdminOnlySsh {
+    /// Hands out `client` on the admin path only, or on the deploy path only when
+    /// `deploy`; the other path panics.
+    struct OnePathSsh {
         client: MockNodeClient,
+        deploy: bool,
     }
 
-    #[async_trait]
-    impl SshManager for AdminOnlySsh {
-        async fn node_connect(
-            &self,
-            _: &Cluster,
-            _: &Node,
-        ) -> Result<Box<dyn crate::node_client::NodeClient>, crate::node_client::NodeClientError>
-        {
-            panic!("deploy path used")
-        }
-        async fn cluster_connect(
-            &self,
-            _: &Cluster,
-        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
-            panic!("deploy path used")
-        }
-        async fn cluster_connect_admin(
-            &self,
-            _: &Cluster,
-        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+    impl OnePathSsh {
+        fn conns(&self, deploy: bool) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            assert_eq!(deploy, self.deploy, "wrong connection path used");
             (
                 Some(NodeClients {
                     clients: vec![Box::new(self.client.clone())],
@@ -435,13 +435,39 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl SshManager for OnePathSsh {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn crate::node_client::NodeClient>, crate::node_client::NodeClientError>
+        {
+            panic!("node_connect used")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            self.conns(true)
+        }
+        async fn cluster_connect_admin(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            self.conns(false)
+        }
+    }
+
     struct TestDeps {
         client: MockNodeClient,
+        deploy: bool,
     }
     impl With<dyn SshManager> for TestDeps {
         fn get(&self) -> Box<dyn SshManager> {
-            Box::new(AdminOnlySsh {
+            Box::new(OnePathSsh {
                 client: self.client.clone(),
+                deploy: self.deploy,
             })
         }
     }
@@ -471,6 +497,7 @@ mod tests {
                 context: None,
             },
             namespace: Some("homepage".to_string()),
+            all_namespaces: false,
             id: id.map(str::to_string),
             output: None,
         }
@@ -482,6 +509,7 @@ mod tests {
         let get = Get {
             deps: TestDeps {
                 client: client.clone(),
+                deploy: false,
             },
         };
         get.get_secret_values(
@@ -503,6 +531,7 @@ mod tests {
         let get = Get {
             deps: TestDeps {
                 client: client.clone(),
+                deploy: false,
             },
         };
         let err = get
@@ -515,5 +544,71 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("needs a Secret name"), "{err}");
         assert!(client.calls().is_empty());
+    }
+
+    #[derive(clap::Parser, Debug)]
+    struct GetCli {
+        #[command(subcommand)]
+        #[allow(unused)]
+        command: GetCommands,
+    }
+
+    /// Parses `skate get <argv>`.
+    fn parse(argv: &[&str]) -> Result<GetCli, clap::Error> {
+        use clap::Parser;
+        GetCli::try_parse_from([&["get"], argv].concat())
+    }
+
+    #[test]
+    fn all_namespaces_conflicts_with_namespace() {
+        parse(&["pod", "-A"]).unwrap();
+        parse(&["pod", "--all-namespaces"]).unwrap();
+        let err = parse(&["pod", "-A", "-n", "web"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        let err = parse(&["all", "-A", "-n", "web"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn get_all_parses_and_rejects_a_name() {
+        parse(&["all"]).unwrap();
+        parse(&["all", "-A", "-o", "yaml", "--show-values"]).unwrap();
+        parse(&["all", "-n", "web"]).unwrap();
+        let err = parse(&["all", "api"]).unwrap_err();
+        assert!(err.to_string().contains("takes no resource name"), "{err}");
+    }
+
+    fn all_args(show_values: bool) -> GetAllArgs {
+        GetAllArgs {
+            object: GetObjectArgs {
+                namespace: None,
+                ..args(None)
+            },
+            show_values,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_all_reads_secret_values_only_with_show_values() {
+        for show_values in [true, false] {
+            let client = MockNodeClient::new("node-1");
+            let get = Get {
+                deps: TestDeps {
+                    client: client.clone(),
+                    deploy: !show_values,
+                },
+            };
+            get.all_sections(
+                &config(),
+                &all_args(show_values),
+                &AdminSession::with_password(Some("pw".to_string().into())),
+            )
+            .await
+            .unwrap();
+            let calls = client.calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].0, "get_node_system_info");
+            assert_eq!(calls[0].1.starts_with("Include"), show_values, "{calls:?}");
+        }
     }
 }

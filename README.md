@@ -377,6 +377,32 @@ It's refused while a pod mounts the PVC, naming the pod, and while the home node
 node with a stale copy is unreachable. Deleting a namespace
 deletes its PVCs and their volumes.
 
+## Exporting resources
+
+`skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
+PVCs, Secrets, ClusterIssuers, Services, Deployments, DaemonSets, CronJobs and Ingresses.
+With `-o yaml` it prints one document per resource, in the order apply needs them,
+and the output can be applied again as is.
+
+```shell
+skate get all -A                                  # a table per kind, every namespace
+skate get all -n web -o yaml                      # one namespace, Secrets redacted
+skate get all -A -o yaml --show-values > all.yaml # a full backup; asks for the sudo password
+skate apply -f all.yaml                           # restore it, here or on another cluster
+```
+
+Without `--show-values`, Secrets print as `<redacted>` and stderr says so. `apply`
+refuses a Secret holding `<redacted>` values, so it never overwrites real ones.
+Volume data is not exported, only the PVC objects.
+
+The YAML that `skate get` prints, for `get all` and for each kind, is the manifest as
+you applied it. Skate's own changes are removed: the `<name>.<namespace>` form of
+Secret names and references, the `skate.io/*` labels and annotations (`skate.io/` is
+reserved for skate), and `metadata.generation`. `skate apply` also reads the `kind: List` that `skate get <kind> -o yaml`
+prints, and it applies resources in kind order (StorageClasses and PVCs, then
+Secrets, ClusterIssuers, Services, workloads and Ingresses), whatever order the files
+list them in.
+
 ## Developing
 
 ### Mac

@@ -1,5 +1,5 @@
 use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters};
+use crate::get::lister::{Lister, NameFilters, export_manifest};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::{PodParent, PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
@@ -128,9 +128,85 @@ impl Lister<DeploymentListItem> for DeploymentLister {
                     up_to_date: all_pods.len().to_string(),
                     available: health_pods.to_string(),
                     age: its_age,
-                    manifest: d.object.manifest.clone().unwrap_or(serde_yaml::Value::Null),
+                    manifest: d
+                        .object
+                        .manifest
+                        .as_ref()
+                        .map(export_manifest)
+                        .unwrap_or_default(),
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skate::ConfigFileArgs;
+    use crate::test_helpers::objects::{node_state, stored_record};
+
+    #[test]
+    fn yaml_output_shows_the_deployment_as_applied() {
+        let applied: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web, labels: {app: api}}\nspec:\n  selector: {matchLabels: {app: api}}\n  template:\n    metadata: {labels: {app: api}}\n    spec:\n      containers:\n      - name: app\n        image: busybox\n        env:\n        - name: PW\n          valueFrom: {secretKeyRef: {name: db, key: password}}\n        envFrom:\n        - secretRef: {name: app-env}\n",
+        )
+        .unwrap();
+        let mut node = node_state("node-1");
+        let si = node
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        si.resources.push(stored_record(
+            &serde_yaml::to_string(&applied).unwrap(),
+            |_| {},
+        ));
+        let state = ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![node],
+        };
+        let args = GetObjectArgs {
+            config: ConfigFileArgs {
+                skateconfig: String::new(),
+                context: None,
+            },
+            namespace: Some("web".into()),
+            all_namespaces: false,
+            id: Some("api".into()),
+            output: None,
+        };
+        let rows = DeploymentLister {}.list(ResourceType::Deployment, &args, &state);
+        assert_eq!(rows.len(), 1);
+        // the table columns still read the stored record
+        assert_eq!(
+            (rows[0].namespace.as_str(), rows[0].name.as_str()),
+            ("web", "api")
+        );
+        let yaml = serde_yaml::to_string(&rows[0]).unwrap();
+        assert!(!yaml.contains("skate.io/"), "{yaml}");
+        assert!(
+            !yaml.contains("db.web") && !yaml.contains("app-env.web"),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains("name: db\n") && yaml.contains("name: app-env\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("app: api"), "{yaml}");
+        let exported: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(exported, applied_as_serialized(&applied));
+    }
+
+    /// `applied` as k8s-openapi serializes it, so the comparison ignores key order and
+    /// defaulted fields.
+    fn applied_as_serialized(applied: &serde_yaml::Value) -> serde_yaml::Value {
+        let d: k8s_openapi::api::apps::v1::Deployment =
+            serde_yaml::from_value(applied.clone()).unwrap();
+        serde_yaml::to_value(d).unwrap()
     }
 }

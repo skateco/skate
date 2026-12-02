@@ -95,3 +95,64 @@ impl From<NamespacedName> for ObjectMeta {
         }
     }
 }
+
+/// The hash `calc_k8s_resource_hash` gives `r`.
+#[cfg(test)]
+pub fn resource_hash(r: &crate::supported_resources::SupportedResources) -> String {
+    use crate::supported_resources::SupportedResources as R;
+    use crate::util::calc_k8s_resource_hash as h;
+    match r.clone() {
+        R::Pod(x) => h(x),
+        R::Deployment(x) => h(x),
+        R::DaemonSet(x) => h(x),
+        R::Ingress(x) => h(x),
+        R::CronJob(x) => h(x),
+        R::Secret(x) => h(x),
+        R::Service(x) => h(x),
+        R::ClusterIssuer(x) => h(x),
+        R::Namespace(x) => h(x),
+        R::PersistentVolumeClaim(x) => h(x),
+        R::StorageClass(x) => h(x),
+    }
+}
+
+#[cfg(test)]
+fn meta_mut(r: &mut crate::supported_resources::SupportedResources) -> &mut ObjectMeta {
+    use crate::supported_resources::SupportedResources as R;
+    match r {
+        R::Pod(x) => &mut x.metadata,
+        R::Deployment(x) => &mut x.metadata,
+        R::DaemonSet(x) => &mut x.metadata,
+        R::Ingress(x) => &mut x.metadata,
+        R::CronJob(x) => &mut x.metadata,
+        R::Secret(x) => &mut x.metadata,
+        R::Service(x) => &mut x.metadata,
+        R::ClusterIssuer(x) => &mut x.metadata,
+        R::Namespace(x) => &mut x.metadata,
+        R::PersistentVolumeClaim(x) => &mut x.metadata,
+        R::StorageClass(x) => &mut x.metadata,
+    }
+}
+
+/// The record the scheduler stores for `yaml` as applied: fixed up, with a generation and
+/// the `skate.io/hash` label. `annotate` runs before hashing, as the scheduler's PVC state
+/// annotations do.
+#[cfg(test)]
+pub fn stored_record(
+    yaml: &str,
+    annotate: impl FnOnce(&mut ObjectMeta),
+) -> crate::object_list_item::ObjectListItem {
+    let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+    let mut r = crate::supported_resources::SupportedResources::try_from(&v)
+        .unwrap()
+        .fixup()
+        .unwrap();
+    meta_mut(&mut r).generation = Some(1);
+    annotate(meta_mut(&mut r));
+    let hash = resource_hash(&r);
+    meta_mut(&mut r)
+        .labels
+        .get_or_insert_default()
+        .insert(SkateLabels::Hash.to_string(), hash);
+    crate::object_list_item::ObjectListItem::try_from(&r).unwrap()
+}

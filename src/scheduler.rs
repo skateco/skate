@@ -2201,6 +2201,17 @@ impl DefaultScheduler {
     }
 }
 
+/// Stable-sorts objects by `SupportedResources::apply_rank`. Classes go before the PVCs
+/// that use them, and PVCs before the pods that mount them, so a PVC in the applied set
+/// is never mistaken for an implicit claim. Secrets go before workloads because admission
+/// only checks a Secret ref's form, not that the Secret exists on the node.
+fn apply_order(objects: Vec<SupportedResources>) -> Vec<SupportedResources> {
+    objects
+        .into_iter()
+        .sorted_by_key(SupportedResources::apply_rank)
+        .collect()
+}
+
 #[async_trait(? Send)]
 impl Scheduler for DefaultScheduler {
     async fn schedule(
@@ -2211,14 +2222,8 @@ impl Scheduler for DefaultScheduler {
         dry_run: bool,
     ) -> Result<ScheduleResult, Box<dyn Error>> {
         let mut results = ScheduleResult { placements: vec![] };
-        // classes before the PVCs that use them, and PVCs before the pods that mount
-        // them, so a PVC in the applied set is never mistaken for an implicit claim
         let siblings = Self::claim_siblings(&objects);
-        let objects = objects.into_iter().sorted_by_key(|o| match o {
-            SupportedResources::StorageClass(_) => 0,
-            SupportedResources::PersistentVolumeClaim(_) => 1,
-            _ => 2,
-        });
+        let objects = apply_order(objects);
         for object in objects {
             match self
                 .schedule_one(conns, state, object.clone(), &siblings, dry_run)
@@ -4442,6 +4447,58 @@ volumes:
         assert!(
             err.to_string().contains("no stale copy on node slop"),
             "{err}"
+        );
+    }
+
+    fn kinds_and_names(objects: &[SupportedResources]) -> Vec<(String, String)> {
+        objects
+            .iter()
+            .map(|o| (o.to_string(), o.name().name))
+            .collect()
+    }
+
+    const DEPLOYMENT_A: &str =
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: a\n  namespace: ns\n";
+    const DEPLOYMENT_B: &str =
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: b\n  namespace: ns\n";
+    const SECRET: &str = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: ns\n";
+    const PVC: &str =
+        "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\n  namespace: ns\n";
+    const STORAGE_CLASS: &str = "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: fast\nprovisioner: skate.io/local\n";
+
+    #[test]
+    fn apply_order_puts_secrets_before_workloads() {
+        let objects = fixed_up(&[DEPLOYMENT_A, SECRET].join("---\n"));
+        let ordered = kinds_and_names(&apply_order(objects));
+        assert_eq!(ordered[0].0, "Secret");
+        assert_eq!(ordered[1].0, "Deployment");
+    }
+
+    #[test]
+    fn apply_order_is_stable_within_a_rank() {
+        let objects = fixed_up(&[DEPLOYMENT_B, DEPLOYMENT_A].join("---\n"));
+        let names: Vec<_> = kinds_and_names(&apply_order(objects))
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert_eq!(names, vec!["b", "a"]);
+    }
+
+    #[test]
+    fn apply_order_puts_storage_class_and_pvc_first() {
+        let objects = fixed_up(&[DEPLOYMENT_A, SECRET, PVC, STORAGE_CLASS].join("---\n"));
+        let kinds: Vec<_> = kinds_and_names(&apply_order(objects))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "StorageClass",
+                "PersistentVolumeClaim",
+                "Secret",
+                "Deployment"
+            ]
         );
     }
 }

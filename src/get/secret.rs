@@ -1,4 +1,4 @@
-use crate::get::lister::NameFilters;
+use crate::get::lister::{NameFilters, export_manifest};
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
 use k8s_openapi::api::core::v1::Secret;
@@ -42,7 +42,11 @@ impl From<ObjectListItem> for SecretListItem {
             name: item.name.name.clone(),
             data,
             age: age(item.created_at),
-            manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
+            manifest: item
+                .manifest
+                .as_ref()
+                .map(export_manifest)
+                .unwrap_or_default(),
         }
     }
 }
@@ -62,10 +66,19 @@ mod tests {
 
     #[test]
     fn secret_output_keeps_keys_and_shows_redacted_marker() {
-        let manifest: Secret = serde_yaml::from_str(
+        let value: serde_yaml::Value = serde_yaml::from_str(
             "apiVersion: v1\nkind: Secret\nmetadata:\n  name: sample\n  namespace: default\ndata:\n  token: c2VjcmV0\nstringData:\n  password: secret-value\n",
         )
         .unwrap();
+        let crate::supported_resources::SupportedResources::Secret(manifest) =
+            crate::supported_resources::SupportedResources::try_from(&value)
+                .unwrap()
+                .fixup()
+                .unwrap()
+        else {
+            panic!("expected a secret")
+        };
+        assert_eq!(manifest.metadata.name.as_deref(), Some("sample.default"));
         let manifest = crate::skatelet::system::redact_secret_values(manifest, false);
         let item = ObjectListItem {
             name: "sample.default".into(),
@@ -80,5 +93,9 @@ mod tests {
         assert!(!output.contains("c2VjcmV0"));
         assert!(output.contains("token: <redacted>"));
         assert!(output.contains("password: <redacted>"));
+        // stored as `sample.default`, printed as applied
+        assert!(output.contains("name: sample\n"), "{output}");
+        assert!(!output.contains("sample.default"), "{output}");
+        assert!(!output.contains("skate.io/"), "{output}");
     }
 }

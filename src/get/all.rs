@@ -1,0 +1,584 @@
+//! `skate get all` (openspec `get-all-applyable-yaml`, design D3): every kind `skate apply`
+//! takes except Pods, from one refresh, as per-kind tables or as one export that can be
+//! applied again.
+
+use crate::admin_session::AdminSession;
+use crate::config::Config;
+use crate::errors::SkateError;
+use crate::get::cronjob::CronListItem;
+use crate::get::daemonset::DaemonsetLister;
+use crate::get::deployment::DeploymentLister;
+use crate::get::ingress::IngressListItem;
+use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
+use crate::get::pvc::PvcListItem;
+use crate::get::secret::SecretListItem;
+use crate::get::service::ServiceListItem;
+use crate::get::{Get, GetDeps, GetListV1, GetObjectArgs, OutputFormat};
+use crate::node_client::SecretValues;
+use crate::object_list_item::ObjectListItem;
+use crate::refresh::{Refresh, RefreshDeps};
+use crate::skatelet::database::resource::ResourceType;
+use crate::state::state::ClusterState;
+use crate::storage::{SKATE_LOCAL_CLASS, SKATE_MOVABLE_CLASS};
+use crate::supported_resources::{STORAGE_CLASS_NAMESPACE, SupportedResources};
+use crate::util::age;
+use anyhow::anyhow;
+use clap::Args;
+use itertools::Itertools;
+use serde::Serialize;
+use serde_yaml::Value;
+use tabled::settings::Style;
+use tabled::{Table, Tabled};
+
+pub(crate) const REDACTED_WARNING: &str =
+    "warning: Secret values are redacted; re-run with --show-values for an export you can apply";
+
+#[derive(Clone, Debug, Args)]
+#[command(mut_arg("id", |a| a.hide(true).value_parser(reject_name)))]
+pub struct GetAllArgs {
+    #[command(flatten)]
+    pub(crate) object: GetObjectArgs,
+    #[arg(
+        long,
+        long_help = "Print the Secrets' values instead of `<redacted>`, so the export can be applied. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin)."
+    )]
+    pub(crate) show_values: bool,
+}
+
+fn reject_name(_: &str) -> Result<String, String> {
+    Err("`get all` takes no resource name".to_string())
+}
+
+/// A `get all` row for the cluster-scoped kinds skate records in namespace `skate`.
+#[derive(Tabled, Serialize)]
+#[tabled(rename_all = "UPPERCASE")]
+pub struct ClusterObjectListItem {
+    #[serde(skip)]
+    #[tabled(skip)]
+    pub namespace: String,
+    #[serde(skip)]
+    pub name: String,
+    #[serde(skip)]
+    pub age: String,
+    #[tabled(skip)]
+    #[serde(flatten)]
+    pub manifest: Value,
+}
+
+impl From<ObjectListItem> for ClusterObjectListItem {
+    fn from(item: ObjectListItem) -> Self {
+        ClusterObjectListItem {
+            namespace: item.name.namespace.clone(),
+            name: item.name.name.clone(),
+            age: age(item.created_at),
+            manifest: item
+                .manifest
+                .as_ref()
+                .map(export_manifest)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+impl NameFilters for ClusterObjectListItem {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+    fn namespace(&self) -> String {
+        self.namespace.clone()
+    }
+}
+
+/// One kind's resources, sorted by namespace then name.
+pub(crate) struct Section {
+    title: &'static str,
+    resource_type: ResourceType,
+    table: String,
+    manifests: Vec<Value>,
+}
+
+impl Section {
+    fn new<T: Tabled + Serialize + NameFilters>(
+        title: &'static str,
+        resource_type: ResourceType,
+        mut items: Vec<T>,
+    ) -> Option<Self> {
+        if items.is_empty() {
+            return None;
+        }
+        items.sort_by_key(|i| (i.namespace(), i.name()));
+        let mut table = Table::new(&items);
+        table.with(Style::empty());
+        Some(Section {
+            title,
+            resource_type,
+            table: table.to_string(),
+            // the items serialize as their (exported) manifest
+            manifests: items
+                .iter()
+                .map(|i| serde_yaml::to_value(i).expect("failed to serialize manifest"))
+                .collect(),
+        })
+    }
+}
+
+/// The rank `skate apply` schedules a kind in (`SupportedResources::apply_rank`).
+fn apply_rank(t: &ResourceType) -> u8 {
+    let sample = match t {
+        ResourceType::StorageClass => SupportedResources::StorageClass(Default::default()),
+        ResourceType::PersistentVolumeClaim => {
+            SupportedResources::PersistentVolumeClaim(Default::default())
+        }
+        ResourceType::Secret => SupportedResources::Secret(Default::default()),
+        ResourceType::ClusterIssuer => SupportedResources::ClusterIssuer(Default::default()),
+        ResourceType::Service => SupportedResources::Service(Default::default()),
+        ResourceType::Deployment => SupportedResources::Deployment(Default::default()),
+        ResourceType::DaemonSet => SupportedResources::DaemonSet(Default::default()),
+        ResourceType::CronJob => SupportedResources::CronJob(Default::default()),
+        ResourceType::Ingress => SupportedResources::Ingress(Default::default()),
+        _ => return u8::MAX,
+    };
+    sample.apply_rank()
+}
+
+/// Every non-empty kind in `state` that `args` selects, in apply order. Implicit PVCs are
+/// left out: applying the workload that uses one recreates it. StorageClasses and
+/// ClusterIssuers, recorded under `skate`, are included unless another namespace is given.
+pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Vec<Section> {
+    let args = &GetObjectArgs {
+        id: None,
+        ..args.clone()
+    };
+    let pvcs = ResourceLister::<PvcListItem>::new()
+        .list(ResourceType::PersistentVolumeClaim, args, state)
+        .into_iter()
+        .filter(|p| !p.implicit)
+        .collect();
+    let mut sections = vec![
+        Section::new(
+            "deployments",
+            ResourceType::Deployment,
+            DeploymentLister {}.list(ResourceType::Deployment, args, state),
+        ),
+        Section::new(
+            "daemonsets",
+            ResourceType::DaemonSet,
+            DaemonsetLister {}.list(ResourceType::DaemonSet, args, state),
+        ),
+        Section::new(
+            "cronjobs",
+            ResourceType::CronJob,
+            ResourceLister::<CronListItem>::new().list(ResourceType::CronJob, args, state),
+        ),
+        Section::new(
+            "services",
+            ResourceType::Service,
+            ResourceLister::<ServiceListItem>::new().list(ResourceType::Service, args, state),
+        ),
+        Section::new(
+            "ingresses",
+            ResourceType::Ingress,
+            ResourceLister::<IngressListItem>::new().list(ResourceType::Ingress, args, state),
+        ),
+        Section::new(
+            "secrets",
+            ResourceType::Secret,
+            ResourceLister::<SecretListItem>::new().list(ResourceType::Secret, args, state),
+        ),
+        Section::new(
+            "persistentvolumeclaims",
+            ResourceType::PersistentVolumeClaim,
+            pvcs,
+        ),
+    ];
+    let ns = args.namespace.as_deref();
+    if ns.is_none() || ns == Some(STORAGE_CLASS_NAMESPACE) {
+        let skate_ns = GetObjectArgs {
+            namespace: Some(STORAGE_CLASS_NAMESPACE.to_string()),
+            ..args.clone()
+        };
+        let classes = ResourceLister::<ClusterObjectListItem>::new()
+            .list(ResourceType::StorageClass, &skate_ns, state)
+            .into_iter()
+            // built in, never recorded; skip them should one ever be
+            .filter(|c| c.name != SKATE_LOCAL_CLASS && c.name != SKATE_MOVABLE_CLASS)
+            .collect();
+        let issuers = ResourceLister::<ClusterObjectListItem>::new().list(
+            ResourceType::ClusterIssuer,
+            &skate_ns,
+            state,
+        );
+        sections.push(Section::new(
+            "storageclasses",
+            ResourceType::StorageClass,
+            classes,
+        ));
+        sections.push(Section::new(
+            "clusterissuers",
+            ResourceType::ClusterIssuer,
+            issuers,
+        ));
+    }
+    sections
+        .into_iter()
+        .flatten()
+        .sorted_by_key(|s| apply_rank(&s.resource_type))
+        .collect()
+}
+
+/// What `get all` prints on stdout.
+pub(crate) fn render(
+    sections: &[Section],
+    output: Option<OutputFormat>,
+    namespace: Option<&str>,
+) -> String {
+    if sections.is_empty() {
+        return match namespace {
+            Some(ns) => format!("No resources found for namespace {ns}\n"),
+            None => "No resources found\n".to_string(),
+        };
+    }
+    let manifests = || sections.iter().flat_map(|s| &s.manifests);
+    match output.unwrap_or(OutputFormat::Name) {
+        OutputFormat::Name => sections
+            .iter()
+            .map(|s| format!("{}\n{}\n", s.title, s.table))
+            .join("\n"),
+        OutputFormat::Yaml => manifests()
+            .map(|m| serde_yaml::to_string(m).expect("failed to serialize manifest"))
+            .join("---\n"),
+        OutputFormat::Json => {
+            let items: Vec<&Value> = manifests().collect();
+            serde_json::to_string_pretty(&GetListV1 { items: &items })
+                .expect("failed to serialize manifests")
+                + "\n"
+        }
+    }
+}
+
+/// The stderr warning for an export whose Secrets hold `<redacted>` (design D6).
+pub(crate) fn redaction_warning(
+    sections: &[Section],
+    output: &Option<OutputFormat>,
+    show_values: bool,
+) -> Option<&'static str> {
+    let export = matches!(output, Some(OutputFormat::Yaml | OutputFormat::Json));
+    let secrets = sections
+        .iter()
+        .any(|s| s.resource_type == ResourceType::Secret);
+    (export && !show_values && secrets).then_some(REDACTED_WARNING)
+}
+
+impl<D: GetDeps + RefreshDeps> Get<D> {
+    pub(crate) async fn get_all(&self, args: GetAllArgs) -> Result<(), SkateError> {
+        let config = Config::load(Some(args.object.config.skateconfig.clone()))?;
+        let sections = self
+            .all_sections(&config, &args, &AdminSession::for_cli())
+            .await?;
+        let output = args.object.output.clone();
+        print!(
+            "{}",
+            render(&sections, output.clone(), args.object.namespace.as_deref())
+        );
+        if let Some(warning) = redaction_warning(&sections, &output, args.show_values) {
+            eprintln!("{warning}");
+        }
+        Ok(())
+    }
+
+    /// One refresh: over the admin credential with Secret values for `--show-values`,
+    /// otherwise over the deploy path.
+    pub(crate) async fn all_sections(
+        &self,
+        config: &Config,
+        args: &GetAllArgs,
+        session: &AdminSession,
+    ) -> Result<Vec<Section>, SkateError> {
+        let cluster = config.active_cluster(args.object.config.context.clone())?;
+        let mgr = self.deps.get();
+        let (conns, errors) = match args.show_values {
+            true => mgr.cluster_connect_admin(cluster).await,
+            false => mgr.cluster_connect(cluster).await,
+        };
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
+        }
+        let conns = conns.ok_or_else(|| anyhow!("failed to connect to any node"))?;
+        let secret_values = match args.show_values {
+            true => SecretValues::Include(session.cluster(&cluster.name)),
+            false => SecretValues::Redacted,
+        };
+        let state = Refresh::<D>::refreshed_state_with_secret_values(
+            &cluster.name,
+            &conns,
+            config,
+            secret_values,
+        )
+        .await?;
+        Ok(collect_sections(&state, &args.object))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apply::read_manifests;
+    use crate::skate::ConfigFileArgs;
+    use crate::storage::{HOME_NODE_ANNOTATION, IMPLICIT_LABEL, UID_BASE_ANNOTATION};
+    use crate::test_helpers::objects::{node_state, resource_hash, stored_record};
+    use crate::test_helpers::tempdir::TempDir;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+    /// A pod spec using every Secret reference form, indented by `n` spaces.
+    fn pod_spec(n: usize) -> String {
+        "containers:\n- name: app\n  image: busybox\n  env:\n  - name: PW\n    valueFrom: {secretKeyRef: {name: db, key: password}}\n  envFrom:\n  - secretRef: {name: app-env}\n  volumeMounts: [{name: certs, mountPath: /certs}]\nvolumes:\n- name: certs\n  secret: {secretName: tls}\n"
+            .lines()
+            .map(|l| format!("{}{l}\n", " ".repeat(n)))
+            .collect()
+    }
+
+    fn pvc_state(m: &mut ObjectMeta) {
+        let a = m.annotations.get_or_insert_default();
+        a.insert(UID_BASE_ANNOTATION.to_string(), "102400000".to_string());
+        a.insert(HOME_NODE_ANNOTATION.to_string(), "node-1".to_string());
+    }
+
+    /// Records of every exported kind, as the scheduler stores them, plus an implicit PVC
+    /// and one of skate's own Deployments, which `get all` leaves out.
+    fn records() -> Vec<ObjectListItem> {
+        vec![
+            stored_record(
+                &format!(
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: api, namespace: web, labels: {{app: api}}}}\nspec:\n  replicas: 2\n  selector: {{matchLabels: {{app: api}}}}\n  template:\n    metadata: {{labels: {{app: api}}}}\n    spec:\n{}",
+                    pod_spec(6)
+                ),
+                |_| {},
+            ),
+            stored_record(
+                &format!(
+                    "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: agent, namespace: default}}\nspec:\n  selector: {{matchLabels: {{app: agent}}}}\n  template:\n    metadata: {{labels: {{app: agent}}}}\n    spec:\n{}",
+                    pod_spec(6)
+                ),
+                |_| {},
+            ),
+            stored_record(
+                &format!(
+                    "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: backup, namespace: web}}\nspec:\n  schedule: \"0 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n{}",
+                    pod_spec(10)
+                ),
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports: [{port: 80, targetPort: 8080}]\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules:\n  - host: example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend: {service: {name: api, port: {number: 80}}}\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: hunter2}\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: Secret\nmetadata: {name: app-env, namespace: web}\ndata: {TOKEN: c2VjcmV0}\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  storageClassName: fast\n  resources: {requests: {storage: 1Gi}}\n",
+                pvc_state,
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: scratch, namespace: web}\nspec:\n  storageClassName: skate-local\n",
+                |m| {
+                    pvc_state(m);
+                    m.labels
+                        .get_or_insert_default()
+                        .insert(IMPLICIT_LABEL.to_string(), "true".to_string());
+                },
+            ),
+            stored_record(
+                "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata: {name: fast}\nprovisioner: skate-movable\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: letsencrypt, namespace: skate}\nspec:\n  acme: {email: ops@example.com, server: https://acme.example.com/directory}\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: internal, namespace: skate}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+                |_| {},
+            ),
+        ]
+    }
+
+    fn state() -> ClusterState {
+        let mut node = node_state("node-1");
+        let si = node
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        si.resources = records();
+        ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![node],
+        }
+    }
+
+    fn args(namespace: Option<&str>) -> GetObjectArgs {
+        GetObjectArgs {
+            config: ConfigFileArgs {
+                skateconfig: String::new(),
+                context: None,
+            },
+            namespace: namespace.map(str::to_string),
+            all_namespaces: namespace.is_none(),
+            id: None,
+            output: None,
+        }
+    }
+
+    fn titles(sections: &[Section]) -> Vec<&str> {
+        sections.iter().map(|s| s.title).collect()
+    }
+
+    #[test]
+    fn sections_follow_apply_order_and_skip_internal_and_implicit_resources() {
+        let sections = collect_sections(&state(), &args(None));
+        assert_eq!(
+            titles(&sections),
+            [
+                "storageclasses",
+                "persistentvolumeclaims",
+                "secrets",
+                "clusterissuers",
+                "services",
+                "deployments",
+                "daemonsets",
+                "cronjobs",
+                "ingresses"
+            ]
+        );
+        let names = |title: &str| -> Vec<String> {
+            let s = sections.iter().find(|s| s.title == title).unwrap();
+            s.manifests
+                .iter()
+                .map(|m| m["metadata"]["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names("deployments"), ["api"]);
+        assert_eq!(names("persistentvolumeclaims"), ["db-data"]);
+        // sorted by namespace, then name
+        assert_eq!(names("secrets"), ["app-env", "db"]);
+
+        // a namespace leaves out the kinds recorded under `skate`
+        let web = collect_sections(&state(), &args(Some("web")));
+        assert!(!titles(&web).contains(&"storageclasses"));
+        assert!(!titles(&web).contains(&"daemonsets"));
+        assert!(collect_sections(&state(), &args(Some("empty"))).is_empty());
+    }
+
+    #[test]
+    fn render_prints_titled_tables_a_yaml_stream_or_a_json_list() {
+        let sections = collect_sections(&state(), &args(None));
+
+        let tables = render(&sections, None, None);
+        assert!(tables.starts_with("storageclasses\n"), "{tables}");
+        assert!(tables.contains("\ndeployments\n"), "{tables}");
+        assert!(!tables.contains("pods"), "{tables}");
+        assert_eq!(render(&sections, Some(OutputFormat::Name), None), tables);
+
+        let yaml = render(&sections, Some(OutputFormat::Yaml), None);
+        assert!(!yaml.contains("kind: List"), "{yaml}");
+        assert!(!yaml.contains("skate.io/"), "{yaml}");
+        let docs: Vec<&str> = yaml.split("---\n").collect();
+        assert_eq!(docs.len(), 10, "{yaml}");
+        let secret = docs
+            .iter()
+            .rposition(|d| d.contains("kind: Secret"))
+            .unwrap();
+        let deployment = docs
+            .iter()
+            .position(|d| d.contains("kind: Deployment"))
+            .unwrap();
+        assert!(secret < deployment, "{yaml}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&sections, Some(OutputFormat::Json), None)).unwrap();
+        assert_eq!(json["kind"], "List");
+        assert_eq!(json["items"].as_array().unwrap().len(), 10);
+        assert_eq!(json["items"][0]["kind"], "StorageClass");
+
+        assert_eq!(
+            render(&[], Some(OutputFormat::Yaml), Some("empty")),
+            "No resources found for namespace empty\n"
+        );
+        assert_eq!(render(&[], None, None), "No resources found\n");
+    }
+
+    #[test]
+    fn redaction_warning_only_for_exports_without_values_that_hold_secrets() {
+        let with_secrets = collect_sections(&state(), &args(None));
+        let without_secrets: Vec<Section> = collect_sections(&state(), &args(None))
+            .into_iter()
+            .filter(|s| s.resource_type != ResourceType::Secret)
+            .collect();
+        let yaml = Some(OutputFormat::Yaml);
+        let json = Some(OutputFormat::Json);
+        assert_eq!(
+            redaction_warning(&with_secrets, &yaml, false),
+            Some(REDACTED_WARNING)
+        );
+        assert_eq!(
+            redaction_warning(&with_secrets, &json, false),
+            Some(REDACTED_WARNING)
+        );
+        assert_eq!(redaction_warning(&with_secrets, &yaml, true), None);
+        assert_eq!(redaction_warning(&with_secrets, &None, false), None);
+        assert_eq!(
+            redaction_warning(&with_secrets, &Some(OutputFormat::Name), false),
+            None
+        );
+        assert_eq!(redaction_warning(&without_secrets, &yaml, false), None);
+    }
+
+    /// Spec "Export round-trips through apply": re-applying `get all -o yaml` gives every
+    /// record the hash it has, so apply plans no change.
+    #[test]
+    fn yaml_export_reapplies_with_the_stored_hashes() {
+        let state = state();
+        let yaml = render(
+            &collect_sections(&state, &args(None)),
+            Some(OutputFormat::Yaml),
+            None,
+        );
+        let dir = TempDir::new();
+        let file = dir.path().join("all.yaml");
+        std::fs::write(&file, &yaml).unwrap();
+
+        let reapplied = read_manifests(vec![file.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(reapplied.len(), 10, "{yaml}");
+        let stored = records();
+        for r in reapplied {
+            let mut fixed = r.fixup().unwrap();
+            let rt: ResourceType = (&fixed).into();
+            let name = fixed.name();
+            let record = stored
+                .iter()
+                .find(|s| s.resource_type == rt && s.name == name)
+                .unwrap_or_else(|| panic!("{rt} {name} is not a stored record"));
+            // the PVC scheduler carries the state annotations over from the record
+            if let SupportedResources::PersistentVolumeClaim(p) = &mut fixed {
+                let kept: k8s_openapi::api::core::v1::PersistentVolumeClaim =
+                    serde_yaml::from_value(record.manifest.clone().unwrap()).unwrap();
+                p.metadata.annotations = kept.metadata.annotations;
+            }
+            assert_eq!(resource_hash(&fixed), record.manifest_hash, "{rt} {name}");
+        }
+    }
+}
