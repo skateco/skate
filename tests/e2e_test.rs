@@ -247,6 +247,12 @@ async fn e2e_test() {
         .expect("failed to test create node propagation");
     test_ingress().await.expect("failed to test ingresses");
     test_userns().await.expect("failed to test user namespaces");
+    test_pvc_survives_recreation()
+        .await
+        .expect("failed to test PVC data across pod recreation");
+    test_pvc_cordoned_home_node()
+        .await
+        .expect("failed to test a PVC whose home node is cordoned");
     test_delete_deployment_without_service()
         .await
         .expect("failed to delete a deployment without a service");
@@ -818,6 +824,181 @@ fn parses_userns_output() {
     let host = "uid=0\nuid_map=0 0 4294967295\n";
     assert_eq!(parse_userns_output(host).unwrap(), (0, 0));
     assert!(parse_userns_output("uid=0\n").is_err());
+}
+
+/// Runs skate and returns its exit status with stdout and stderr, whether it succeeded
+/// or not. The scheduler prints per-operation failures on stdout.
+async fn skate_status(command: &str, args: &[&str]) -> Result<(bool, String), anyhow::Error> {
+    println!(
+        "running command: {}",
+        [&["skate", command], args].concat().join(" ").green()
+    );
+    let output = Command::new("./target/debug/skate")
+        .args(skate_args(command, args))
+        .output()
+        .await?;
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!("{}", out);
+    Ok((output.status.success(), out))
+}
+
+/// Writes manifest `name` from tests/manifests with each `(placeholder, value)` replaced,
+/// returning the file's path.
+fn templated_manifest(name: &str, values: &[(&str, &str)]) -> Result<String, anyhow::Error> {
+    let root = env::var("CARGO_MANIFEST_DIR")?;
+    let mut text = std::fs::read_to_string(format!("{root}/tests/manifests/{name}"))?;
+    for (k, v) in values {
+        text = text.replace(k, v);
+    }
+    let path = env::temp_dir().join(format!(
+        "skate-e2e-{}-{}",
+        values.iter().map(|(_, v)| *v).collect::<Vec<_>>().join("-"),
+        name
+    ));
+    std::fs::write(&path, text)?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// The node `skate apply` output says pod `pod` was created on.
+fn created_on(apply_output: &str, pod: &str) -> Option<String> {
+    let needle = format!("Pod {} created on node ", pod);
+    apply_output
+        .lines()
+        .find_map(|l| l.split_once(&needle).map(|(_, n)| n.trim().to_string()))
+}
+
+/// PVC `test-pvc/data` as `skate get pvc -o json` shows it: (home node, UID base).
+async fn pvc_home_and_base() -> Result<(String, u64), anyhow::Error> {
+    let (stdout, _) = skate("get", &["pvc", "data", "-n", "test-pvc", "-o", "json"]).await?;
+    let pvc: Value = serde_json::from_str(&stdout)?;
+    let annotations = &pvc["metadata"]["annotations"];
+    let home = annotations["skate.io/home-node"]
+        .as_str()
+        .ok_or_else(|| anyhow!("no home node: {}", stdout))?
+        .to_string();
+    let base = annotations["skate.io/uid-base"]
+        .as_str()
+        .ok_or_else(|| anyhow!("no uid base: {}", stdout))?
+        .parse()?;
+    Ok((home, base))
+}
+
+/// Logs of the test-pvc replica, once it has reported `appended=<version>` or
+/// `append-failed=<version>`.
+async fn pvc_pod_logs(version: &str) -> Result<String, anyhow::Error> {
+    retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-pvc", "deployment/db"]).await?;
+        if stdout.contains(&format!("appended={version}"))
+            || stdout.contains(&format!("append-failed={version}"))
+        {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("version {} not logged yet: {}", version, stdout))
+        }
+    })
+    .await
+}
+
+/// A PVC's pod keeps writing its own files after other pods take and release
+/// `--userns=auto` blocks on its node and it is recreated by an edit
+/// (openspec add-local-storage-class, "Volume data stays writable across pod recreation").
+async fn test_pvc_survives_recreation() -> Result<(), anyhow::Error> {
+    let v1 = templated_manifest("test-pvc.yaml", &[("%VERSION%", "v1")])?;
+    let (ok, out) = skate_status("apply", &["-f", &v1]).await?;
+    assert!(ok, "{out}");
+    let first = created_on(&out, "dpl-db-0.test-pvc").ok_or_else(|| anyhow!("{out}"))?;
+
+    let (home, base) = pvc_home_and_base().await?;
+    assert_eq!(home, first);
+    let logs = pvc_pod_logs("v1").await?;
+    assert!(logs.contains("appended=v1"), "{logs}");
+    // container root maps to the PVC's pinned block
+    assert!(logs.contains(&format!("uid_map=0 {base} 1024")), "{logs}");
+
+    // other pods take --userns=auto blocks on the home node, then some are released
+    let churn = templated_manifest("test-pvc-churn.yaml", &[("%NODE%", &home)])?;
+    skate_stdout("apply", &["-f", &churn]).await?;
+    retry(20, 3, || async {
+        let (stdout, _) = skate("get", &["pods", "-n", "test-pvc-churn"]).await?;
+        let running = stdout.lines().filter(|l| l.contains("Running")).count();
+        if running == 3 {
+            Ok(())
+        } else {
+            Err(anyhow!("{} churn pods running: {}", running, stdout))
+        }
+    })
+    .await?;
+    skate_stdout("delete", &["deployment", "churn", "-n", "test-pvc-churn"]).await?;
+    skate_stdout("apply", &["-f", &churn]).await?;
+
+    // an edit recreates the pod, on the home node, still able to append
+    let v2 = templated_manifest("test-pvc.yaml", &[("%VERSION%", "v2")])?;
+    let (ok, out) = skate_status("apply", &["-f", &v2]).await?;
+    assert!(ok, "{out}");
+    assert_eq!(
+        created_on(&out, "dpl-db-0.test-pvc"),
+        Some(home.clone()),
+        "{out}"
+    );
+    let logs = pvc_pod_logs("v2").await?;
+    assert!(logs.contains("appended=v2"), "{logs}");
+    assert!(
+        logs.contains("line=v1") && logs.contains("line=v2"),
+        "{logs}"
+    );
+    assert!(logs.contains(&format!("uid_map=0 {base} 1024")), "{logs}");
+
+    skate_stdout("delete", &["namespace", "test-pvc-churn"]).await?;
+    Ok(())
+}
+
+/// Cordoning a PVC's home node makes an apply that has to recreate its pod fail with
+/// an error naming the PVC and the node, leaving the running pod alone; and a PVC in use
+/// can't be deleted. Runs after `test_pvc_survives_recreation`.
+async fn test_pvc_cordoned_home_node() -> Result<(), anyhow::Error> {
+    let (home, _) = pvc_home_and_base().await?;
+    skate_stdout("cordon", &[&home]).await?;
+
+    let v3 = templated_manifest("test-pvc.yaml", &[("%VERSION%", "v3")])?;
+    let result = skate_status("apply", &["-f", &v3]).await;
+    // uncordon before asserting, so a failure doesn't leave the node cordoned
+    skate_stdout("uncordon", &[&home]).await?;
+    let (ok, out) = result?;
+    assert!(!ok, "apply should fail: {out}");
+    assert!(
+        out.contains("PersistentVolumeClaim test-pvc/data")
+            && out.contains(&format!("lives on node {home}, which is cordoned")),
+        "{out}"
+    );
+    assert_eq!(created_on(&out, "dpl-db-0.test-pvc"), None, "{out}");
+    // the v2 pod is still the one running
+    let (stdout, _) = skate("get", &["pods", "-n", "test-pvc"]).await?;
+    assert_eq!(stdout.lines().skip(1).count(), 1, "{stdout}");
+    let logs = pvc_pod_logs("v2").await?;
+    assert!(!logs.contains("v3"), "{logs}");
+
+    // in use: refused, naming the pod
+    let (ok, out) = skate_status("delete", &["pvc", "data", "-n", "test-pvc"]).await?;
+    assert!(!ok, "{out}");
+    assert!(out.contains("mounted by pod dpl-db-0.test-pvc"), "{out}");
+
+    skate_stdout("delete", &["deployment", "db", "-n", "test-pvc"]).await?;
+    skate_stdout("delete", &["pvc", "data", "-n", "test-pvc"]).await?;
+    let (stdout, _) = skate("get", &["pvc", "-n", "test-pvc"]).await?;
+    assert!(stdout.contains("No resources found"), "{stdout}");
+    skate_stdout("delete", &["namespace", "test-pvc"]).await?;
+    Ok(())
+}
+
+#[test]
+fn finds_the_node_a_pod_was_created_on() {
+    let out = "+ PersistentVolumeClaim data.test-pvc created on node n1\n+ Pod dpl-db-0.test-pvc created on node node-2\n";
+    assert_eq!(created_on(out, "dpl-db-0.test-pvc"), Some("node-2".into()));
+    assert_eq!(created_on(out, "other.test-pvc"), None);
 }
 
 /// Removing a deployment's pods must not depend on a Service of the same name: without

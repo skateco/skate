@@ -1,7 +1,11 @@
 pub(crate) mod linux;
 
-use crate::admission::{Policy, admit_resource};
+use crate::admission::{Policy, UsernsMode, admit_resource};
 use crate::exec::ShellExec;
+use crate::storage::{
+    CLAIM_LABEL, PINNED_REGION_USER, UID_BASE_LABEL, parse_volume_name, pinned_region_from_subid,
+    pinned_userns_arg,
+};
 use crate::supported_resources::SupportedResources;
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
@@ -331,18 +335,134 @@ fn write_manifest_to_file(manifest: &str) -> Result<String, Box<dyn Error>> {
 /// Plays `object` with `podman play kube`. Admission runs first, so a rejected pod never
 /// reaches podman, and picks the pod's `--userns` mode (design.md D1). Objects that start
 /// no pod (eg a Secret) are played without `--userns`.
+///
+/// A pod mounting PVC volumes gets them created first, labelled with their PVC and UID
+/// base, and runs in its PVC's pinned UID block unless it needs host identity
+/// (openspec add-local-storage-class D1).
 pub fn apply_play(
     execer: &Box<dyn ShellExec>,
     policy: &Policy,
     object: &SupportedResources,
 ) -> Result<(), Box<dyn Error>> {
+    apply_play_with_subuid(execer.as_ref(), policy, object, SUBUID_PATH)
+}
+
+const SUBUID_PATH: &str = "/etc/subuid";
+
+/// A PVC volume a pod mounts: (volume, namespace, claim).
+type PvcVolume = (String, String, String);
+
+/// A pod's UID base and the PVC volumes it mounts.
+type PinnedVolumes = (u64, Vec<PvcVolume>);
+
+/// The UID base and PVC volumes of a pod that mounts any, from its rewritten
+/// `claimName`s and its `skate.io/uid-base` label.
+fn pinned_volumes(object: &SupportedResources) -> Result<Option<PinnedVolumes>, Box<dyn Error>> {
+    let SupportedResources::Pod(pod) = object else {
+        return Ok(None);
+    };
+    let volumes: Vec<PvcVolume> = pod
+        .spec
+        .iter()
+        .flat_map(|s| s.volumes.iter().flatten())
+        .filter_map(|v| v.persistent_volume_claim.as_ref())
+        .filter_map(|c| {
+            let (ns, claim, _) = parse_volume_name(&c.claim_name)?;
+            Some((c.claim_name.clone(), ns, claim))
+        })
+        .unique()
+        .collect();
+    if volumes.is_empty() {
+        return Ok(None);
+    }
+    let base = pod
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(UID_BASE_LABEL))
+        .ok_or_else(|| anyhow!("pod mounts PVC volumes but has no {} label", UID_BASE_LABEL))?;
+    let base: u64 = base
+        .parse()
+        .map_err(|_| anyhow!("invalid {} label {:?}", UID_BASE_LABEL, base))?;
+    Ok(Some((base, volumes)))
+}
+
+/// Creates each PVC volume that doesn't exist yet, labelled so `skatelet delete` finds
+/// it and its UID base is visible on the node.
+fn ensure_pvc_volumes(
+    execer: &dyn ShellExec,
+    base: u64,
+    volumes: &[PvcVolume],
+) -> Result<(), Box<dyn Error>> {
+    for (volume, ns, claim) in volumes {
+        if execer
+            .exec("podman", &["volume", "exists", volume], None)
+            .is_ok()
+        {
+            continue;
+        }
+        execer.exec(
+            "podman",
+            &[
+                "volume",
+                "create",
+                "--label",
+                &format!("{}={}", SkateLabels::Namespace, ns),
+                "--label",
+                &format!("{}={}", CLAIM_LABEL, claim),
+                "--label",
+                &format!("{}={}", UID_BASE_LABEL, base),
+                volume,
+            ],
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_play_with_subuid(
+    execer: &dyn ShellExec,
+    policy: &Policy,
+    object: &SupportedResources,
+    subuid_path: &str,
+) -> Result<(), Box<dyn Error>> {
     let userns = admit_resource(policy, object)?;
+
+    let pinned = pinned_volumes(object)?;
+    let userns_arg = match (userns, &pinned) {
+        (Some(UsernsMode::Auto), Some((base, _))) => {
+            // the base comes from the manifest, so it must be one of skate's own blocks:
+            // anything else could map container root onto a host account
+            let subuid = std::fs::read_to_string(subuid_path).unwrap_or_default();
+            let region = pinned_region_from_subid(&subuid).ok_or_else(|| {
+                anyhow!(
+                    "this node has no {} entry in {}: run `skate upgrade node` to use PVCs",
+                    PINNED_REGION_USER,
+                    subuid_path
+                )
+            })?;
+            if !region.holds_block(*base) {
+                return Err(anyhow!(
+                    "UID base {} is not a block of this node's pinned ID region {}",
+                    base,
+                    region.entry()
+                )
+                .into());
+            }
+            Some(pinned_userns_arg(*base))
+        }
+        (Some(mode), _) => Some(mode.podman_arg().to_string()),
+        (None, _) => None,
+    };
+    if let Some((base, volumes)) = &pinned {
+        ensure_pvc_volumes(execer, *base, volumes)?;
+    }
 
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
 
     let mut args = vec!["play", "kube", &file_path, "--start"];
-    if let Some(userns) = userns {
-        args.push(userns.podman_arg());
+    if let Some(userns) = userns_arg.as_deref() {
+        args.push(userns);
     }
     if !object.host_network() {
         args.push("--network=skate")
@@ -567,7 +687,7 @@ mod tests {
         use crate::exec::ShellExec;
         use crate::supported_resources::SupportedResources;
         use crate::test_helpers::exec::RecordingExec;
-        use crate::util::apply_play;
+        use crate::util::{apply_play, apply_play_with_subuid};
         use k8s_openapi::api::core::v1::{Pod, Secret};
 
         const POLICY: &str = "/etc/skate/policy.yaml";
@@ -685,6 +805,149 @@ spec:
             );
             assert!(r.is_err());
             assert!(exec.podman_calls().is_empty());
+        }
+
+        /// A pod mounting PVC `data` of `web` as volume `skate-web_data`, with `extra`
+        /// appended to its spec.
+        fn pvc_pod(base: &str, extra: &str) -> SupportedResources {
+            let SupportedResources::Pod(mut p) = pod(&format!(
+                "    volumeMounts:\n    - {{name: data, mountPath: /data}}\n  volumes:\n  - {{name: data, persistentVolumeClaim: {{claimName: skate-web_data}}}}\n{}",
+                extra
+            )) else {
+                unreachable!()
+            };
+            p.metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("skate.io/uid-base".into(), base.into());
+            SupportedResources::Pod(p)
+        }
+
+        /// Plays `object` on a node whose /etc/subuid is `subuid`, returning every podman
+        /// call (manifest path dropped) or the error.
+        fn play_on_node(
+            policy: &Policy,
+            object: &SupportedResources,
+            subuid: &str,
+            exec: RecordingExec,
+        ) -> Result<Vec<String>, String> {
+            let dir = crate::test_helpers::tempdir::TempDir::new();
+            let path = dir.path().join("subuid");
+            std::fs::write(&path, subuid).unwrap();
+            let execer: Box<dyn ShellExec> = Box::new(exec.clone());
+            apply_play_with_subuid(execer.as_ref(), policy, object, path.to_str().unwrap())
+                .map_err(|e| e.to_string())?;
+            Ok(exec
+                .podman_calls()
+                .into_iter()
+                .map(|c| {
+                    c.split(' ')
+                        .filter(|a| !a.starts_with("/tmp/skate-"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect())
+        }
+
+        const NODE_SUBUID: &str = "containers:165536:1000000\nskate-pinned:102400000:1048576\n";
+
+        #[test]
+        fn pvc_pod_plays_in_its_pinned_block_and_creates_its_volume() {
+            // `volume exists` fails: the volume is new
+            let exec = RecordingExec::default().fail_on("podman volume exists");
+            let calls = play_on_node(
+                &Policy::defaults_only(POLICY),
+                &pvc_pod("102401024", ""),
+                NODE_SUBUID,
+                exec,
+            )
+            .unwrap();
+            assert_eq!(
+                calls,
+                [
+                    "podman volume exists skate-web_data",
+                    "podman volume create --label skate.io/namespace=web --label skate.io/claim=data --label skate.io/uid-base=102401024 skate-web_data",
+                    "podman play kube --start --userns=auto:uidmapping=0:102401024:1024,gidmapping=0:102401024:1024 --network=skate",
+                ]
+            );
+        }
+
+        #[test]
+        fn existing_pvc_volume_is_reused() {
+            let calls = play_on_node(
+                &Policy::defaults_only(POLICY),
+                &pvc_pod("102400000", ""),
+                NODE_SUBUID,
+                RecordingExec::default(),
+            )
+            .unwrap();
+            assert_eq!(calls.len(), 2, "{:?}", calls);
+            assert_eq!(calls[0], "podman volume exists skate-web_data");
+        }
+
+        #[test]
+        fn host_identity_pvc_pod_keeps_userns_host() {
+            let policy = web_policy("    hostNetwork: true");
+            let calls = play_on_node(
+                &policy,
+                &pvc_pod("102400000", "  hostNetwork: true\n"),
+                // host pods don't need the region
+                "",
+                RecordingExec::default(),
+            )
+            .unwrap();
+            assert!(
+                calls.last().unwrap().contains(" --userns=host"),
+                "{:?}",
+                calls
+            );
+            assert!(!calls.last().unwrap().contains("uidmapping"), "{:?}", calls);
+        }
+
+        #[test]
+        fn pod_without_pvc_keeps_userns_auto() {
+            // a bare (pre-PVC) claim and no uid-base label
+            let p = pod("  volumes:\n  - {name: data, persistentVolumeClaim: {claimName: data}}\n");
+            let calls = play_on_node(
+                &Policy::defaults_only(POLICY),
+                &p,
+                NODE_SUBUID,
+                RecordingExec::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                calls,
+                ["podman play kube --start --userns=auto --network=skate"]
+            );
+        }
+
+        #[test]
+        fn uid_base_outside_the_pinned_region_is_refused() {
+            for base in ["0", "165536", "102400001", "103448576", "x"] {
+                let exec = RecordingExec::default();
+                let err = play_on_node(
+                    &Policy::defaults_only(POLICY),
+                    &pvc_pod(base, ""),
+                    NODE_SUBUID,
+                    exec.clone(),
+                )
+                .unwrap_err();
+                assert!(err.contains(base), "{base}: {err}");
+                assert!(exec.podman_calls().is_empty(), "{:?}", exec.podman_calls());
+            }
+        }
+
+        #[test]
+        fn pvc_pod_on_a_node_without_the_region_is_refused() {
+            let err = play_on_node(
+                &Policy::defaults_only(POLICY),
+                &pvc_pod("102400000", ""),
+                "containers:165536:1000000\n",
+                RecordingExec::default(),
+            )
+            .unwrap_err();
+            assert!(err.contains("skate upgrade node"), "{err}");
         }
 
         #[test]

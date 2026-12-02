@@ -14,6 +14,7 @@ mod classify;
 mod fields;
 pub mod policy;
 mod secrets;
+mod volumes;
 
 pub use classify::Privilege;
 pub use policy::{POLICY_PATH, Policy, load_node_policy};
@@ -177,6 +178,7 @@ pub fn admit_pod(
     }
 
     violations.extend(secrets::check(pod, namespace));
+    violations.extend(volumes::check(pod, namespace));
 
     let classification = classify::classify(pod);
     violations.extend(classification.violations);
@@ -280,7 +282,9 @@ pub fn admit_resource(
         | SupportedResources::Secret(_)
         | SupportedResources::Service(_)
         | SupportedResources::ClusterIssuer(_)
-        | SupportedResources::Namespace(_) => Ok(None),
+        | SupportedResources::Namespace(_)
+        | SupportedResources::PersistentVolumeClaim(_)
+        | SupportedResources::StorageClass(_) => Ok(None),
     }
 }
 

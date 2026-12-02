@@ -1,5 +1,6 @@
 use crate::admission::policy::Grants;
 use crate::errors::SkateError;
+use crate::storage::PinnedRegion;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -35,6 +36,10 @@ pub struct Cluster {
     /// Additional admission grants, keyed by namespace. `skate` and `defaults` are reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<BTreeMap<String, Grants>>,
+    /// The subuid/subgid region PVC UID bases are allocated from, the same on every
+    /// node. Chosen by `skate create node` or `skate upgrade node` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_id_region: Option<PinnedRegion>,
     pub nodes: Vec<Node>,
 }
 

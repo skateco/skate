@@ -5,6 +5,7 @@ mod ingress;
 pub(crate) mod lister;
 mod node;
 mod pod;
+mod pvc;
 mod secret;
 mod service;
 
@@ -31,6 +32,7 @@ use crate::get::ingress::IngressListItem;
 use crate::get::lister::{Lister, NameFilters, ResourceLister};
 use crate::get::node::NodeLister;
 use crate::get::pod::PodLister;
+use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
 use crate::object_list_item::ObjectListItem;
@@ -108,13 +110,13 @@ impl OutputFormat {
 #[derive(Clone, Debug, Args)]
 pub struct GetObjectArgs {
     #[command(flatten)]
-    config: ConfigFileArgs,
+    pub(crate) config: ConfigFileArgs,
     #[arg(long, short, long_help = "Filter by resource namespace")]
-    namespace: Option<String>,
+    pub(crate) namespace: Option<String>,
     #[arg()]
-    id: Option<String>,
+    pub(crate) id: Option<String>,
     #[arg(long, short, long_help = "Output format. One of: (json, yaml, name)")]
-    output: Option<OutputFormat>,
+    pub(crate) output: Option<OutputFormat>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -146,6 +148,8 @@ pub enum GetCommands {
     Secret(GetSecretArgs),
     #[command(alias("services"))]
     Service(GetObjectArgs),
+    #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
+    Pvc(GetObjectArgs),
 }
 
 pub trait GetDeps: With<dyn SshManager> {}
@@ -166,6 +170,16 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,
             GetCommands::Service(args) => self.get_services(global_args, args).await,
+            GetCommands::Pvc(args) => {
+                let lister = ResourceLister::<PvcListItem>::new();
+                self.get_resource_objects(
+                    ResourceType::PersistentVolumeClaim,
+                    global_args,
+                    args,
+                    lister,
+                )
+                .await
+            }
         }
     }
 

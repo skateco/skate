@@ -2,9 +2,10 @@ use crate::admin_session::AdminSession;
 use crate::admin_session::ClusterAdmin;
 use crate::config::Config;
 use crate::config::{Cluster, Node};
+use crate::create::node::ensure_pinned_region;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::node_client::{NodeClient, skatelet_release_url};
+use crate::node_client::{NodeClient, NodeClients, skatelet_release_url};
 use crate::node_spec::NodeSpec;
 use crate::skate::{ConfigFileArgs, Platform};
 use anyhow::{anyhow, bail};
@@ -56,11 +57,26 @@ impl<D: UpgradeDeps> Upgrade<D> {
         main_args: &UpgradeArgs,
         args: &NodeArgs,
     ) -> Result<(), SkateError> {
-        let config = Config::load(Some(main_args.config.skateconfig.clone()))?;
+        let mut config = Config::load(Some(main_args.config.skateconfig.clone()))?;
 
-        let cluster = config.active_cluster(main_args.config.context.clone())?;
+        let mut cluster = config
+            .active_cluster(main_args.config.context.clone())?
+            .clone();
 
         let ssh_mgr = self.deps.get();
+
+        if cluster.pinned_id_region.is_none() {
+            let (conns, errors) = ssh_mgr.cluster_connect_admin(&cluster).await;
+            if let Some(errors) = errors {
+                eprintln!("{}", errors);
+            }
+            let conns = conns.unwrap_or(NodeClients { clients: vec![] });
+            let conns: Vec<&dyn NodeClient> = conns.clients.iter().map(|c| c.as_ref()).collect();
+            ensure_pinned_region(&mut cluster, &conns).await?;
+            config.replace_cluster(&cluster)?;
+            config.persist(Some(main_args.config.skateconfig.clone()))?;
+        }
+        let cluster = &cluster;
 
         let node = cluster
             .nodes
@@ -214,6 +230,7 @@ mod tests {
         Cluster {
             name: "c".into(),
             policy: None,
+            pinned_id_region: None,
             nodes: vec![
                 Node {
                     name: "node-1".into(),

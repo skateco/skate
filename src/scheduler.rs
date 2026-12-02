@@ -15,6 +15,11 @@ use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
 use crate::spec::cert::ClusterIssuer;
 use crate::state::state::{CatalogueItem, ClusterState, NodeState};
+use crate::storage::{
+    HOME_NODE_ANNOTATION, IMPLICIT_LABEL, SKATE_LOCAL_CLASS, UID_BASE_ANNOTATION, UID_BASE_LABEL,
+    UID_OWNER_ANNOTATION, allocate_uid_base, claim_key, claim_names, pvc_class, pvc_home_node,
+    pvc_uid_base, pvc_uid_owner, resolve_class, set_annotation, uid_base_clash, volume_name,
+};
 use crate::supported_resources::SupportedResources;
 use crate::util::{CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name};
 use anyhow::{Context, anyhow};
@@ -24,10 +29,14 @@ use itertools::Itertools;
 use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, RollingUpdateDeployment};
 use k8s_openapi::api::batch::v1::CronJob;
-use k8s_openapi::api::core::v1::{Pod, Secret, Service};
+use k8s_openapi::api::core::v1::{
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, Secret, Service,
+};
 use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::storage::v1::StorageClass;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -210,6 +219,29 @@ pub(crate) async fn remove_on_node(
     } else {
         client.remove_resource_by_manifest(manifest).await
     }
+}
+
+/// The label marking a pod as mounting PVC `claim`, so the client can tell which pods
+/// use a PVC from node state alone.
+pub(crate) fn pvc_label(claim: &str) -> String {
+    format!("pvc.skate.io/{}", claim)
+}
+
+/// The PVCs a pod mounts, from its [`pvc_label`]s.
+pub(crate) fn pod_claims(pod: &Pod) -> Vec<String> {
+    labels_claims(
+        pod.metadata
+            .labels
+            .iter()
+            .flatten()
+            .map(|(k, _)| k.as_str()),
+    )
+}
+
+pub(crate) fn labels_claims<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<String> {
+    keys.filter_map(|k| k.strip_prefix("pvc.skate.io/"))
+        .map(str::to_string)
+        .collect()
 }
 
 impl DefaultScheduler {
@@ -536,11 +568,13 @@ impl DefaultScheduler {
             labels.insert(SkateLabels::Replica.to_string(), i.to_string());
             meta.labels = Some(labels);
 
-            let pod = Pod {
+            let mut pod = Pod {
                 metadata: meta,
                 spec: Some(pod_spec),
                 status: None,
             };
+            // each replica gets its own volume per claim (design D5)
+            Self::bind_claims(state, &mut pod, Some(i as u32))?;
 
             let result = Self::plan_pod(state, &pod)?;
 
@@ -597,6 +631,17 @@ impl DefaultScheduler {
 
         let existing_pod = &existing_pods.first();
 
+        // A pod mounting a PVC with a home node runs there or nowhere (design D4). When it
+        // can't, the existing pod is left running and nothing is created elsewhere.
+        let home = match Self::pvc_home(state, &new_pod) {
+            Ok(home) => home,
+            Err(e) => {
+                let op = ScheduledOperation::new(OpType::Info, SupportedResources::Pod(new_pod))
+                    .error(e);
+                return Ok([cull_actions, vec![op]].concat());
+            }
+        };
+
         let op_types = match existing_pod {
             Some((pod_info, node)) => {
                 let previous_hash = pod_info
@@ -611,11 +656,11 @@ impl DefaultScheduler {
                     true => vec![(OpType::Unchanged, Some((**node).clone()))],
                     false => vec![
                         (OpType::Delete, Some((**node).clone())),
-                        (OpType::Create, None),
+                        (OpType::Create, home),
                     ],
                 }
             }
-            None => vec![(OpType::Create, None)],
+            None => vec![(OpType::Create, home)],
         };
 
         let actions = op_types
@@ -961,7 +1006,9 @@ impl DefaultScheduler {
                     name: pod.metadata.name.clone().unwrap_or_default(),
                     namespace: pod.metadata.namespace.clone().unwrap_or_default(),
                 };
-                let ops = Self::plan_pod(state, pod)?;
+                let mut pod = pod.clone();
+                Self::bind_claims(state, &mut pod, None)?;
+                let ops = Self::plan_pod(state, &pod)?;
                 Ok(ApplyPlan {
                     actions: HashMap::from([(ns_name, ops)]),
                 })
@@ -974,6 +1021,455 @@ impl DefaultScheduler {
             SupportedResources::Service(service) => Self::plan_service(state, service),
             SupportedResources::ClusterIssuer(issuer) => Self::plan_cluster_issuer(state, issuer),
             SupportedResources::Namespace(_ns) => todo!(),
+            SupportedResources::PersistentVolumeClaim(pvc) => {
+                Self::plan_pvc(state, pvc, &BTreeSet::new())
+            }
+            SupportedResources::StorageClass(class) => Self::plan_storage_class(state, class),
+        }
+    }
+
+    /// Plans a record kept on every reachable node, cordoned or not, so any node can
+    /// answer for it while others are down (design D3). Unreachable nodes are skipped.
+    fn plan_record(
+        state: &ClusterState,
+        resource_type: ResourceType,
+        ns_name: NamespacedName,
+        resource: SupportedResources,
+        hash: &str,
+    ) -> ApplyPlan {
+        let actions = state
+            .nodes
+            .iter()
+            .filter(|n| n.host_info.is_some())
+            .map(|node| {
+                let existing = state.catalogue(
+                    Some(&node.node_name),
+                    std::slice::from_ref(&resource_type),
+                    Some(&ns_name.namespace),
+                    Some(&ns_name.name),
+                );
+                let op = match existing.first() {
+                    Some(e) if e.object.manifest_hash == hash => OpType::Unchanged,
+                    Some(_) => OpType::Clobber,
+                    None => OpType::Create,
+                };
+                ScheduledOperation::new(op, resource.clone()).node(node.clone())
+            })
+            .collect();
+        ApplyPlan {
+            actions: HashMap::from([(ns_name, actions)]),
+        }
+    }
+
+    fn plan_storage_class(
+        state: &ClusterState,
+        class: &StorageClass,
+    ) -> Result<ApplyPlan, Box<dyn Error>> {
+        let ns_name = metadata_name(class);
+        if ns_name.name == SKATE_LOCAL_CLASS {
+            return Err(anyhow!("StorageClass {} is built in", SKATE_LOCAL_CLASS).into());
+        }
+        let mut class = class.clone();
+        let existing = state.catalogue(
+            None,
+            &[ResourceType::StorageClass],
+            Some(&ns_name.namespace),
+            Some(&ns_name.name),
+        );
+        class.metadata.generation = Some(Self::next_generation(existing.first()));
+        let hash = hash_k8s_resource(&mut class);
+        Ok(Self::plan_record(
+            state,
+            ResourceType::StorageClass,
+            ns_name,
+            SupportedResources::StorageClass(class),
+            &hash,
+        ))
+    }
+
+    /// Plans a PVC record onto every reachable node. A new PVC gets its class and a UID
+    /// base; an existing one keeps its class, UID base and home node (design D1, D3, D4).
+    /// `siblings` are the other claims a pod mounts together with this one: a new PVC
+    /// takes their UID base, since a pod runs in one UID range (design D1).
+    fn plan_pvc(
+        state: &ClusterState,
+        pvc: &PersistentVolumeClaim,
+        siblings: &BTreeSet<String>,
+    ) -> Result<ApplyPlan, Box<dyn Error>> {
+        let ns_name = metadata_name(pvc);
+        let existing_items = state.catalogue(
+            None,
+            &[ResourceType::PersistentVolumeClaim],
+            Some(&ns_name.namespace),
+            Some(&ns_name.name),
+        );
+        let existing = Self::pvc_record(state, &ns_name.namespace, &ns_name.name);
+
+        let mut new_pvc = pvc.clone();
+        let requested = pvc_class(pvc);
+        let class = match &existing {
+            Some(e) => {
+                let class = pvc_class(e).unwrap_or(SKATE_LOCAL_CLASS).to_string();
+                if let Some(r) = requested
+                    && r != class
+                {
+                    return Err(anyhow!(
+                        "PersistentVolumeClaim {}/{} has class {}, it can't change to {}",
+                        ns_name.namespace,
+                        ns_name.name,
+                        class,
+                        r
+                    )
+                    .into());
+                }
+                class
+            }
+            None => {
+                resolve_class(requested, &Self::storage_classes(state)).map_err(|e| anyhow!(e))?
+            }
+        };
+        new_pvc
+            .spec
+            .get_or_insert_with(Default::default)
+            .storage_class_name = Some(class);
+
+        let shared = Self::shared_uid_base(state, &ns_name.namespace, &ns_name.name, siblings)
+            .map_err(|e| anyhow!(e))?;
+        let records = Self::pvc_records(state);
+        let me = format!("{}/{}", ns_name.namespace, ns_name.name);
+        let fresh = || -> Result<u64, Box<dyn Error>> {
+            let region = state.pinned_region.ok_or_else(|| {
+                anyhow!(
+                    "cluster {} has no pinned ID region for PVCs: run `skate upgrade node` on each node first",
+                    state.cluster_name
+                )
+            })?;
+            Ok(
+                allocate_uid_base(&region, records.iter().filter_map(pvc_uid_base))
+                    .map_err(|e| anyhow!(e))?,
+            )
+        };
+        let (uid_base, owner) = match (
+            existing.as_ref().and_then(|e| Some((e, pvc_uid_base(e)?))),
+            shared,
+        ) {
+            (Some((e, b)), _) => {
+                // keep the block and its owner, unless a concurrent apply also took it
+                // (design D3): an unused PVC then moves to a fresh block
+                let owner = pvc_uid_owner(e)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Self::block_owner(&records, b, &me));
+                let mut kept = e.clone();
+                set_annotation(&mut kept, UID_OWNER_ANNOTATION, owner.clone());
+                match uid_base_clash(&kept, &records) {
+                    None => (b, owner),
+                    Some(_) if pvc_home_node(e).is_none() => (fresh()?, me.clone()),
+                    Some(other) => {
+                        return Err(anyhow!(
+                            "PersistentVolumeClaims {} and {} both have UID base {} and volumes; recreate one of them",
+                            me,
+                            claim_key(other),
+                            b
+                        )
+                        .into());
+                    }
+                }
+            }
+            (None, Some(b)) => (b, Self::block_owner(&records, b, &me)),
+            (None, None) => (fresh()?, me.clone()),
+        };
+        set_annotation(&mut new_pvc, UID_BASE_ANNOTATION, uid_base.to_string());
+        set_annotation(&mut new_pvc, UID_OWNER_ANNOTATION, owner);
+        if let Some(home) = existing.as_ref().and_then(pvc_home_node) {
+            set_annotation(&mut new_pvc, HOME_NODE_ANNOTATION, home.to_string());
+        }
+
+        new_pvc.metadata.generation = Some(Self::next_generation(existing_items.first()));
+        let hash = hash_k8s_resource(&mut new_pvc);
+        Ok(Self::plan_record(
+            state,
+            ResourceType::PersistentVolumeClaim,
+            ns_name,
+            SupportedResources::PersistentVolumeClaim(new_pvc),
+            &hash,
+        ))
+    }
+
+    fn storage_classes(state: &ClusterState) -> Vec<StorageClass> {
+        state
+            .catalogue(
+                None,
+                &[ResourceType::StorageClass],
+                Some(crate::supported_resources::STORAGE_CLASS_NAMESPACE),
+                None,
+            )
+            .into_iter()
+            .filter_map(|i| i.object.manifest.clone())
+            .filter_map(|m| serde_yaml::from_value(m).ok())
+            .collect()
+    }
+
+    /// The newest record of PVC `namespace/name` on any node.
+    pub(crate) fn pvc_record(
+        state: &ClusterState,
+        namespace: &str,
+        name: &str,
+    ) -> Option<PersistentVolumeClaim> {
+        state
+            .catalogue(
+                None,
+                &[ResourceType::PersistentVolumeClaim],
+                Some(namespace),
+                Some(name),
+            )
+            .first()
+            .and_then(|i| i.object.manifest.clone())
+            .and_then(|m| serde_yaml::from_value(m).ok())
+    }
+
+    /// The UID base a new PVC `namespace/claim` must take because a pod mounts it
+    /// together with `siblings` that already have one. Refused if those siblings have
+    /// different bases, since no single UID range can serve them all.
+    fn shared_uid_base(
+        state: &ClusterState,
+        namespace: &str,
+        claim: &str,
+        siblings: &BTreeSet<String>,
+    ) -> Result<Option<u64>, String> {
+        let bases =
+            Self::claim_uid_bases(state, namespace, siblings.iter().filter(|s| *s != claim))?;
+        match bases.len() {
+            0 => Ok(None),
+            1 => Ok(bases.into_keys().next()),
+            _ => Err(format!(
+                "PersistentVolumeClaim {}/{} is mounted by a pod together with PersistentVolumeClaims that have different UID bases ({}); a pod runs in one UID range, so the PVCs it mounts must share one",
+                namespace,
+                claim,
+                Self::describe_bases(&bases)
+            )),
+        }
+    }
+
+    /// The UID bases of the recorded PVCs among `claims`, with the claims holding each.
+    /// Claims without a record yet are skipped.
+    fn claim_uid_bases<'a>(
+        state: &ClusterState,
+        namespace: &str,
+        claims: impl Iterator<Item = &'a String>,
+    ) -> Result<BTreeMap<u64, Vec<String>>, String> {
+        let mut bases: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for claim in claims {
+            let Some(record) = Self::pvc_record(state, namespace, claim) else {
+                continue;
+            };
+            let base = pvc_uid_base(&record).ok_or_else(|| {
+                format!(
+                    "PersistentVolumeClaim {}/{} has no UID base",
+                    namespace, claim
+                )
+            })?;
+            bases.entry(base).or_default().push(claim.clone());
+        }
+        Ok(bases)
+    }
+
+    fn describe_bases(bases: &BTreeMap<u64, Vec<String>>) -> String {
+        bases
+            .iter()
+            .flat_map(|(base, claims)| claims.iter().map(move |c| format!("{} has {}", c, base)))
+            .join(", ")
+    }
+
+    /// The namespace and claims of the pods `object` creates, if it creates any.
+    fn mounted_claims(object: &SupportedResources) -> Option<(String, BTreeSet<String>)> {
+        let (ns, spec): (String, Option<&PodSpec>) = match object {
+            SupportedResources::Pod(p) => (metadata_name(p).namespace, p.spec.as_ref()),
+            SupportedResources::Deployment(d) => (
+                metadata_name(d).namespace,
+                d.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+            ),
+            _ => return None,
+        };
+        Some((ns, claim_names(spec?).into_iter().collect()))
+    }
+
+    /// For each claim the applied `objects` mount, the other claims mounted with it by
+    /// the same pod, keyed by namespace and claim.
+    fn claim_siblings(
+        objects: &[SupportedResources],
+    ) -> BTreeMap<(String, String), BTreeSet<String>> {
+        let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (ns, claims) in objects.iter().filter_map(Self::mounted_claims) {
+            for c in &claims {
+                out.entry((ns.clone(), c.clone()))
+                    .or_default()
+                    .extend(claims.iter().filter(|o| *o != c).cloned());
+            }
+        }
+        out
+    }
+
+    /// Every UID base a PVC record on any node holds, so a new PVC never shares one
+    /// unless a pod mounts it with PVCs that hold that base.
+    /// Every PVC record on every node, so a PVC recorded on some nodes only still counts.
+    fn pvc_records(state: &ClusterState) -> Vec<PersistentVolumeClaim> {
+        state
+            .nodes
+            .iter()
+            .filter_map(|n| n.system_info())
+            .flat_map(|si| si.resources.iter())
+            .filter(|r| r.resource_type == ResourceType::PersistentVolumeClaim)
+            .filter_map(|r| r.manifest.clone())
+            .filter_map(|m| serde_yaml::from_value::<PersistentVolumeClaim>(m).ok())
+            .collect()
+    }
+
+    /// The owner of UID block `base`: the owner a record holding it names, else (records
+    /// older than owners) the first claim holding it, else `fallback`.
+    fn block_owner(records: &[PersistentVolumeClaim], base: u64, fallback: &str) -> String {
+        let holders = records.iter().filter(|r| pvc_uid_base(r) == Some(base));
+        holders
+            .clone()
+            .find_map(|r| pvc_uid_owner(r).map(str::to_string))
+            .or_else(|| holders.map(claim_key).min())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// Implicit PVCs for the claims `object`'s pods mount that have no PVC in the cluster
+    /// state. PVCs applied in the same set are scheduled first, so they're in the state
+    /// by now (design D5).
+    fn implicit_pvcs(
+        state: &ClusterState,
+        object: &SupportedResources,
+    ) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+        let Some((ns, claims)) = Self::mounted_claims(object) else {
+            return Ok(vec![]);
+        };
+        let mut out = vec![];
+        for claim in claims {
+            if Self::pvc_record(state, &ns, &claim).is_some() {
+                continue;
+            }
+            let pvc = PersistentVolumeClaim {
+                metadata: ObjectMeta {
+                    name: Some(claim.clone()),
+                    namespace: Some(ns.clone()),
+                    labels: Some(BTreeMap::from([(
+                        IMPLICIT_LABEL.to_string(),
+                        "true".to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                spec: Some(PersistentVolumeClaimSpec {
+                    access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+                    ..Default::default()
+                }),
+                status: None,
+            };
+            let pvc = SupportedResources::PersistentVolumeClaim(pvc).fixup()?;
+            crate::validation::validate_resource_names(&pvc).map_err(|e| {
+                anyhow!("claim {:?} can't be a PersistentVolumeClaim: {}", claim, e)
+            })?;
+            out.push(pvc);
+        }
+        Ok(out)
+    }
+
+    /// Points each `claimName` of `pod` at its PVC's podman volume, `ordinal`'s own for a
+    /// Deployment replica, and labels the pod with the PVCs it mounts and their UID base
+    /// (design D1, D5). Every claim must have a PVC record by now.
+    fn bind_claims(
+        state: &ClusterState,
+        pod: &mut Pod,
+        ordinal: Option<u32>,
+    ) -> Result<(), Box<dyn Error>> {
+        let ns = pod
+            .metadata
+            .namespace
+            .clone()
+            .unwrap_or_else(|| metadata_name(pod).namespace);
+        let Some(spec) = pod.spec.as_mut() else {
+            return Ok(());
+        };
+        let mut bases: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for c in spec
+            .volumes
+            .iter_mut()
+            .flatten()
+            .filter_map(|v| v.persistent_volume_claim.as_mut())
+        {
+            let claim = c.claim_name.clone();
+            let record = Self::pvc_record(state, &ns, &claim)
+                .ok_or_else(|| anyhow!("PersistentVolumeClaim {}/{} not found", ns, claim))?;
+            let base = pvc_uid_base(&record)
+                .ok_or_else(|| anyhow!("PersistentVolumeClaim {}/{} has no UID base", ns, claim))?;
+            bases.entry(base).or_default().push(claim.clone());
+            c.claim_name = volume_name(&ns, &claim, ordinal);
+        }
+        if bases.is_empty() {
+            return Ok(());
+        }
+        if bases.len() > 1 {
+            return Err(anyhow!(
+                "pod {} mounts PersistentVolumeClaims with different UID bases ({}); a pod runs in one UID range, so it can mount only PVCs that share one",
+                metadata_name(pod),
+                Self::describe_bases(&bases)
+            )
+            .into());
+        }
+        let (base, claims) = bases.into_iter().next().unwrap();
+        let labels = pod.metadata.labels.get_or_insert_with(Default::default);
+        labels.insert(UID_BASE_LABEL.to_string(), base.to_string());
+        for claim in claims {
+            labels.insert(pvc_label(&claim), "true".to_string());
+        }
+        Ok(())
+    }
+
+    /// Where a pod that mounts PVCs must run: `Ok(None)` if none of them has a home node
+    /// yet, the home node if it can take the pod, or an error naming the PVC and node
+    /// (design D4).
+    fn pvc_home(state: &ClusterState, pod: &Pod) -> Result<Option<NodeState>, String> {
+        let ns = metadata_name(pod).namespace;
+        let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for claim in pod_claims(pod) {
+            if let Some(home) = Self::pvc_record(state, &ns, &claim)
+                .as_ref()
+                .and_then(pvc_home_node)
+            {
+                homes.entry(home.to_string()).or_default().push(claim);
+            }
+        }
+        if homes.len() > 1 {
+            return Err(format!(
+                "can't place pod {}: its PersistentVolumeClaims live on different nodes ({})",
+                metadata_name(pod),
+                homes
+                    .iter()
+                    .map(|(node, claims)| format!("{} on {}", claims.join(", "), node))
+                    .join("; ")
+            ));
+        }
+        let Some((home, claims)) = homes.into_iter().next() else {
+            return Ok(None);
+        };
+        let why = |problem: &str| {
+            format!(
+                "can't place pod {}: its PersistentVolumeClaim {}/{} lives on node {}, which {}",
+                metadata_name(pod),
+                ns,
+                claims.join(", "),
+                home,
+                problem
+            )
+        };
+        match state.nodes.iter().find(|n| n.node_name == home) {
+            None => Err(why("is not in the cluster")),
+            Some(n) if n.host_info.is_none() => Err(why("is unreachable")),
+            // a refresh also marks a cordoned node unhealthy, so this comes first
+            Some(n) if n.system_info().is_some_and(|si| si.cordoned) => Err(why("is cordoned")),
+            Some(n) if !n.schedulable() => Err(why("is not healthy")),
+            Some(n) => Ok(Some(n.clone())),
         }
     }
 
@@ -1018,12 +1514,24 @@ impl DefaultScheduler {
 
         for (_name, ops) in plan.actions {
             for mut op in ops {
+                if let Some(err) = &op.error {
+                    println!(
+                        "{} {} {}: {}",
+                        CROSS_EMOJI,
+                        op.resource,
+                        op.resource.name(),
+                        err
+                    );
+                    result.push(op.clone());
+                    continue;
+                }
                 match op.operation {
                     OpType::Delete => {
                         let node = op.node.clone().ok_or("Node not found")?;
                         let node_name = node.node_name;
                         if dry_run {
                             let _ = state.reconcile_object_deletion(&op.resource, &node_name)?;
+                            result.push(op.clone());
                             if !op.silent {
                                 println!(
                                     "{} {} {} deleted on node {} ",
@@ -1079,8 +1587,30 @@ impl DefaultScheduler {
                             // anything else and things with node selectors go here
                             None => {
                                 match op.resource {
+                                    // An earlier operation of this apply (another replica)
+                                    // may have given the pod's PVC a home node.
                                     SupportedResources::Pod(ref pod) => {
-                                        self.pod_scheduler.choose_node(&state.nodes, pod)
+                                        match Self::pvc_home(state, pod) {
+                                            Ok(Some(home)) => NodeSelection {
+                                                selected: Some(home),
+                                                rejected: vec![],
+                                            },
+                                            Ok(None) => {
+                                                self.pod_scheduler.choose_node(&state.nodes, pod)
+                                            }
+                                            Err(e) => {
+                                                println!(
+                                                    "{} {} {}: {}",
+                                                    CROSS_EMOJI,
+                                                    op.resource,
+                                                    op.resource.name(),
+                                                    e
+                                                );
+                                                op.error = Some(e);
+                                                result.push(op.clone());
+                                                continue;
+                                            }
+                                        }
                                     }
                                     SupportedResources::CronJob(ref cron) => {
                                         // What we currently care about is what the pod spec is
@@ -1139,10 +1669,12 @@ impl DefaultScheduler {
                             .into());
                         };
 
-                        let node_name = selected.node_name;
+                        let node_name = selected.node_name.clone();
+                        op.node = Some(selected);
 
                         if dry_run {
                             let _ = state.reconcile_object_creation(&op.resource, &node_name)?;
+                            result.push(op.clone());
                             if !op.silent {
                                 println!(
                                     "{} {} {} {} on node {}",
@@ -1151,6 +1683,14 @@ impl DefaultScheduler {
                                     &op.resource.name(),
                                     op.operation.applied(),
                                     node_name
+                                );
+                            }
+                            if let SupportedResources::Pod(ref pod) = op.resource {
+                                result.extend(
+                                    Self::record_home_node(
+                                        conns, admin, state, pod, &node_name, true,
+                                    )
+                                    .await?,
                                 );
                             }
                             continue;
@@ -1188,6 +1728,14 @@ impl DefaultScheduler {
                                     );
                                 }
                                 result.push(op.clone());
+                                if let SupportedResources::Pod(ref pod) = op.resource {
+                                    result.extend(
+                                        Self::record_home_node(
+                                            conns, admin, state, pod, &node_name, false,
+                                        )
+                                        .await?,
+                                    );
+                                }
                             }
                             Err(err) => {
                                 op.error = Some(err.to_string());
@@ -1235,19 +1783,150 @@ impl DefaultScheduler {
         Ok(result)
     }
 
+    /// Gives every PVC `pod` mounts that has no home node yet `node_name` as its home,
+    /// on every reachable node (design D4). Returns the record updates that failed.
+    async fn record_home_node(
+        conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
+        state: &mut ClusterState,
+        pod: &Pod,
+        node_name: &str,
+        dry_run: bool,
+    ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
+        let ns = metadata_name(pod).namespace;
+        let mut failed = vec![];
+        for claim in pod_claims(pod) {
+            let Some(mut record) = Self::pvc_record(state, &ns, &claim) else {
+                continue;
+            };
+            if pvc_home_node(&record).is_some() {
+                continue;
+            }
+            set_annotation(&mut record, HOME_NODE_ANNOTATION, node_name.to_string());
+            record.metadata.generation = Some(record.metadata.generation.unwrap_or_default() + 1);
+            hash_k8s_resource(&mut record);
+            let resource = SupportedResources::PersistentVolumeClaim(record);
+            let manifest =
+                serde_yaml::to_string(&resource).context("failed to serialize object")?;
+            let nodes: Vec<String> = state
+                .nodes
+                .iter()
+                .filter(|n| n.host_info.is_some())
+                .map(|n| n.node_name.clone())
+                .collect();
+            for node in nodes {
+                let applied = match (dry_run, conns.find(&node)) {
+                    (true, _) => Ok(()),
+                    (false, Some(client)) => {
+                        apply_on_node(client.as_ref(), admin, &resource, &manifest)
+                            .await
+                            .map(|_| ())
+                    }
+                    (false, None) => Err(anyhow!("no client for node {}", node).into()),
+                };
+                match applied {
+                    Ok(()) => {
+                        state.reconcile_object_creation(&resource, &node)?;
+                    }
+                    Err(e) => {
+                        let err = format!("failed to record home node {}: {}", node_name, e);
+                        println!(
+                            "{} PersistentVolumeClaim {}/{} on node {}: {}",
+                            CROSS_EMOJI, ns, claim, node, err
+                        );
+                        let node_state = state.nodes.iter().find(|n| n.node_name == node);
+                        let mut op =
+                            ScheduledOperation::new(OpType::Clobber, resource.clone()).error(err);
+                        op.node = node_state.cloned();
+                        failed.push(op);
+                    }
+                }
+            }
+            println!(
+                "{} PersistentVolumeClaim {}/{} lives on node {}",
+                OpType::Info.symbol(),
+                ns,
+                claim,
+                node_name
+            );
+        }
+        Ok(failed)
+    }
+
+    /// Applies `records` as they are, without planning, to node `node_name`: copies PVC
+    /// records and StorageClasses to a node joining the cluster.
+    pub(crate) async fn copy_records(
+        &self,
+        conns: &NodeClients,
+        cluster_name: &str,
+        node_name: &str,
+        records: &[SupportedResources],
+    ) -> Result<(), Box<dyn Error>> {
+        let client = conns
+            .find(node_name)
+            .ok_or_else(|| anyhow!("no client for node {}", node_name))?;
+        let admin = self.admin.cluster(cluster_name);
+        for record in records {
+            let manifest = serde_yaml::to_string(record).context("failed to serialize object")?;
+            apply_on_node(client.as_ref(), admin, record, &manifest)
+                .await
+                .map_err(|e| {
+                    anyhow!("{} {} on node {}: {}", record, record.name(), node_name, e)
+                })?;
+        }
+        Ok(())
+    }
+
     async fn schedule_one(
         &self,
         conns: &NodeClients,
         state: &mut ClusterState,
         object: SupportedResources,
+        siblings: &BTreeMap<(String, String), BTreeSet<String>>,
         dry_run: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
-        let plan = Self::plan(state, &object)?;
+        let mut result = vec![];
+        let none = BTreeSet::new();
+        let siblings_of = |ns: &str, claim: &str| {
+            siblings
+                .get(&(ns.to_string(), claim.to_string()))
+                .unwrap_or(&none)
+        };
+        // existing PVCs a pod mounts must already share a UID base: new ones can't fix that
+        if let Some((ns, claims)) = Self::mounted_claims(&object) {
+            let bases = Self::claim_uid_bases(state, &ns, claims.iter()).map_err(|e| anyhow!(e))?;
+            if bases.len() > 1 {
+                return Err(anyhow!(
+                    "{} {} mounts PersistentVolumeClaims with different UID bases ({}); a pod runs in one UID range, so it can mount only PVCs that share one",
+                    object,
+                    object.name(),
+                    Self::describe_bases(&bases)
+                )
+                .into());
+            }
+        }
+        for pvc in Self::implicit_pvcs(state, &object)? {
+            let SupportedResources::PersistentVolumeClaim(p) = &pvc else {
+                unreachable!()
+            };
+            let name = metadata_name(p);
+            let plan = Self::plan_pvc(state, p, siblings_of(&name.namespace, &name.name))?;
+            result.extend(self.apply(plan, conns, state, dry_run).await?);
+        }
+
+        let plan = match &object {
+            SupportedResources::PersistentVolumeClaim(p) => {
+                let name = metadata_name(p);
+                Self::plan_pvc(state, p, siblings_of(&name.namespace, &name.name))?
+            }
+            _ => Self::plan(state, &object)?,
+        };
         if plan.actions.is_empty() {
             return Err(anyhow!("failed to schedule resources, no planned actions").into());
         }
 
-        self.apply(plan, conns, state, dry_run).await
+        result.extend(self.apply(plan, conns, state, dry_run).await?);
+        Ok(result)
     }
 }
 
@@ -1261,9 +1940,17 @@ impl Scheduler for DefaultScheduler {
         dry_run: bool,
     ) -> Result<ScheduleResult, Box<dyn Error>> {
         let mut results = ScheduleResult { placements: vec![] };
+        // classes before the PVCs that use them, and PVCs before the pods that mount
+        // them, so a PVC in the applied set is never mistaken for an implicit claim
+        let siblings = Self::claim_siblings(&objects);
+        let objects = objects.into_iter().sorted_by_key(|o| match o {
+            SupportedResources::StorageClass(_) => 0,
+            SupportedResources::PersistentVolumeClaim(_) => 1,
+            _ => 2,
+        });
         for object in objects {
             match self
-                .schedule_one(conns, state, object.clone(), dry_run)
+                .schedule_one(conns, state, object.clone(), &siblings, dry_run)
                 .await
             {
                 Ok(placements) => {
@@ -1295,6 +1982,7 @@ impl Scheduler for DefaultScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::state::NodeStatus;
     use crate::test_helpers;
     use crate::test_helpers::objects::WithPod;
     use k8s_openapi::api::apps::v1::{DeploymentSpec, DeploymentStrategy};
@@ -1335,6 +2023,7 @@ mod tests {
         let other = Policy::defaults_only("/etc/skate/policy.yaml");
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![
                 test_helpers::objects::node_state("node-1"),
                 test_helpers::objects::node_state("node-2"),
@@ -1370,6 +2059,7 @@ mod tests {
         let policy = Policy::defaults_only("/etc/skate/policy.yaml");
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         for r in fixed_up(include_str!("../hack/test-deployment.yaml")) {
@@ -1419,6 +2109,7 @@ volumes:
         let policy = Policy::defaults_only("/etc/skate/policy.yaml");
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         let yaml = format!(
@@ -1448,6 +2139,7 @@ volumes:
         let policy = Policy::defaults_only("/etc/skate/policy.yaml");
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         let yaml = format!(
@@ -1490,6 +2182,7 @@ volumes:
         let redacted = crate::skatelet::system::redact_secret_values(secret, false);
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![],
         };
         let err = DefaultScheduler::plan_secret(&state, &redacted).unwrap_err();
@@ -1538,6 +2231,7 @@ volumes:
         };
         let state = ClusterState {
             cluster_name: "test".into(),
+            pinned_region: None,
             nodes: vec![node],
         };
 
@@ -1570,6 +2264,7 @@ volumes:
 
         let state = ClusterState {
             cluster_name: "test".to_string(),
+            pinned_region: None,
             nodes: vec![node1, node2],
         };
 
@@ -1711,6 +2406,7 @@ volumes:
 
         let state = ClusterState {
             cluster_name: "test".to_string(),
+            pinned_region: None,
             nodes: vec![nodes[0].clone(), nodes[1].clone()],
         };
 
@@ -1777,6 +2473,7 @@ volumes:
 
         let state = ClusterState {
             cluster_name: "test".to_string(),
+            pinned_region: None,
             nodes: vec![nodes[0].clone(), nodes[1].clone()],
         };
 
@@ -1886,6 +2583,7 @@ volumes:
         };
         let mut state = ClusterState {
             cluster_name: "c".to_string(),
+            pinned_region: None,
             nodes: vec![
                 test_helpers::objects::node_state("node-1"),
                 test_helpers::objects::node_state("node-2"),
@@ -1917,6 +2615,764 @@ volumes:
             assert!(stdin.contains("kind: ClusterIssuer"));
             assert!(calls.iter().all(|c| !c.command.contains("pw\n")));
         }
+    }
+
+    // --- persistent volumes (openspec add-local-storage-class) ---------------------
+
+    const BASE: u64 = 102_400_000;
+
+    fn pvc_state(nodes: &[&str]) -> ClusterState {
+        ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: Some(crate::storage::PinnedRegion {
+                base: BASE,
+                size: 4 * crate::storage::UID_BLOCK,
+            }),
+            nodes: nodes
+                .iter()
+                .map(|n| {
+                    let mut node = test_helpers::objects::node_state(n);
+                    // so pods created by a dry run are seen by the next plan
+                    node.host_info
+                        .as_mut()
+                        .unwrap()
+                        .system_info
+                        .as_mut()
+                        .unwrap()
+                        .pods = Some(vec![]);
+                    node
+                })
+                .collect(),
+        }
+    }
+
+    /// Cordons `node` as a refresh would report it: flagged, and so unhealthy.
+    fn cordon(state: &mut ClusterState, node: &str) {
+        let n = state
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_name == node)
+            .unwrap();
+        n.status = NodeStatus::Unhealthy;
+        n.message = Some("Node is cordoned".into());
+        n.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .cordoned = true;
+    }
+
+    /// A PVC record as nodes report it.
+    fn pvc_record_item(
+        name: &str,
+        ns: &str,
+        base: u64,
+        home: Option<&str>,
+    ) -> crate::object_list_item::ObjectListItem {
+        owned_record_item(name, ns, base, home, None)
+    }
+
+    fn owned_record_item(
+        name: &str,
+        ns: &str,
+        base: u64,
+        home: Option<&str>,
+        owner: Option<&str>,
+    ) -> crate::object_list_item::ObjectListItem {
+        let mut r = fixed_up(&format!(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {{name: {name}, namespace: {ns}}}\nspec: {{storageClassName: skate-local}}\n"
+        ))
+        .remove(0);
+        let SupportedResources::PersistentVolumeClaim(p) = &mut r else {
+            unreachable!()
+        };
+        set_annotation(p, UID_BASE_ANNOTATION, base.to_string());
+        if let Some(h) = home {
+            set_annotation(p, HOME_NODE_ANNOTATION, h.to_string());
+        }
+        if let Some(o) = owner {
+            set_annotation(p, UID_OWNER_ANNOTATION, o.to_string());
+        }
+        p.metadata.generation = Some(1);
+        hash_k8s_resource(p);
+        crate::object_list_item::ObjectListItem::try_from(&r).unwrap()
+    }
+
+    fn with_record(
+        state: &mut ClusterState,
+        node: &str,
+        item: crate::object_list_item::ObjectListItem,
+    ) {
+        let n = state
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_name == node)
+            .unwrap();
+        n.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push(item);
+    }
+
+    fn records(state: &ClusterState, node: &str) -> Vec<PersistentVolumeClaim> {
+        state
+            .nodes
+            .iter()
+            .find(|n| n.node_name == node)
+            .unwrap()
+            .system_info()
+            .unwrap()
+            .resources
+            .iter()
+            .filter(|r| r.resource_type == ResourceType::PersistentVolumeClaim)
+            .map(|r| serde_yaml::from_value(r.manifest.clone().unwrap()).unwrap())
+            .collect()
+    }
+
+    fn dry_run_scheduler() -> DefaultScheduler {
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        DefaultScheduler::with_admin_session(Arc::new(session))
+    }
+
+    /// Pods a dry run created are `Created`; a node would report them running.
+    fn mark_running(state: &mut ClusterState) {
+        for n in state.nodes.iter_mut() {
+            for p in n
+                .host_info
+                .as_mut()
+                .and_then(|h| h.system_info.as_mut())
+                .and_then(|s| s.pods.as_mut())
+                .into_iter()
+                .flatten()
+            {
+                p.status = PodmanPodStatus::Running;
+            }
+        }
+    }
+
+    async fn dry_apply(state: &mut ClusterState, yaml: &str) -> ScheduleResult {
+        let conns = NodeClients { clients: vec![] };
+        dry_run_scheduler()
+            .schedule(&conns, state, fixed_up(yaml), true)
+            .await
+            .unwrap()
+    }
+
+    fn created_pods(result: &ScheduleResult) -> Vec<(Pod, String)> {
+        result
+            .placements
+            .iter()
+            .filter(|op| op.error.is_none())
+            .filter_map(|op| match (&op.resource, &op.node) {
+                (SupportedResources::Pod(p), Some(n)) if op.operation == OpType::Create => {
+                    Some((p.clone(), n.node_name.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    const PVC_DB_DATA: &str = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: {requests: {storage: 1Gi}}\n";
+
+    fn pod_yaml(name: &str, image: &str, claims: &[&str]) -> String {
+        let volumes: String = claims
+            .iter()
+            .map(|c| format!("  - {{name: {c}, persistentVolumeClaim: {{claimName: {c}}}}}\n"))
+            .collect();
+        format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: {name}, namespace: web}}\nspec:\n  containers:\n  - {{name: app, image: {image}}}\n  volumes:\n{volumes}"
+        )
+    }
+
+    fn deployment_yaml(replicas: u32, claim: &str) -> String {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: db, namespace: web}}\nspec:\n  replicas: {replicas}\n  selector: {{}}\n  template:\n    spec:\n      containers:\n      - {{name: app, image: busybox}}\n      volumes:\n      - {{name: data, persistentVolumeClaim: {{claimName: {claim}}}}}\n"
+        )
+    }
+
+    fn claim_names_of(pod: &Pod) -> Vec<String> {
+        crate::storage::claim_names(pod.spec.as_ref().unwrap())
+    }
+
+    #[test]
+    fn pvc_is_recorded_on_every_node_and_unchanged_when_reapplied() {
+        let mut state = pvc_state(&["node-1", "node-2", "node-3"]);
+        // a cordoned node still holds records; an unreachable one is skipped
+        cordon(&mut state, "node-2");
+        state.nodes[2].host_info = None;
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+
+        let plan = DefaultScheduler::plan_pvc(&state, &pvc, &BTreeSet::new()).unwrap();
+        let ops = plan.actions.values().next().unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().all(|o| o.operation == OpType::Create));
+        let nodes: Vec<_> = ops
+            .iter()
+            .map(|o| o.node.clone().unwrap().node_name)
+            .collect();
+        assert_eq!(nodes, ["node-1", "node-2"]);
+        let SupportedResources::PersistentVolumeClaim(record) = &ops[0].resource else {
+            unreachable!()
+        };
+        assert_eq!(pvc_class(record), Some(SKATE_LOCAL_CLASS));
+        assert_eq!(pvc_uid_base(record), Some(BASE));
+        assert_eq!(pvc_home_node(record), None);
+        assert_eq!(crate::storage::pvc_size(record).as_deref(), Some("1Gi"));
+
+        for op in ops {
+            state
+                .reconcile_object_creation(&op.resource, &op.node.as_ref().unwrap().node_name)
+                .unwrap();
+        }
+        let again = DefaultScheduler::plan_pvc(&state, &pvc, &BTreeSet::new()).unwrap();
+        let ops = again.actions.values().next().unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(
+            ops.iter().all(|o| o.operation == OpType::Unchanged),
+            "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn reapplied_pvc_keeps_its_home_node_and_uid_base() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        for n in ["node-1", "node-2"] {
+            with_record(
+                &mut state,
+                n,
+                pvc_record_item("db-data", "web", BASE + 1024, Some("node-2")),
+            );
+        }
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+        let plan = DefaultScheduler::plan_pvc(&state, &pvc, &BTreeSet::new()).unwrap();
+        for op in plan.actions.values().next().unwrap() {
+            let SupportedResources::PersistentVolumeClaim(r) = &op.resource else {
+                unreachable!()
+            };
+            assert_eq!(pvc_uid_base(r), Some(BASE + 1024));
+            assert_eq!(pvc_home_node(r), Some("node-2"));
+        }
+        // its class can't change
+        let mut fast = pvc.clone();
+        fast.spec.as_mut().unwrap().storage_class_name = Some("fast".into());
+        let err = DefaultScheduler::plan_pvc(&state, &fast, &BTreeSet::new()).unwrap_err();
+        assert!(err.to_string().contains("can't change"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pvc_uses_a_default_storage_class_applied_with_it() {
+        let mut state = pvc_state(&["node-1"]);
+        // the PVC comes first in the file; classes are scheduled first anyway
+        let yaml = format!(
+            "{PVC_DB_DATA}---\napiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: fast\n  annotations: {{storageclass.kubernetes.io/is-default-class: \"true\"}}\nprovisioner: skate.io/local\n"
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let r = &records(&state, "node-1")[0];
+        assert_eq!(pvc_class(r), Some("fast"));
+    }
+
+    #[test]
+    fn uid_base_skips_bases_recorded_on_any_node() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            pvc_record_item("a", "web", BASE, None),
+        );
+        // only node-2 still reports PVC b (eg node-1 missed its update)
+        with_record(
+            &mut state,
+            "node-2",
+            pvc_record_item("b", "blog", BASE + 1024, None),
+        );
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+        let plan = DefaultScheduler::plan_pvc(&state, &pvc, &BTreeSet::new()).unwrap();
+        let SupportedResources::PersistentVolumeClaim(r) =
+            &plan.actions.values().next().unwrap()[0].resource
+        else {
+            unreachable!()
+        };
+        assert_eq!(pvc_uid_base(r), Some(BASE + 2048));
+
+        // the region holds 4 blocks
+        with_record(
+            &mut state,
+            "node-1",
+            pvc_record_item("c", "web", BASE + 2048, None),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            pvc_record_item("d", "web", BASE + 3072, None),
+        );
+        let err = DefaultScheduler::plan_pvc(&state, &pvc, &BTreeSet::new()).unwrap_err();
+        assert!(err.to_string().contains("no free UID block"), "{err}");
+
+        // a cluster without a region can't take PVCs
+        let mut no_region = pvc_state(&["node-1"]);
+        no_region.pinned_region = None;
+        let err = DefaultScheduler::plan_pvc(&no_region, &pvc, &BTreeSet::new()).unwrap_err();
+        assert!(err.to_string().contains("skate upgrade node"), "{err}");
+    }
+
+    #[test]
+    fn a_pvc_that_lost_a_uid_base_race_takes_a_fresh_block() {
+        fn planned(
+            state: &ClusterState,
+            pvc: &PersistentVolumeClaim,
+        ) -> Result<PersistentVolumeClaim, String> {
+            let plan = DefaultScheduler::plan_pvc(state, pvc, &BTreeSet::new())
+                .map_err(|e| e.to_string())?;
+            let SupportedResources::PersistentVolumeClaim(r) =
+                &plan.actions.values().next().unwrap()[0].resource
+            else {
+                unreachable!()
+            };
+            Ok(r.clone())
+        }
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+        // a new PVC owns the block it takes
+        let state = pvc_state(&["node-1", "node-2"]);
+        let r = planned(&state, &pvc).unwrap();
+        assert_eq!(pvc_uid_base(&r), Some(BASE));
+        assert_eq!(pvc_uid_owner(&r), Some("web/db-data"));
+
+        // a concurrent apply of blog/b took the same block: db-data got onto node-1
+        // before node-2 refused it, and b onto node-2
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, None, Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, None, Some("blog/b")),
+        );
+        let r = planned(&state, &pvc).unwrap();
+        assert_eq!(pvc_uid_base(&r), Some(BASE + 1024));
+        assert_eq!(pvc_uid_owner(&r), Some("web/db-data"));
+
+        // if both have volumes, nothing can be fixed automatically
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, Some("node-1"), Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, Some("node-2"), Some("blog/b")),
+        );
+        let err = planned(&state, &pvc).unwrap_err();
+        assert!(err.contains("recreate one"), "{err}");
+
+        // a PVC in use keeps its block over the unused loser's record
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, Some("node-1"), Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, None, Some("blog/b")),
+        );
+        assert_eq!(pvc_uid_base(&planned(&state, &pvc).unwrap()), Some(BASE));
+    }
+
+    #[tokio::test]
+    async fn deployment_with_an_inline_claim_gets_an_implicit_pvc() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let result = dry_apply(&mut state, &deployment_yaml(1, "data")).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        for node in ["node-1", "node-2"] {
+            let recs = records(&state, node);
+            assert_eq!(recs.len(), 1, "{node}");
+            let r = &recs[0];
+            assert_eq!(r.metadata.name.as_deref(), Some("data"));
+            assert_eq!(r.metadata.namespace.as_deref(), Some("web"));
+            assert!(crate::storage::pvc_implicit(r));
+            assert_eq!(pvc_class(r), Some(SKATE_LOCAL_CLASS));
+            assert_eq!(pvc_uid_base(r), Some(BASE));
+        }
+        // re-applying creates no second implicit PVC
+        let again = dry_apply(&mut state, &deployment_yaml(1, "data")).await;
+        assert!(
+            !again
+                .placements
+                .iter()
+                .any(|o| matches!(o.resource, SupportedResources::PersistentVolumeClaim(_))),
+            "{:?}",
+            again.placements
+        );
+    }
+
+    #[tokio::test]
+    async fn claims_are_rewritten_to_namespaced_volumes() {
+        let mut state = pvc_state(&["node-1"]);
+        let result = dry_apply(&mut state, &pod_yaml("app", "busybox", &["data"])).await;
+        let pods = created_pods(&result);
+        assert_eq!(pods.len(), 1);
+        let pod = &pods[0].0;
+        assert_eq!(claim_names_of(pod), ["skate-web_data"]);
+        let labels = pod.metadata.labels.clone().unwrap();
+        assert_eq!(labels[UID_BASE_LABEL], BASE.to_string());
+        assert_eq!(labels["pvc.skate.io/data"], "true");
+
+        let mut state = pvc_state(&["node-1"]);
+        let result = dry_apply(&mut state, &deployment_yaml(2, "data")).await;
+        let mut claims: Vec<_> = created_pods(&result)
+            .iter()
+            .flat_map(|(p, _)| claim_names_of(p))
+            .collect();
+        claims.sort();
+        assert_eq!(claims, ["skate-web_data_0", "skate-web_data_1"]);
+        // and the pods are admitted on the node
+        let policy = crate::admission::Policy::defaults_only("/etc/skate/policy.yaml");
+        for (p, _) in created_pods(&result) {
+            crate::admission::admit_resource(&policy, &SupportedResources::Pod(p)).unwrap();
+        }
+    }
+
+    fn uid_base_of(state: &ClusterState, claim: &str) -> u64 {
+        pvc_uid_base(&DefaultScheduler::pvc_record(state, "web", claim).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_pvcs_mounted_by_one_pod_share_a_uid_base() {
+        let mut state = pvc_state(&["node-1"]);
+        let result = dry_apply(&mut state, &pod_yaml("app", "busybox", &["a", "b"])).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert_eq!(uid_base_of(&state, "a"), BASE);
+        assert_eq!(uid_base_of(&state, "b"), BASE);
+        let pods = created_pods(&result);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(
+            pods[0].0.metadata.labels.as_ref().unwrap()[UID_BASE_LABEL],
+            BASE.to_string()
+        );
+        // a PVC no pod mounts with them still gets its own block
+        dry_apply(&mut state, &pod_yaml("other", "busybox", &["c"])).await;
+        assert_eq!(uid_base_of(&state, "c"), BASE + crate::storage::UID_BLOCK);
+    }
+
+    #[tokio::test]
+    async fn new_pvc_takes_the_uid_base_of_an_existing_pvc_in_the_same_pod() {
+        let mut state = pvc_state(&["node-1"]);
+        let b2 = BASE + 2 * crate::storage::UID_BLOCK;
+        with_record(&mut state, "node-1", pvc_record_item("a", "web", b2, None));
+        // explicit PVC applied with the pod: planned before the pod, it still takes a's base
+        let yaml = format!(
+            "{}---\n{}",
+            PVC_DB_DATA,
+            pod_yaml("app", "busybox", &["a", "db-data"])
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert_eq!(uid_base_of(&state, "db-data"), b2);
+        // and an implicit one does too
+        let result = dry_apply(&mut state, &pod_yaml("app2", "busybox", &["a", "logs"])).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert_eq!(uid_base_of(&state, "logs"), b2);
+    }
+
+    #[tokio::test]
+    async fn pod_mounting_existing_pvcs_with_different_uid_bases_is_refused() {
+        let mut state = pvc_state(&["node-1"]);
+        let b1 = BASE + crate::storage::UID_BLOCK;
+        with_record(
+            &mut state,
+            "node-1",
+            pvc_record_item("a", "web", BASE, None),
+        );
+        with_record(&mut state, "node-1", pvc_record_item("b", "web", b1, None));
+        let result = dry_apply(&mut state, &pod_yaml("app", "busybox", &["a", "b", "c"])).await;
+        let failures = result.failures();
+        assert_eq!(failures.len(), 1, "{:?}", result.placements);
+        let err = failures[0].error.clone().unwrap();
+        assert!(err.contains("different UID bases"), "{err}");
+        assert!(err.contains(&format!("a has {BASE}")), "{err}");
+        assert!(err.contains(&format!("b has {b1}")), "{err}");
+        assert!(created_pods(&result).is_empty());
+        // and the new claim got no PVC
+        assert!(DefaultScheduler::pvc_record(&state, "web", "c").is_none());
+    }
+
+    #[test]
+    fn new_pvc_mounted_with_pvcs_of_different_uid_bases_is_refused() {
+        let mut state = pvc_state(&["node-1"]);
+        let b1 = BASE + crate::storage::UID_BLOCK;
+        with_record(
+            &mut state,
+            "node-1",
+            pvc_record_item("a", "web", BASE, None),
+        );
+        with_record(&mut state, "node-1", pvc_record_item("b", "web", b1, None));
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+        let siblings = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let err = DefaultScheduler::plan_pvc(&state, &pvc, &siblings)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("web/db-data"), "{err}");
+        assert!(err.contains(&format!("a has {BASE}")), "{err}");
+        assert!(err.contains(&format!("b has {b1}")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn daemonset_claims_stay_bare_volumes_without_a_pvc() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let yaml = "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n      volumes:\n      - {name: data, persistentVolumeClaim: {claimName: data}}\n";
+        let result = dry_apply(&mut state, yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert!(records(&state, "node-1").is_empty());
+        let pods = created_pods(&result);
+        assert_eq!(pods.len(), 2);
+        for (p, _) in pods {
+            assert_eq!(claim_names_of(&p), ["data"]);
+            assert!(!p.metadata.labels.unwrap().contains_key(UID_BASE_LABEL));
+        }
+    }
+
+    #[tokio::test]
+    async fn first_use_sets_the_home_node_and_later_pods_follow_it() {
+        let mut state = pvc_state(&["node-1", "node-2", "node-3"]);
+        // 3 replicas of one claim: all on the node replica 0 landed on
+        let result = dry_apply(&mut state, &deployment_yaml(3, "data")).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let pods = created_pods(&result);
+        assert_eq!(pods.len(), 3);
+        let home = pods[0].1.clone();
+        assert!(pods.iter().all(|(_, n)| *n == home), "{pods:?}");
+        for node in ["node-1", "node-2", "node-3"] {
+            let r = &records(&state, node)[0];
+            assert_eq!(pvc_home_node(r), Some(home.as_str()), "{node}");
+        }
+
+        // an edit recreates the pods on the home node
+        let edited = deployment_yaml(3, "data").replace("busybox", "alpine");
+        let ops = DefaultScheduler::plan_deployment(
+            &state,
+            match &fixed_up(&edited)[0] {
+                SupportedResources::Deployment(d) => d,
+                _ => unreachable!(),
+            },
+        )
+        .unwrap();
+        let creates: Vec<_> = ops
+            .actions
+            .values()
+            .flatten()
+            .filter(|o| {
+                o.operation == OpType::Create && matches!(o.resource, SupportedResources::Pod(_))
+            })
+            .collect();
+        assert_eq!(creates.len(), 3);
+        assert!(
+            creates
+                .iter()
+                .all(|o| o.node.as_ref().map(|n| n.node_name.as_str()) == Some(home.as_str())),
+            "{creates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_use_writes_the_home_node_to_every_node() {
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        // node-2 is cordoned, so the pod lands on node-1; node-2 still gets the record
+        cordon(&mut state, "node-2");
+        let clients = [MockNodeClient::new("node-1"), MockNodeClient::new("node-2")];
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let result = dry_run_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&pod_yaml("db", "busybox", &["data"])),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        for c in &clients {
+            let pvc_applies: Vec<_> = c
+                .calls()
+                .into_iter()
+                .filter(|(op, m)| op == "apply_resource" && m.contains("PersistentVolumeClaim"))
+                .map(|(_, m)| m)
+                .collect();
+            // the implicit PVC, then its home node
+            assert_eq!(pvc_applies.len(), 2, "{:?}", c.calls());
+            assert!(!pvc_applies[0].contains(HOME_NODE_ANNOTATION));
+            assert!(
+                pvc_applies[1].contains("skate.io/home-node: node-1"),
+                "{}",
+                pvc_applies[1]
+            );
+        }
+        let r = &records(&state, "node-2")[0];
+        assert_eq!(pvc_home_node(r), Some("node-1"));
+        assert_eq!(r.metadata.generation, Some(2));
+    }
+
+    #[tokio::test]
+    async fn edited_pod_is_recreated_on_its_home_node() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        for n in ["node-1", "node-2"] {
+            with_record(
+                &mut state,
+                n,
+                pvc_record_item("db-data", "web", BASE, Some("node-2")),
+            );
+        }
+        let first = dry_apply(&mut state, &pod_yaml("db", "busybox", &["db-data"])).await;
+        assert_eq!(created_pods(&first)[0].1, "node-2");
+        let edited = dry_apply(&mut state, &pod_yaml("db", "alpine", &["db-data"])).await;
+        assert!(edited.failures().is_empty(), "{:?}", edited.failures());
+        let pods = created_pods(&edited);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].1, "node-2");
+    }
+
+    fn home_node_error(state: &ClusterState) -> Vec<ScheduledOperation> {
+        let SupportedResources::Pod(p) =
+            fixed_up(&pod_yaml("db", "alpine", &["db-data"])).remove(0)
+        else {
+            unreachable!()
+        };
+        let mut p = p;
+        DefaultScheduler::bind_claims(state, &mut p, None).unwrap();
+        DefaultScheduler::plan_pod(state, &p).unwrap()
+    }
+
+    #[test]
+    fn cordoned_home_node_fails_the_pod_and_creates_nothing_elsewhere() {
+        let mut state = pvc_state(&["slop", "slim"]);
+        for n in ["slop", "slim"] {
+            with_record(
+                &mut state,
+                n,
+                pvc_record_item("db-data", "web", BASE, Some("slop")),
+            );
+        }
+        cordon(&mut state, "slop");
+        let ops = home_node_error(&state);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert_eq!(ops[0].operation, OpType::Info);
+        let err = ops[0].error.clone().unwrap();
+        assert_eq!(
+            err,
+            "can't place pod db.web: its PersistentVolumeClaim web/db-data lives on node slop, which is cordoned"
+        );
+    }
+
+    #[test]
+    fn unreachable_or_missing_home_node_fails_the_pod() {
+        let mut state = pvc_state(&["slop", "slim"]);
+        for n in ["slop", "slim"] {
+            with_record(
+                &mut state,
+                n,
+                pvc_record_item("db-data", "web", BASE, Some("slop")),
+            );
+        }
+        // the record survives on slim while slop is unreachable
+        state.nodes[0].host_info = None;
+        state.nodes[0].status = NodeStatus::Unknown;
+        let ops = home_node_error(&state);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        let err = ops[0].error.clone().unwrap();
+        assert!(
+            err.contains("web/db-data") && err.contains("slop") && err.contains("unreachable"),
+            "{err}"
+        );
+
+        state.nodes.remove(0);
+        let ops = home_node_error(&state);
+        let err = ops[0].error.clone().unwrap();
+        assert!(
+            err.contains("db-data") && err.contains("slop") && err.contains("not in the cluster"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_placement_is_reported_and_keeps_the_running_pod() {
+        let mut state = pvc_state(&["slop", "slim"]);
+        for n in ["slop", "slim"] {
+            with_record(
+                &mut state,
+                n,
+                pvc_record_item("db-data", "web", BASE, Some("slop")),
+            );
+        }
+        let first = dry_apply(&mut state, &pod_yaml("db", "busybox", &["db-data"])).await;
+        assert_eq!(created_pods(&first)[0].1, "slop");
+        cordon(&mut state, "slop");
+        let result = dry_apply(&mut state, &pod_yaml("db", "alpine", &["db-data"])).await;
+        assert_eq!(result.failures().len(), 1, "{:?}", result.placements);
+        assert!(result.check().is_err());
+        assert!(
+            result
+                .placements
+                .iter()
+                .all(|o| o.operation != OpType::Delete && o.operation != OpType::Create),
+            "{:?}",
+            result.placements
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_down_and_up_reuses_replica_volumes() {
+        let mut state = pvc_state(&["node-1"]);
+        let three = dry_apply(&mut state, &deployment_yaml(3, "data")).await;
+        assert_eq!(created_pods(&three).len(), 3);
+        mark_running(&mut state);
+        let two = dry_apply(&mut state, &deployment_yaml(2, "data")).await;
+        // only replica 2's pod goes; no PVC is touched
+        let deleted: Vec<_> = two
+            .placements
+            .iter()
+            .filter(|o| o.operation == OpType::Delete)
+            .map(|o| o.resource.name().name)
+            .collect();
+        assert_eq!(deleted, ["dpl-db-2"]);
+        assert!(
+            !two.placements
+                .iter()
+                .any(|o| matches!(o.resource, SupportedResources::PersistentVolumeClaim(_))),
+            "{:?}",
+            two.placements
+        );
+        let back = dry_apply(&mut state, &deployment_yaml(3, "data")).await;
+        let pods = created_pods(&back);
+        assert_eq!(pods.len(), 1);
+        assert_eq!(claim_names_of(&pods[0].0), ["skate-web_data_2"]);
     }
 
     #[test]

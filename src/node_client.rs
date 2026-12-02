@@ -1059,6 +1059,7 @@ mod tests {
             default_key: Some("/deploy".into()),
             deploy_keys: vec![],
             policy: None,
+            pinned_id_region: None,
             nodes: vec![],
         };
         let selected = Node::default().with_cluster_defaults(&cluster);
@@ -1092,6 +1093,7 @@ mod tests {
             default_key: Some("/deploy".into()),
             deploy_keys: vec![],
             policy: None,
+            pinned_id_region: None,
             nodes: vec![],
         };
         let node = Node {

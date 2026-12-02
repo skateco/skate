@@ -9,6 +9,7 @@ use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
+use crate::storage::choose_pinned_region;
 use crate::supported_resources::SupportedResources;
 use crate::upgrade::{converge_node, skatelet_binary};
 use crate::util::{RE_CIDR, RE_HOST_SEGMENT, RE_IP};
@@ -123,6 +124,26 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     if let Some(version) = info.podman_version.as_ref() {
         validate_podman_version_req(version, PODMAN_VERSION_SEMVER_REQUEST)?;
     }
+    if cluster.pinned_id_region.is_none() {
+        let (others, errors) = deps.get().cluster_connect_admin(&cluster).await;
+        if let Some(errors) = errors {
+            for e in errors.errors.iter().filter(|e| e.node_name != node.name) {
+                eprintln!("{} - {}", e.node_name, e.error)
+            }
+        }
+        let others = others.unwrap_or(NodeClients { clients: vec![] });
+        let conns: Vec<&dyn NodeClient> = std::iter::once(conn.as_ref())
+            .chain(
+                others
+                    .clients
+                    .iter()
+                    .filter(|c| c.node_name() != node.name)
+                    .map(|c| c.as_ref()),
+            )
+            .collect();
+        ensure_pinned_region(&mut cluster, &conns).await?;
+        config.replace_cluster(&cluster)?;
+    }
     let spec = NodeSpec::generate(&cluster, &node, &info.platform)?;
     // Without a deploy key the node would get an empty authorized_keys and no way to
     // reach the gateway, and later deploy connections fail with confusing auth errors.
@@ -199,6 +220,40 @@ async fn propagate_to_new_node<D: RefreshDeps>(
     .await?;
 
     propagate_static_resources(scheduler, &conns, node, &state).await?;
+    Ok(())
+}
+
+/// Chooses the cluster's pinned ID region if it has none, above every subuid and subgid
+/// entry on the nodes reachable through `conns` (design D2). Nodes that can't be read
+/// are skipped with a warning: if one of them overlaps the region, its setup refuses.
+pub(crate) async fn ensure_pinned_region(
+    cluster: &mut Cluster,
+    conns: &[&dyn NodeClient],
+) -> Result<(), Box<dyn Error>> {
+    if cluster.pinned_id_region.is_some() {
+        return Ok(());
+    }
+    let mut files = vec![];
+    for conn in conns {
+        match conn
+            .execute("cat /etc/subuid /etc/subgid 2>/dev/null; true", false)
+            .await
+        {
+            Ok(contents) => files.push(contents),
+            Err(e) => eprintln!(
+                "{} - failed to read /etc/subuid and /etc/subgid: {}",
+                conn.node_name(),
+                e
+            ),
+        }
+    }
+    let read: Vec<&str> = files.iter().map(String::as_str).collect();
+    let region = choose_pinned_region(&read);
+    println!(
+        "reserving subuid/subgid region {}:{} for PVC UID ranges",
+        region.base, region.size
+    );
+    cluster.pinned_id_region = Some(region);
     Ok(())
 }
 
@@ -295,6 +350,25 @@ async fn propagate_static_resources(
         .schedule(all_conns, &mut filtered_state, all_manifests, false)
         .await?
         .check()?;
+
+    // PVC records and StorageClasses are copied as they are: planning them against the
+    // new node alone would give each PVC a new UID base and lose its home node.
+    let records: Result<Vec<_>, _> = state
+        .catalogue(None, &[ResourceType::PersistentVolumeClaim], None, None)
+        .into_iter()
+        .chain(state.catalogue(
+            None,
+            &[ResourceType::StorageClass],
+            Some(crate::supported_resources::STORAGE_CLASS_NAMESPACE),
+            None,
+        ))
+        .map(|item| SupportedResources::try_from(item.object))
+        .collect();
+    let records = records?;
+    println!("copying {} PVC and StorageClass records", records.len());
+    scheduler
+        .copy_records(all_conns, &state.cluster_name, &node.name, &records)
+        .await?;
 
     Ok(())
 }
@@ -393,6 +467,75 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
         .await?
         .check()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod pvc_propagation_tests {
+    use super::*;
+    use crate::scheduler::DefaultScheduler;
+    use crate::test_helpers::objects::node_state;
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+
+    #[tokio::test]
+    async fn new_node_gets_pvc_records_unchanged() {
+        let v: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: db-data\n  namespace: web\n  annotations: {skate.io/uid-base: \"102401024\", skate.io/home-node: node-1}\nspec: {storageClassName: skate-local}\n",
+        )
+        .unwrap();
+        let mut r = SupportedResources::try_from(&v).unwrap().fixup().unwrap();
+        if let SupportedResources::PersistentVolumeClaim(p) = &mut r {
+            p.metadata.generation = Some(2);
+            crate::util::hash_k8s_resource(p);
+        }
+        let mut node1 = node_state("node-1");
+        node1
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push((&r).try_into().unwrap());
+        let state = ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            nodes: vec![node1, node_state("node-2")],
+        };
+        let client = MockNodeClient::new("node-2");
+        let conns = NodeClients {
+            clients: vec![Box::new(client.clone())],
+        };
+        let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
+        let scheduler = DefaultScheduler::with_admin_session(session);
+        let node = Node {
+            name: "node-2".into(),
+            ..Default::default()
+        };
+
+        propagate_static_resources(&scheduler, &conns, &node, &state)
+            .await
+            .unwrap();
+
+        let applied: Vec<_> = client
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "apply_resource")
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(applied.len(), 1, "{:?}", client.calls());
+        assert!(
+            applied[0].contains("skate.io/uid-base: '102401024'"),
+            "{}",
+            applied[0]
+        );
+        assert!(
+            applied[0].contains("skate.io/home-node: node-1"),
+            "{}",
+            applied[0]
+        );
+        assert!(applied[0].contains("generation: 2"), "{}", applied[0]);
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +646,7 @@ mod tests {
             default_key: None,
             deploy_keys: vec![],
             policy: None,
+            pinned_id_region: None,
             nodes: vec![
                 Node {
                     name: "node-1".to_string(),
@@ -654,6 +798,7 @@ pod.cluster.skate:5053 {
             default_key: None,
             deploy_keys: vec![],
             policy: None,
+            pinned_id_region: None,
             nodes: vec![Node {
                 name: "node-1".to_string(),
                 peer_host: "10.0.0.1".to_string(),

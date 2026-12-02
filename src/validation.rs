@@ -87,6 +87,8 @@ fn resource_metadata(resource: &SupportedResources) -> &ObjectMeta {
         SupportedResources::Service(r) => &r.metadata,
         SupportedResources::ClusterIssuer(r) => &r.metadata,
         SupportedResources::Namespace(r) => &r.metadata,
+        SupportedResources::PersistentVolumeClaim(r) => &r.metadata,
+        SupportedResources::StorageClass(r) => &r.metadata,
     }
 }
 

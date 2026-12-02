@@ -3,11 +3,14 @@ use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::refresh;
 use crate::refresh::Refresh;
+use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
 use crate::state::state::{ClusterState, NodeState};
+use crate::storage::{pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base};
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use k8s_openapi::api::core::v1::Node as K8sNode;
+use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 
 #[derive(Debug, Clone, Args)]
 pub struct DescribeArgs {
@@ -32,6 +35,8 @@ pub enum DescribeCommands {
     Deployment(DescribeObjectArgs),
     #[command(alias("nodes"))]
     Node(DescribeObjectArgs),
+    #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
+    Pvc(DescribeObjectArgs),
 }
 
 pub trait Describer<T> {
@@ -56,6 +61,56 @@ impl Describer<NodeState> for NodeDescriber {
     }
 }
 
+/// A PVC record and the pods that mount it.
+pub(crate) struct PvcDescription {
+    pvc: PersistentVolumeClaim,
+    pods: Vec<(String, String)>,
+}
+
+struct PvcDescriber {}
+
+impl Describer<PvcDescription> for PvcDescriber {
+    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<PvcDescription> {
+        let ns = filters.namespace.clone().unwrap_or("default".to_string());
+        let pvc = DefaultScheduler::pvc_record(state, &ns, &filters.id)?;
+        let label = pvc_label(&filters.id);
+        let pods = state
+            .filter_pods(&|p| p.namespace() == ns && p.labels.contains_key(&label))
+            .into_iter()
+            .map(|(p, n)| (p.name, n.node_name.clone()))
+            .collect();
+        Some(PvcDescription { pvc, pods })
+    }
+
+    fn print(&self, item: PvcDescription) {
+        print!("{}", describe_pvc(&item));
+    }
+}
+
+fn describe_pvc(item: &PvcDescription) -> String {
+    let pvc = &item.pvc;
+    let or_none = |v: Option<String>| v.unwrap_or_else(|| "<none>".to_string());
+    let mut out = format!(
+        "Name:        {}\nNamespace:   {}\nClass:       {}\nHome node:   {}\nUID base:    {}\nSize:        {}\nImplicit:    {}\nMounted by:",
+        pvc.metadata.name.clone().unwrap_or_default(),
+        pvc.metadata.namespace.clone().unwrap_or_default(),
+        or_none(pvc_class(pvc).map(str::to_string)),
+        or_none(pvc_home_node(pvc).map(str::to_string)),
+        or_none(pvc_uid_base(pvc).map(|b| b.to_string())),
+        or_none(pvc_size(pvc)),
+        pvc_implicit(pvc),
+    );
+    if item.pods.is_empty() {
+        out.push_str(" <none>\n");
+    } else {
+        out.push('\n');
+        for (pod, node) in &item.pods {
+            out.push_str(&format!("  {} on {}\n", pod, node));
+        }
+    }
+    out
+}
+
 pub trait DescribeDeps: With<dyn SshManager> {}
 
 pub struct Describe<D: DescribeDeps> {
@@ -69,6 +124,10 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
             DescribeCommands::Pod(_p_args) => Ok(()),
             DescribeCommands::Deployment(_d_args) => Ok(()),
             DescribeCommands::Node(n_args) => self.describe_node(global_args, n_args).await,
+            DescribeCommands::Pvc(p_args) => {
+                self.describe_object(global_args, p_args, &PvcDescriber {})
+                    .await
+            }
         }
     }
     async fn describe_node(
@@ -110,5 +169,28 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
             .into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pvc_description_shows_its_fields_and_pods() {
+        let pvc: PersistentVolumeClaim = serde_yaml::from_str(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: db-data\n  namespace: web\n  annotations: {skate.io/uid-base: \"102400000\", skate.io/home-node: slop}\nspec:\n  storageClassName: skate-local\n  resources: {requests: {storage: 1Gi}}\n",
+        )
+        .unwrap();
+        let text = describe_pvc(&PvcDescription {
+            pvc: pvc.clone(),
+            pods: vec![("db.web".into(), "slop".into())],
+        });
+        assert_eq!(
+            text,
+            "Name:        db-data\nNamespace:   web\nClass:       skate-local\nHome node:   slop\nUID base:    102400000\nSize:        1Gi\nImplicit:    false\nMounted by:\n  db.web on slop\n"
+        );
+        let text = describe_pvc(&PvcDescription { pvc, pods: vec![] });
+        assert!(text.ends_with("Mounted by: <none>\n"), "{text}");
     }
 }

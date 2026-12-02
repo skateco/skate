@@ -14,6 +14,7 @@ use crate::admission::policy::Policy;
 use crate::config::{Cluster, Node};
 use crate::oci;
 use crate::skate::{Distribution, Platform};
+use crate::storage::PinnedRegion;
 use crate::util::{ImageTagFormat, RE_CIDR, RE_IP, split_container_image};
 use crate::validation::dns1123_label;
 use anyhow::{Context, anyhow, bail};
@@ -117,6 +118,10 @@ pub struct NodeSpec {
     /// Directories under `/var/lib/skate`, relative to it.
     pub skate_dirs: Vec<String>,
     pub userns: Userns,
+    /// The cluster's pinned ID region, reserved in `/etc/subuid` and `/etc/subgid` as
+    /// `skate-pinned:<base>:<size>`. `None` in specs from before PVCs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_id_region: Option<PinnedRegion>,
     /// Units to install, enable and start, in order.
     pub units: Vec<Unit>,
     /// Units to stop and disable if present (apparmor, firewalld).
@@ -362,6 +367,7 @@ impl NodeSpec {
                 user: USERNS_USER.to_string(),
                 range_size: USERNS_RANGE_SIZE,
             },
+            pinned_id_region: cluster.pinned_id_region,
             units: vec![
                 Unit {
                     name: "podman-restart.service".to_string(),
@@ -490,6 +496,9 @@ impl NodeSpec {
         account_name("userns.user", &self.userns.user)?;
         if self.userns.range_size == 0 {
             bail!("userns.range_size must be positive");
+        }
+        if let Some(region) = &self.pinned_id_region {
+            region.validate()?;
         }
 
         for d in &self.skate_dirs {
@@ -870,6 +879,10 @@ mod tests {
             default_key: None,
             deploy_keys: vec![],
             policy: None,
+            pinned_id_region: Some(PinnedRegion {
+                base: 102_400_000,
+                size: 1_048_576,
+            }),
             nodes: vec![
                 node.clone(),
                 Node {
@@ -1039,6 +1052,14 @@ mod tests {
             ("user", Box::new(|s| s.rsyslog.user = "root;x".into())),
             ("userns", Box::new(|s| s.userns.user = "-o".into())),
             ("range", Box::new(|s| s.userns.range_size = 0)),
+            (
+                "pinned size",
+                Box::new(|s| s.pinned_id_region.as_mut().unwrap().size = 1000),
+            ),
+            (
+                "pinned u32",
+                Box::new(|s| s.pinned_id_region.as_mut().unwrap().base = u32::MAX as u64),
+            ),
             (
                 "image opt",
                 Box::new(|s| s.images.push("--privileged".into())),

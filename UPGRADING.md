@@ -1,5 +1,77 @@
 # Upgrading
 
+## v1.0.x to persistent volumes
+
+This release adds `PersistentVolumeClaim`s (see [Persistent volumes](./README.md#persistent-volumes)).
+Run `skate upgrade node` on every node first: it reserves the cluster's pinned ID region
+in `/etc/subuid` and `/etc/subgid`, and pods that mount a PVC can't start without it.
+
+### Volume data from v1.0 isn't carried over
+
+On v1.0, a pod's `claimName: data` became a podman volume named `data` on whatever node
+ran the pod. Now each claim is a PVC backed by a new, namespaced volume,
+`skate-<namespace>_<claim>` (`skate-<namespace>_<claim>_<replica>` for each Deployment
+replica, starting at `_0` even with one replica). Pods start with these new volumes
+empty. Skate doesn't copy the old data or delete the old volume, so the old volume stays
+on its node until you remove it.
+
+Claims in DaemonSets and CronJobs aren't PVCs yet. They still mount the volume named
+after the `claimName`, so they keep their data.
+
+### Restoring a volume by hand
+
+For each claim whose data you want to keep, with `web` and `data` standing for the
+namespace and claim:
+
+1. On the node that ran the v1.0 pod, export the old volume and note the host UID and GID
+   that container root had (the owner of the volume root):
+
+   ```shell
+   sudo podman volume export data --output data.tar
+   sudo stat -c '%u %g' "$(sudo podman volume inspect data --format '{{.Mountpoint}}')"
+   ```
+
+2. Apply the manifest with the new skate. The PVC gets a home node and a UID base, and
+   the pod creates its new, empty volume there:
+
+   ```shell
+   skate apply -f app.yaml
+   skate describe pvc -n web data    # note "Home node" and "UID base"
+   ```
+
+3. Delete the workload (`skate delete deployment -n web <name>`, or the pod). The volume
+   and the PVC stay.
+
+4. Copy `data.tar` to the home node and import it into the new volume (use the replica's
+   volume, such as `skate-web_data_0`, for a Deployment):
+
+   ```shell
+   sudo podman volume import skate-web_data data.tar
+   ```
+
+5. The tar keeps the old host IDs, which the new pod can't write. Shift every owner from
+   the old block to the PVC's block, with `OLD_UID`/`OLD_GID` from step 1 and `NEW` the
+   UID base from step 2:
+
+   ```shell
+   MP=$(sudo podman volume inspect skate-web_data --format '{{.Mountpoint}}')
+   sudo find "$MP" -exec sh -c '
+     ou=$1 og=$2 new=$3; shift 3
+     for f; do
+       u=$(stat -c %u "$f"); g=$(stat -c %g "$f")
+       if [ "$u" -ge "$ou" ] && [ "$u" -lt $((ou + 1024)) ]; then u=$((u - ou + new)); fi
+       if [ "$g" -ge "$og" ] && [ "$g" -lt $((og + 1024)) ]; then g=$((g - og + new)); fi
+       chown -h "$u:$g" "$f"
+     done' sh "$OLD_UID" "$OLD_GID" "$NEW" {} +
+   ```
+
+   If every file belongs to container root, `sudo chown -R "$NEW:$NEW" "$MP"` does the
+   same. Files a v1.0 pod could no longer write (shown as `65534` inside it) were written
+   under an earlier block; give them the right owner by hand.
+
+6. Re-apply the manifest. The pod starts on the home node with the restored data. Once
+   it works, remove the old volume with `sudo podman volume rm data` on the old node.
+
 ## v0.5.x to v1.0.0
 
 v1.0.0 hardens nodes: pods get their own user namespace, a node-side admission policy

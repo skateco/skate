@@ -23,6 +23,7 @@ use crate::skatelet::SystemInfo;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::NodeStatus::{Healthy, Unhealthy, Unknown};
+use crate::storage::PinnedRegion;
 use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, metadata_name, slugify, tabled_display_option};
 
@@ -202,7 +203,11 @@ impl NodeState {
     ) -> Result<ReconciledResult, Box<dyn Error>> {
         self.host_info.as_mut().and_then(|hi| {
             hi.system_info.as_mut().and_then(|si| {
-                if let Some(resource) = object.try_into().ok() {
+                if let Ok(resource) = ObjectListItem::try_from(object) {
+                    // the new version replaces the one the node reported
+                    si.resources.retain(|r| {
+                        r.resource_type != resource.resource_type || r.name != resource.name
+                    });
                     si.resources.push(resource)
                 }
                 Some(si)
@@ -292,6 +297,9 @@ impl NodeState {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ClusterState {
     pub cluster_name: String,
+    /// The cluster's pinned ID region, from the config. PVC UID bases come from it.
+    #[serde(default)]
+    pub pinned_region: Option<PinnedRegion>,
     pub nodes: Vec<NodeState>,
 }
 
@@ -364,6 +372,7 @@ impl ClusterState {
             Err(_e) => {
                 let state = ClusterState {
                     cluster_name: cluster_name.to_string(),
+                    pinned_region: None,
                     nodes: vec![],
                 };
                 Ok(state)
@@ -425,6 +434,7 @@ impl ClusterState {
         host_info: &[HostInfo],
     ) -> Result<ReconciledResult, Box<dyn Error>> {
         let cluster = config.active_cluster(Some(cluster_name.to_string()))?;
+        self.pinned_region = cluster.pinned_id_region;
 
         let state_hosts: HashSet<String> = self.nodes.iter().map(|n| n.node_name.clone()).collect();
 
@@ -746,6 +756,7 @@ mod tests {
     fn should_detect_conflicts() {
         let state = ClusterState {
             cluster_name: "test".to_string(),
+            pinned_region: None,
             nodes: vec![
                 NodeState {
                     node_name: "node1".to_string(),

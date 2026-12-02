@@ -238,6 +238,7 @@ fn spec(distribution: Distribution) -> NodeSpec {
         default_key: None,
         deploy_keys: vec![],
         policy: None,
+        pinned_id_region: None,
         nodes: vec![
             node.clone(),
             Node {
@@ -730,4 +731,77 @@ async fn setup_deploy_keys_converges_and_removes_revoked_keys() {
     spec.deploy.keys.clear();
     run(root.path(), &node, &spec, false).await.unwrap();
     assert_eq!(fs::read_to_string(&auth_keys).unwrap(), "");
+}
+
+fn pinned_spec() -> NodeSpec {
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.pinned_id_region = Some(crate::storage::PinnedRegion {
+        base: 102_400_000,
+        size: 1_048_576,
+    });
+    spec
+}
+
+#[tokio::test]
+async fn setup_appends_the_pinned_region_before_the_containers_range() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let spec = pinned_spec();
+    run(root.path(), &node, &spec, false).await.unwrap();
+    let subuid = fs::read_to_string(root.path().join("etc/subuid")).unwrap();
+    assert_eq!(
+        subuid,
+        format!("{EXISTING_SUBUID}skate-pinned:102400000:1048576\ncontainers:103448576:1000000\n")
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("etc/subgid")).unwrap(),
+        subuid
+    );
+}
+
+#[tokio::test]
+async fn setup_leaves_an_existing_pinned_region_alone() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let existing =
+        format!("{EXISTING_SUBUID}containers:165536:1000000\nskate-pinned:102400000:1048576\n");
+    for f in ["etc/subuid", "etc/subgid"] {
+        fs::write(root.path().join(f), &existing).unwrap();
+    }
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let results = run(root.path(), &node, &pinned_spec(), false)
+        .await
+        .unwrap();
+    assert!(
+        with(&results, Outcome::Changed)
+            .iter()
+            .all(|r| !r.detail.contains("/etc/sub")),
+        "{:?}",
+        with(&results, Outcome::Changed)
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("etc/subuid")).unwrap(),
+        existing
+    );
+}
+
+#[tokio::test]
+async fn setup_refuses_an_overlapping_entry_and_changes_nothing() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    fs::write(
+        root.path().join("etc/subgid"),
+        format!("{EXISTING_SUBUID}backup:102500000:65536\n"),
+    )
+    .unwrap();
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let before = tree(root.path());
+
+    let err = run(root.path(), &node, &pinned_spec(), false)
+        .await
+        .unwrap_err();
+
+    let msg = format!("{err:#}");
+    assert!(msg.contains("/etc/subgid"), "{msg}");
+    assert!(msg.contains("backup:102500000:65536"), "{msg}");
+    assert!(node.calls().is_empty(), "{:?}", node.calls());
+    assert_eq!(tree(root.path()), before);
 }
