@@ -7,6 +7,7 @@
 //! - `spec.resources.requests.storage`: the requested size (informational),
 //! - annotation [`HOME_NODE_ANNOTATION`]: the node holding its volumes, unset until first use,
 //! - annotation [`UID_BASE_ANNOTATION`]: the first host UID/GID of its pinned 1024-ID block,
+//! - annotation [`UID_OWNER_ANNOTATION`]: the claim that allocated that block,
 //! - label [`IMPLICIT_LABEL`]: `"true"` when skate created it for a bare `claimName`.
 
 use anyhow::anyhow;
@@ -33,6 +34,10 @@ pub const HOME_NODE_ANNOTATION: &str = "skate.io/home-node";
 /// Annotation on a PVC record, and label on pods mounting the PVC and on its podman volumes.
 pub const UID_BASE_ANNOTATION: &str = "skate.io/uid-base";
 pub const UID_BASE_LABEL: &str = UID_BASE_ANNOTATION;
+/// Annotation on a PVC record: `<namespace>/<name>` of the claim that allocated its UID
+/// block. PVCs a pod mounts together share the block and its owner, so nodes can tell
+/// that apart from two applies racing for the same free block.
+pub const UID_OWNER_ANNOTATION: &str = "skate.io/uid-owner";
 pub const IMPLICIT_LABEL: &str = "skate.io/implicit";
 /// Label on a podman volume: the name of the PVC it backs.
 pub const CLAIM_LABEL: &str = "skate.io/claim";
@@ -257,6 +262,39 @@ pub fn pvc_home_node(pvc: &PersistentVolumeClaim) -> Option<&str> {
 
 pub fn pvc_uid_base(pvc: &PersistentVolumeClaim) -> Option<u64> {
     annotation(pvc, UID_BASE_ANNOTATION).and_then(|v| v.parse().ok())
+}
+
+pub fn pvc_uid_owner(pvc: &PersistentVolumeClaim) -> Option<&str> {
+    annotation(pvc, UID_OWNER_ANNOTATION)
+}
+
+/// `<namespace>/<name>` of a PVC.
+pub fn claim_key(pvc: &PersistentVolumeClaim) -> String {
+    format!(
+        "{}/{}",
+        pvc.metadata.namespace.as_deref().unwrap_or("default"),
+        pvc.metadata.name.as_deref().unwrap_or_default()
+    )
+}
+
+/// Another PVC among `others` that holds `pvc`'s UID base for a different owner, i.e.
+/// one whose volumes would share host UIDs with `pvc`'s by accident. Records without an
+/// owner are older than the annotation and are never counted as a clash. Nor is an
+/// unused PVC (no home node) when `pvc` has volumes: that is the losing apply's record,
+/// which takes a fresh block when applied again.
+pub fn uid_base_clash<'a>(
+    pvc: &PersistentVolumeClaim,
+    others: impl IntoIterator<Item = &'a PersistentVolumeClaim>,
+) -> Option<&'a PersistentVolumeClaim> {
+    let (base, owner) = (pvc_uid_base(pvc)?, pvc_uid_owner(pvc)?);
+    let me = claim_key(pvc);
+    let in_use = pvc_home_node(pvc).is_some();
+    others.into_iter().find(|o| {
+        claim_key(o) != me
+            && pvc_uid_base(o) == Some(base)
+            && pvc_uid_owner(o).is_some_and(|other| other != owner)
+            && !(in_use && pvc_home_node(o).is_none())
+    })
 }
 
 pub fn pvc_class(pvc: &PersistentVolumeClaim) -> Option<&str> {
@@ -527,5 +565,50 @@ mod tests {
             resolve_class(None, &[class("slow", None)]),
             Ok(SKATE_LOCAL_CLASS.into())
         );
+    }
+
+    fn owned(ns: &str, name: &str, base: u64, owner: Option<&str>) -> PersistentVolumeClaim {
+        let mut annotations = BTreeMap::from([(UID_BASE_ANNOTATION.to_string(), base.to_string())]);
+        if let Some(o) = owner {
+            annotations.insert(UID_OWNER_ANNOTATION.to_string(), o.to_string());
+        }
+        PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                namespace: Some(ns.into()),
+                annotations: Some(annotations),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uid_base_clash_only_counts_another_owner() {
+        let a = owned("web", "a", 102_400_000, Some("web/a"));
+        // a sibling sharing the block, the PVC's own older record, another block, and a
+        // record from before owners: none clash
+        let fine = [
+            owned("web", "b", 102_400_000, Some("web/a")),
+            owned("web", "a", 102_400_000, Some("web/x")),
+            owned("db", "c", 102_401_024, Some("db/c")),
+            owned("db", "old", 102_400_000, None),
+        ];
+        assert!(uid_base_clash(&a, &fine).is_none());
+        // two applies that took the same free block
+        let raced = owned("db", "c", 102_400_000, Some("db/c"));
+        assert_eq!(
+            uid_base_clash(&a, [&raced]).map(claim_key).as_deref(),
+            Some("db/c")
+        );
+        // a PVC without an owner is never refused
+        assert!(uid_base_clash(&owned("web", "a", 102_400_000, None), [&raced]).is_none());
+        // a PVC with volumes keeps its block over an unused one; two in use clash
+        let mut used = a.clone();
+        set_annotation(&mut used, HOME_NODE_ANNOTATION, "node-1".into());
+        assert!(uid_base_clash(&used, [&raced]).is_none());
+        let mut raced_used = raced.clone();
+        set_annotation(&mut raced_used, HOME_NODE_ANNOTATION, "node-2".into());
+        assert!(uid_base_clash(&used, [&raced_used]).is_some());
     }
 }

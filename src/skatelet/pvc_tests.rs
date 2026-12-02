@@ -135,3 +135,32 @@ async fn deleting_a_deployment_or_pod_keeps_volumes() {
     assert!(!calls.iter().any(|c| c.contains("volume")), "{calls:?}");
     assert!(stored(&deps).await);
 }
+
+#[tokio::test]
+async fn a_pvc_taking_another_owners_uid_base_is_refused() {
+    let deps = TestDeps::new(None).await;
+    let owned = |name: &str, owner: &str| {
+        resource(&format!(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: {name}\n  namespace: web\n  annotations: {{skate.io/uid-base: \"102400000\", skate.io/uid-owner: {owner}}}\nspec: {{storageClassName: skate-local}}\n"
+        ))
+    };
+    apply_supported_resource(deps.clone(), &owned("a", "web/a"))
+        .await
+        .unwrap();
+    // a sibling a pod mounts with `a` shares its block
+    apply_supported_resource(deps.clone(), &owned("b", "web/a"))
+        .await
+        .unwrap();
+    // an apply that raced for the same free block is refused, and nothing is stored
+    let err = apply_supported_resource(deps.clone(), &owned("c", "web/c"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already has it"), "{err}");
+    assert!(
+        get_resource(&deps.db, &ResourceType::PersistentVolumeClaim, "c", "web")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

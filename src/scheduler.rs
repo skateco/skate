@@ -17,8 +17,8 @@ use crate::spec::cert::ClusterIssuer;
 use crate::state::state::{CatalogueItem, ClusterState, NodeState};
 use crate::storage::{
     HOME_NODE_ANNOTATION, IMPLICIT_LABEL, SKATE_LOCAL_CLASS, UID_BASE_ANNOTATION, UID_BASE_LABEL,
-    allocate_uid_base, claim_names, pvc_class, pvc_home_node, pvc_uid_base, resolve_class,
-    set_annotation, volume_name,
+    UID_OWNER_ANNOTATION, allocate_uid_base, claim_key, claim_names, pvc_class, pvc_home_node,
+    pvc_uid_base, pvc_uid_owner, resolve_class, set_annotation, uid_base_clash, volume_name,
 };
 use crate::supported_resources::SupportedResources;
 use crate::util::{CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name};
@@ -1135,20 +1135,51 @@ impl DefaultScheduler {
 
         let shared = Self::shared_uid_base(state, &ns_name.namespace, &ns_name.name, siblings)
             .map_err(|e| anyhow!(e))?;
-        let uid_base = match (existing.as_ref().and_then(pvc_uid_base), shared) {
-            (Some(b), _) => b,
-            (None, Some(b)) => b,
-            (None, None) => {
-                let region = state.pinned_region.ok_or_else(|| {
-                    anyhow!(
-                        "cluster {} has no pinned ID region for PVCs: run `skate upgrade node` on each node first",
-                        state.cluster_name
-                    )
-                })?;
-                allocate_uid_base(&region, Self::used_uid_bases(state)).map_err(|e| anyhow!(e))?
+        let records = Self::pvc_records(state);
+        let me = format!("{}/{}", ns_name.namespace, ns_name.name);
+        let fresh = || -> Result<u64, Box<dyn Error>> {
+            let region = state.pinned_region.ok_or_else(|| {
+                anyhow!(
+                    "cluster {} has no pinned ID region for PVCs: run `skate upgrade node` on each node first",
+                    state.cluster_name
+                )
+            })?;
+            Ok(
+                allocate_uid_base(&region, records.iter().filter_map(pvc_uid_base))
+                    .map_err(|e| anyhow!(e))?,
+            )
+        };
+        let (uid_base, owner) = match (
+            existing.as_ref().and_then(|e| Some((e, pvc_uid_base(e)?))),
+            shared,
+        ) {
+            (Some((e, b)), _) => {
+                // keep the block and its owner, unless a concurrent apply also took it
+                // (design D3): an unused PVC then moves to a fresh block
+                let owner = pvc_uid_owner(e)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Self::block_owner(&records, b, &me));
+                let mut kept = e.clone();
+                set_annotation(&mut kept, UID_OWNER_ANNOTATION, owner.clone());
+                match uid_base_clash(&kept, &records) {
+                    None => (b, owner),
+                    Some(_) if pvc_home_node(e).is_none() => (fresh()?, me.clone()),
+                    Some(other) => {
+                        return Err(anyhow!(
+                            "PersistentVolumeClaims {} and {} both have UID base {} and volumes; recreate one of them",
+                            me,
+                            claim_key(other),
+                            b
+                        )
+                        .into());
+                    }
+                }
             }
+            (None, Some(b)) => (b, Self::block_owner(&records, b, &me)),
+            (None, None) => (fresh()?, me.clone()),
         };
         set_annotation(&mut new_pvc, UID_BASE_ANNOTATION, uid_base.to_string());
+        set_annotation(&mut new_pvc, UID_OWNER_ANNOTATION, owner);
         if let Some(home) = existing.as_ref().and_then(pvc_home_node) {
             set_annotation(&mut new_pvc, HOME_NODE_ANNOTATION, home.to_string());
         }
@@ -1280,7 +1311,8 @@ impl DefaultScheduler {
 
     /// Every UID base a PVC record on any node holds, so a new PVC never shares one
     /// unless a pod mounts it with PVCs that hold that base.
-    fn used_uid_bases(state: &ClusterState) -> Vec<u64> {
+    /// Every PVC record on every node, so a PVC recorded on some nodes only still counts.
+    fn pvc_records(state: &ClusterState) -> Vec<PersistentVolumeClaim> {
         state
             .nodes
             .iter()
@@ -1289,8 +1321,18 @@ impl DefaultScheduler {
             .filter(|r| r.resource_type == ResourceType::PersistentVolumeClaim)
             .filter_map(|r| r.manifest.clone())
             .filter_map(|m| serde_yaml::from_value::<PersistentVolumeClaim>(m).ok())
-            .filter_map(|p| pvc_uid_base(&p))
             .collect()
+    }
+
+    /// The owner of UID block `base`: the owner a record holding it names, else (records
+    /// older than owners) the first claim holding it, else `fallback`.
+    fn block_owner(records: &[PersistentVolumeClaim], base: u64, fallback: &str) -> String {
+        let holders = records.iter().filter(|r| pvc_uid_base(r) == Some(base));
+        holders
+            .clone()
+            .find_map(|r| pvc_uid_owner(r).map(str::to_string))
+            .or_else(|| holders.map(claim_key).min())
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     /// Implicit PVCs for the claims `object`'s pods mount that have no PVC in the cluster
@@ -2629,6 +2671,16 @@ volumes:
         base: u64,
         home: Option<&str>,
     ) -> crate::object_list_item::ObjectListItem {
+        owned_record_item(name, ns, base, home, None)
+    }
+
+    fn owned_record_item(
+        name: &str,
+        ns: &str,
+        base: u64,
+        home: Option<&str>,
+        owner: Option<&str>,
+    ) -> crate::object_list_item::ObjectListItem {
         let mut r = fixed_up(&format!(
             "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {{name: {name}, namespace: {ns}}}\nspec: {{storageClassName: skate-local}}\n"
         ))
@@ -2639,6 +2691,9 @@ volumes:
         set_annotation(p, UID_BASE_ANNOTATION, base.to_string());
         if let Some(h) = home {
             set_annotation(p, HOME_NODE_ANNOTATION, h.to_string());
+        }
+        if let Some(o) = owner {
+            set_annotation(p, UID_OWNER_ANNOTATION, o.to_string());
         }
         p.metadata.generation = Some(1);
         hash_k8s_resource(p);
@@ -2871,6 +2926,77 @@ volumes:
         no_region.pinned_region = None;
         let err = DefaultScheduler::plan_pvc(&no_region, &pvc, &BTreeSet::new()).unwrap_err();
         assert!(err.to_string().contains("skate upgrade node"), "{err}");
+    }
+
+    #[test]
+    fn a_pvc_that_lost_a_uid_base_race_takes_a_fresh_block() {
+        fn planned(
+            state: &ClusterState,
+            pvc: &PersistentVolumeClaim,
+        ) -> Result<PersistentVolumeClaim, String> {
+            let plan = DefaultScheduler::plan_pvc(state, pvc, &BTreeSet::new())
+                .map_err(|e| e.to_string())?;
+            let SupportedResources::PersistentVolumeClaim(r) =
+                &plan.actions.values().next().unwrap()[0].resource
+            else {
+                unreachable!()
+            };
+            Ok(r.clone())
+        }
+        let SupportedResources::PersistentVolumeClaim(pvc) = fixed_up(PVC_DB_DATA).remove(0) else {
+            unreachable!()
+        };
+        // a new PVC owns the block it takes
+        let state = pvc_state(&["node-1", "node-2"]);
+        let r = planned(&state, &pvc).unwrap();
+        assert_eq!(pvc_uid_base(&r), Some(BASE));
+        assert_eq!(pvc_uid_owner(&r), Some("web/db-data"));
+
+        // a concurrent apply of blog/b took the same block: db-data got onto node-1
+        // before node-2 refused it, and b onto node-2
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, None, Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, None, Some("blog/b")),
+        );
+        let r = planned(&state, &pvc).unwrap();
+        assert_eq!(pvc_uid_base(&r), Some(BASE + 1024));
+        assert_eq!(pvc_uid_owner(&r), Some("web/db-data"));
+
+        // if both have volumes, nothing can be fixed automatically
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, Some("node-1"), Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, Some("node-2"), Some("blog/b")),
+        );
+        let err = planned(&state, &pvc).unwrap_err();
+        assert!(err.contains("recreate one"), "{err}");
+
+        // a PVC in use keeps its block over the unused loser's record
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        with_record(
+            &mut state,
+            "node-1",
+            owned_record_item("db-data", "web", BASE, Some("node-1"), Some("web/db-data")),
+        );
+        with_record(
+            &mut state,
+            "node-2",
+            owned_record_item("b", "blog", BASE, None, Some("blog/b")),
+        );
+        assert_eq!(pvc_uid_base(&planned(&state, &pvc).unwrap()), Some(BASE));
     }
 
     #[tokio::test]

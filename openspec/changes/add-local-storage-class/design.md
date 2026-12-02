@@ -51,6 +51,8 @@ Node setup appends `skate-pinned:<base>:<size>` to `/etc/subuid` and `/etc/subgi
 
 A PVC is planned onto every node, like a Secret, and stored in the skatelet database. Its fields are namespace and name, class, home node (empty until first use), UID base, and the requested size (informational). Every reachable node can therefore answer "where does this volume live" when the home node is down. The CLI also sees every UID base in use when allocating one.
 
+Two applies running at once can both pick the same free block. Each record therefore also names the claim that allocated its block (`skate.io/uid-owner`); PVCs a pod mounts together share the block and its owner. A node refuses a PVC record whose base another record there holds for a different owner, so the later apply fails and is retried. On the retry, a PVC whose block clashes and that has no volumes yet (no home node) takes a fresh block; a PVC with volumes keeps its block over an unused one. Two clashing PVCs that both have volumes are refused with an error, since the volumes' file ownership can't be fixed automatically. Records without an owner are never counted as clashing.
+
 ### D4. `skate-local` placement
 
 The `skate-local` class is built in, and it's the default unless another StorageClass carries `storageclass.kubernetes.io/is-default-class: "true"`. In `plan_pod`, a pod that mounts a PVC with a home node is created on that node, whatever the scores say. If the home node is cordoned or not in the refreshed state, the pod's operation fails with an error naming the PVC and its home node, and nothing is created elsewhere. The first pod to use a PVC is scored normally, and the chosen node becomes the PVC's home node.

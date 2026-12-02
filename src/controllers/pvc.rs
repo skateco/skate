@@ -4,10 +4,11 @@
 
 use crate::exec::ShellExec;
 use crate::skatelet::database::resource::{
-    Resource, ResourceType, delete_resource, upsert_resource,
+    Resource, ResourceType, delete_resource, list_resources_by_type, upsert_resource,
 };
-use crate::storage::CLAIM_LABEL;
+use crate::storage::{CLAIM_LABEL, claim_key, pvc_uid_base, uid_base_clash};
 use crate::util::{SkateLabels, get_skate_label_value, metadata_name};
+use anyhow::anyhow;
 use k8s_openapi::Metadata;
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use k8s_openapi::api::storage::v1::StorageClass;
@@ -50,7 +51,26 @@ impl PvcController {
     }
 
     /// Records the PVC. Nothing is created in podman until a pod mounts it.
+    ///
+    /// Refused if another PVC recorded here holds the same UID base for a different
+    /// owner: two applies picked the same free block at once, and their volumes would
+    /// share host UIDs. The losing apply fails and is retried with a fresh block.
     pub async fn apply(&self, pvc: &PersistentVolumeClaim) -> Result<(), Box<dyn Error>> {
+        let others: Vec<PersistentVolumeClaim> =
+            list_resources_by_type(&self.db, &ResourceType::PersistentVolumeClaim)
+                .await?
+                .into_iter()
+                .filter_map(|r| serde_json::from_value(r.manifest).ok())
+                .collect();
+        if let Some(other) = uid_base_clash(pvc, &others) {
+            return Err(anyhow!(
+                "PersistentVolumeClaim {} can't take UID base {}: PersistentVolumeClaim {} already has it (another apply ran at the same time); apply again",
+                claim_key(pvc),
+                pvc_uid_base(pvc).unwrap_or_default(),
+                claim_key(other)
+            )
+            .into());
+        }
         store(&self.db, ResourceType::PersistentVolumeClaim, pvc).await
     }
 
