@@ -300,6 +300,14 @@ nodes is estimated at the slower of their rates, since a node's own link (Wi-Fi,
 dongle) is usually the bottleneck. A failed probe only prints a warning. The probe also
 checks early that the nodes can reach each other.
 
+Before each probe, skate prints which node it's probing and against which node. During
+`skate create node` and `skate upgrade node` the transfer is given 10 seconds: if it
+hasn't finished by then it's abandoned with a warning suggesting
+`skate cluster probe-transfer --node NAME` at another time, the node keeps its previous
+rate (or none), and the command still succeeds. `skate cluster probe-transfer` has no time
+limit. Pass `--skip-transfer-probe` to `skate create node` or `skate upgrade node` to skip
+the probe entirely.
+
 Nodes must reach each other over SSH on their `peer_host` and `peer_port`; if the home
 node can't reach the target, the move fails up front and the pod stays where it is.
 `peer_port` defaults to the node's `port` (or 22). Set it with

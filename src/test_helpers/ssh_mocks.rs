@@ -175,6 +175,8 @@ mod mock_transport {
         pub error: Option<String>,
         /// Reported for a `TransferProbe` request.
         pub probe: Option<protocol::ProbeResult>,
+        /// Never finishes, after signing, like a send stalled on a dead link.
+        pub hang: bool,
     }
 
     impl MockNodeClient {
@@ -380,6 +382,9 @@ mod mock_transport {
             if let Some(req) = script.sign {
                 let reply = answer.answer(req).await;
                 self.sign_replies.lock().unwrap().push(reply);
+            }
+            if script.hang {
+                std::future::pending::<()>().await;
             }
             if let Some(e) = script.error {
                 return Err(e.into());
