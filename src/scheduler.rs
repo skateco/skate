@@ -25,7 +25,10 @@ use crate::storage::{
     set_annotation, uid_base_clash, volume_name,
 };
 use crate::supported_resources::SupportedResources;
-use crate::util::{CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name};
+use crate::util::{
+    CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name, pod_template_hash,
+    set_template_hash_label,
+};
 use crate::volume_move::{NodeTransfer, VolumeMove, VolumeTransfer, run_move};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
@@ -35,7 +38,8 @@ use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, RollingUpdateDeployment};
 use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::{
-    PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, Secret, Service,
+    PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, PodTemplateSpec, Secret,
+    Service,
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
@@ -302,6 +306,16 @@ impl DefaultScheduler {
         1
     }
 
+    /// Hashes a workload's Pod template once and stores it as the workload's
+    /// `skate.io/template-hash` annotation; generated Pods carry it as a label.
+    fn stamp_template_hash(meta: &mut ObjectMeta, template: Option<&PodTemplateSpec>) -> String {
+        let hash = pod_template_hash(&template.cloned().unwrap_or_default());
+        meta.annotations
+            .get_or_insert_with(Default::default)
+            .insert(SkateLabels::TemplateHash.to_string(), hash.clone());
+        hash
+    }
+
     fn plan_daemonset(state: &ClusterState, ds: &DaemonSet) -> Result<ApplyPlan, Box<dyn Error>> {
         let mut ds = ds.clone();
         let daemonset_name = ds
@@ -318,6 +332,8 @@ impl DefaultScheduler {
             Some(&daemonset_name),
         );
         ds.metadata.generation = Some(Self::next_generation(existing_daemonset.first()));
+        let template_hash =
+            Self::stamp_template_hash(&mut ds.metadata, ds.spec.as_ref().map(|s| &s.template));
 
         let default_ops: Vec<_> = state
             .nodes
@@ -390,6 +406,7 @@ impl DefaultScheduler {
             let mut labels = meta.labels.clone().unwrap_or_default();
             labels.insert(SkateLabels::Name.to_string(), name.clone());
             labels.insert(SkateLabels::Daemonset.to_string(), daemonset_name.clone());
+            labels.insert(SkateLabels::TemplateHash.to_string(), template_hash.clone());
             meta.labels = Some(labels);
 
             // bind to specific node
@@ -512,6 +529,8 @@ impl DefaultScheduler {
             Some(&deployment_name),
         );
         d.metadata.generation = Some(Self::next_generation(existing_deployment.first()));
+        let template_hash =
+            Self::stamp_template_hash(&mut d.metadata, d.spec.as_ref().map(|s| &s.template));
 
         let replicas = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(0);
 
@@ -598,6 +617,7 @@ impl DefaultScheduler {
             labels.insert(SkateLabels::Name.to_string(), name);
             labels.insert(SkateLabels::Deployment.to_string(), deployment_name.clone());
             labels.insert(SkateLabels::Replica.to_string(), i.to_string());
+            labels.insert(SkateLabels::TemplateHash.to_string(), template_hash.clone());
             meta.labels = Some(labels);
 
             let mut pod = Pod {
@@ -741,6 +761,29 @@ impl DefaultScheduler {
         );
         let existing_cron = existing_cron.first();
         new_cron.metadata.generation = Some(Self::next_generation(existing_cron));
+        // the job's pods are played from the stored template, so the label goes into it
+        let template_hash = Self::stamp_template_hash(
+            &mut new_cron.metadata,
+            new_cron
+                .spec
+                .as_ref()
+                .and_then(|s| s.job_template.spec.as_ref())
+                .map(|s| &s.template),
+        );
+        if let Some(template) = new_cron
+            .spec
+            .as_mut()
+            .and_then(|s| s.job_template.spec.as_mut())
+            .map(|s| &mut s.template)
+        {
+            set_template_hash_label(
+                &mut template
+                    .metadata
+                    .get_or_insert_with(Default::default)
+                    .labels,
+                &template_hash,
+            );
+        }
         // Sanitise manifest since we'll be running that later via kube play
         // - only 1 replica
         let mut actions = vec![];
@@ -2309,6 +2352,216 @@ mod tests {
                 Some(SupportedResources::try_from(&v).unwrap().fixup().unwrap())
             })
             .collect()
+    }
+
+    /// Pod ops of a deployment plan as (operation, pod name, template-hash label), and
+    /// the deployment's `skate.io/template-hash` annotation.
+    fn template_hash_ops(plan: &ApplyPlan) -> (Vec<(OpType, String, String)>, String) {
+        let mut annotation = String::new();
+        let mut ops = vec![];
+        for op in plan.actions.values().flatten() {
+            match &op.resource {
+                SupportedResources::Deployment(d) => {
+                    annotation = d.metadata.annotations.clone().unwrap_or_default()
+                        [&SkateLabels::TemplateHash.to_string()]
+                        .clone();
+                }
+                SupportedResources::Pod(p) => {
+                    let label = p
+                        .metadata
+                        .labels
+                        .clone()
+                        .unwrap_or_default()
+                        .get(&SkateLabels::TemplateHash.to_string())
+                        .cloned()
+                        .unwrap_or_default();
+                    ops.push((
+                        op.operation.clone(),
+                        p.metadata.name.clone().unwrap_or_default(),
+                        label,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        ops.sort_by(|a, b| a.1.cmp(&b.1));
+        (ops, annotation)
+    }
+
+    fn template_hash_deployment(replicas: u32, image: &str) -> Deployment {
+        let SupportedResources::Deployment(d) = fixed_up(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: api, namespace: web}}\nspec:\n  replicas: {replicas}\n  selector: {{}}\n  template:\n    spec:\n      containers:\n      - {{name: app, image: {image}}}\n"
+        ))
+        .remove(0) else {
+            unreachable!()
+        };
+        d
+    }
+
+    /// Records the created pods as running on their node.
+    fn run_created_pods(state: &mut ClusterState, plan: &ApplyPlan) {
+        for node in state.nodes.iter_mut() {
+            if let Some(si) = node.host_info.as_mut().and_then(|h| h.system_info.as_mut()) {
+                si.pods.get_or_insert_with(Vec::new);
+            }
+        }
+        for op in plan.actions.values().flatten() {
+            if op.operation != OpType::Create {
+                continue;
+            }
+            if let SupportedResources::Pod(p) = &op.resource {
+                let mut info = crate::skatelet::system::podman::PodmanPodInfo::from(p.clone());
+                info.status = PodmanPodStatus::Running;
+                let node = &mut state.nodes[0];
+                let si = node
+                    .host_info
+                    .as_mut()
+                    .unwrap()
+                    .system_info
+                    .as_mut()
+                    .unwrap();
+                si.pods.as_mut().unwrap().push(info);
+            }
+        }
+    }
+
+    #[test]
+    fn workload_template_hash_is_stamped_once_and_survives_unchanged_applies() {
+        let mut state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let plan =
+            DefaultScheduler::plan_deployment(&state, &template_hash_deployment(2, "busybox"))
+                .unwrap();
+        let (ops, annotation) = template_hash_ops(&plan);
+        assert!(!annotation.is_empty());
+        assert_eq!(ops.len(), 2, "{ops:?}");
+        for (op, _, label) in &ops {
+            assert_eq!(*op, OpType::Create);
+            assert_eq!(*label, annotation);
+        }
+        run_created_pods(&mut state, &plan);
+
+        // unchanged re-apply: same value, no pod restarts
+        let again =
+            DefaultScheduler::plan_deployment(&state, &template_hash_deployment(2, "busybox"))
+                .unwrap();
+        let (ops, same) = template_hash_ops(&again);
+        assert_eq!(same, annotation);
+        assert!(
+            ops.iter().all(|(op, _, _)| *op == OpType::Unchanged),
+            "{ops:?}"
+        );
+
+        // replica-only change: same value, existing pods untouched
+        let scaled =
+            DefaultScheduler::plan_deployment(&state, &template_hash_deployment(3, "busybox"))
+                .unwrap();
+        let (ops, same) = template_hash_ops(&scaled);
+        assert_eq!(same, annotation);
+        let ops: Vec<_> = ops
+            .iter()
+            .map(|(op, name, _)| (op.clone(), name.as_str()))
+            .collect();
+        assert!(
+            ops.contains(&(OpType::Unchanged, "dpl-api-0.web")),
+            "{ops:?}"
+        );
+        assert!(
+            ops.contains(&(OpType::Unchanged, "dpl-api-1.web")),
+            "{ops:?}"
+        );
+        assert!(ops.contains(&(OpType::Create, "dpl-api-2.web")), "{ops:?}");
+
+        // template change: new value, pods recreated with it
+        let changed =
+            DefaultScheduler::plan_deployment(&state, &template_hash_deployment(2, "nginx"))
+                .unwrap();
+        let (ops, new_annotation) = template_hash_ops(&changed);
+        assert_ne!(new_annotation, annotation);
+        for (op, _, label) in ops.iter().filter(|(op, _, _)| *op == OpType::Create) {
+            assert_eq!(*op, OpType::Create);
+            assert_eq!(*label, new_annotation);
+        }
+        assert!(
+            ops.iter().any(|(op, _, _)| *op == OpType::Delete),
+            "{ops:?}"
+        );
+    }
+
+    #[test]
+    fn daemonset_and_cronjob_pods_carry_the_template_hash() {
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let key = SkateLabels::TemplateHash.to_string();
+        let SupportedResources::DaemonSet(ds) = fixed_up(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n",
+        )
+        .remove(0) else {
+            unreachable!()
+        };
+        let plan = DefaultScheduler::plan_daemonset(&state, &ds).unwrap();
+        let mut annotation = None;
+        let mut labels = vec![];
+        for op in plan.actions.values().flatten() {
+            match &op.resource {
+                SupportedResources::DaemonSet(d) => {
+                    annotation = d
+                        .metadata
+                        .annotations
+                        .clone()
+                        .unwrap_or_default()
+                        .get(&key)
+                        .cloned()
+                }
+                SupportedResources::Pod(p) => labels.push(
+                    p.metadata
+                        .labels
+                        .clone()
+                        .unwrap_or_default()
+                        .get(&key)
+                        .cloned(),
+                ),
+                _ => {}
+            }
+        }
+        assert!(annotation.is_some());
+        assert_eq!(labels, vec![annotation.clone()]);
+
+        let SupportedResources::CronJob(cron) = fixed_up(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: \"0 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - {name: app, image: busybox}\n",
+        )
+        .remove(0) else {
+            unreachable!()
+        };
+        let plan = DefaultScheduler::plan_cronjob(&state, &cron).unwrap();
+        let op = plan.actions.values().flatten().next().unwrap();
+        let SupportedResources::CronJob(c) = &op.resource else {
+            unreachable!()
+        };
+        let annotation = c
+            .metadata
+            .annotations
+            .clone()
+            .unwrap_or_default()
+            .get(&key)
+            .cloned();
+        let label = c
+            .spec
+            .as_ref()
+            .and_then(|s| s.job_template.spec.as_ref())
+            .and_then(|s| s.template.metadata.as_ref())
+            .and_then(|m| m.labels.as_ref())
+            .and_then(|l| l.get(&key).cloned());
+        assert!(annotation.is_some());
+        assert_eq!(label, annotation);
     }
 
     fn planned_pods(plan: ApplyPlan) -> Vec<SupportedResources> {

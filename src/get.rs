@@ -6,6 +6,7 @@ mod ingress;
 pub(crate) mod lister;
 mod node;
 mod pod;
+pub(crate) mod pod_source;
 mod pvc;
 mod secret;
 mod service;
@@ -33,7 +34,7 @@ use crate::get::deployment::DeploymentLister;
 use crate::get::ingress::IngressListItem;
 use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
 use crate::get::node::NodeLister;
-use crate::get::pod::PodLister;
+use crate::get::pod::{PodListItem, PodLister, neat_pods};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
@@ -133,7 +134,7 @@ pub struct GetObjectArgs {
     pub(crate) all_namespaces: bool,
     #[arg(
         long,
-        long_help = "With -o yaml or json, print each manifest as you applied it, without what `skate apply` added (the `<name>.<namespace>` form of Secret names and references, `skate.io/*` labels and annotations, `metadata.generation`), so `skate apply -f` accepts it again. Without it, the stored record prints. No effect on pods, nodes or tables."
+        long_help = "With -o yaml or json, print each manifest as you applied it, without what `skate apply` added (the `<name>.<namespace>` form of Secret names and references, `skate.io/*` labels and annotations, `metadata.generation`), so `skate apply -f` accepts it again. Without it, the stored record prints. For pods, prints the manifest each pod was declared with (a directly applied Pod, or its Deployment, DaemonSet or CronJob template as a Pod) and fails for pods whose original can't be found or no longer matches them; without it, pods print as they run, with what the runtime doesn't report filled in from that manifest. No effect on nodes or tables."
     )]
     pub(crate) neat: bool,
     #[arg()]
@@ -286,6 +287,31 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         Ok(())
     }
 
+    /// The refreshed cluster state for `args`' context, or `None` when no node connects.
+    async fn refreshed_state(
+        &self,
+        args: &GetObjectArgs,
+    ) -> Result<Option<crate::state::state::ClusterState>, SkateError> {
+        let config = Config::load(Some(args.config.skateconfig.clone()))?;
+        let mgr = self.deps.get();
+        let (conns, errors) = mgr
+            .cluster_connect(config.active_cluster(args.config.context.clone())?)
+            .await;
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
+        }
+        let Some(conns) = conns else {
+            return Ok(None);
+        };
+        let state = Refresh::<D>::refreshed_state(
+            &config.current_context.clone().unwrap_or("".to_string()),
+            &conns,
+            &config,
+        )
+        .await?;
+        Ok(Some(state))
+    }
+
     // TODO - move everything in as a resource and remove this
     async fn get_objects<T: Tabled + NameFilters + serde::Serialize>(
         &self,
@@ -294,27 +320,9 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         args: GetObjectArgs,
         lister: &dyn Lister<T>,
     ) -> Result<(), SkateError> {
-        let config = Config::load(Some(args.config.skateconfig.clone()))?;
-        let mgr = self.deps.get();
-        let (conns, errors) = mgr
-            .cluster_connect(config.active_cluster(args.config.context.clone())?)
-            .await;
-        if errors.is_some() {
-            eprintln!("{}", errors.unwrap())
-        }
-
-        if conns.is_none() {
+        let Some(state) = self.refreshed_state(&args).await? else {
             return Ok(());
-        }
-
-        let conns = conns.unwrap();
-
-        let state = Refresh::<D>::refreshed_state(
-            &config.current_context.clone().unwrap_or("".to_string()),
-            &conns,
-            &config,
-        )
-        .await?;
+        };
 
         let objects = lister.list(resource_type, &args, &state);
 
@@ -348,11 +356,36 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         global_args: GetArgs,
         mut args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        // a pod's manifest is rebuilt from podman, not stored by apply: nothing to undo
-        args.neat = false;
-        let lister = PodLister {};
-        self.get_objects(ResourceType::Pod, global_args, args, &lister)
-            .await
+        let structured = matches!(args.output, Some(OutputFormat::Json | OutputFormat::Yaml));
+        if !(args.neat && structured) {
+            // the live view: runtime data filled out from the pod's source
+            args.neat = false;
+            let lister = PodLister {};
+            return self
+                .get_objects(ResourceType::Pod, global_args, args, &lister)
+                .await;
+        }
+
+        // --neat: the original manifest of each pod, never its live view in its place
+        let Some(state) = self.refreshed_state(&args).await? else {
+            return Ok(());
+        };
+        let (pods, unavailable) = neat_pods(&args, &state);
+        let output_format = args.output.clone().unwrap_or(OutputFormat::Yaml);
+        if pods.is_empty() && unavailable.is_empty() {
+            Self::print_objects(Vec::<PodListItem>::new(), &args);
+            return Ok(());
+        }
+        if !pods.is_empty() {
+            match args.id.is_some() && pods.len() == 1 && unavailable.is_empty() {
+                true => output_format.print_serialized(&pods[0]),
+                false => output_format.print_serialized(&GetListV1 { items: &pods }),
+            }
+        }
+        if !unavailable.is_empty() {
+            return Err(SkateError::String(unavailable.join("\n")));
+        }
+        Ok(())
     }
 
     async fn get_ingress(

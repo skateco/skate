@@ -224,6 +224,14 @@ pub fn cronjob_pod(metadata: &ObjectMeta, template: &PodTemplateSpec, name: &str
         ..Default::default()
     };
     pod.metadata.name = Some(name.to_string());
+    // the template's labels (`skate.io/cronjob`, `skate.io/template-hash`, the user's own)
+    // go on the pod too, so it can be traced back to its job template
+    if let Some(template_labels) = template.metadata.as_ref().and_then(|m| m.labels.clone()) {
+        pod.metadata
+            .labels
+            .get_or_insert_with(Default::default)
+            .extend(template_labels);
+    }
     if let Some(spec) = pod.spec.as_mut() {
         spec.restart_policy = Some("Never".to_string());
     }

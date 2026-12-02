@@ -177,21 +177,24 @@ impl From<Pod> for PodmanPodInfo {
 
 impl From<&PodmanPodInfo> for Pod {
     fn from(val: &PodmanPodInfo) -> Self {
+        let pod_prefix = format!("{}-", val.name);
         let containers = val
             .containers
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .map(|c| Container {
-                args: None,
-                command: None,
+            .filter(|c| !c.is_infra(&pod_prefix))
+            .map(|c| (c, c.runtime.clone().unwrap_or_default()))
+            .map(|(c, runtime)| Container {
+                args: runtime.args,
+                command: runtime.command,
                 env: None,
                 env_from: None,
-                image: None,
+                image: runtime.image,
                 image_pull_policy: None,
                 lifecycle: None,
                 liveness_probe: None,
-                name: c.names.to_string(),
+                name: c.container_name(&pod_prefix),
                 ports: None,
                 readiness_probe: None,
                 resize_policy: None,
@@ -206,7 +209,7 @@ impl From<&PodmanPodInfo> for Pod {
                 tty: None,
                 volume_devices: None,
                 volume_mounts: None,
-                working_dir: None,
+                working_dir: runtime.working_dir,
             });
         Pod {
             metadata: ObjectMeta {
@@ -277,7 +280,8 @@ impl From<&PodmanPodInfo> for Pod {
                             }
                         })
                         .collect::<BTreeMap<String, String>>(),
-                ),
+                )
+                .filter(|s| !s.is_empty()),
                 os: None,
                 overhead: None,
                 preemption_policy: None,
@@ -331,4 +335,205 @@ pub struct PodmanContainerInfo {
     pub names: String,
     pub status: String,
     pub restart_count: Option<usize>,
+    /// The container's configuration from `podman container inspect`. Absent from
+    /// `podman pod ps` and from skatelets older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<ContainerRuntimeSpec>,
+}
+
+impl PodmanContainerInfo {
+    /// Whether this is the pod's infra container, which isn't part of its spec. Older
+    /// skatelets don't report it, so fall back to podman's `<id>-infra` naming.
+    fn is_infra(&self, pod_prefix: &str) -> bool {
+        match &self.runtime {
+            Some(r) => r.infra,
+            None => !self.names.starts_with(pod_prefix) && self.names.ends_with("-infra"),
+        }
+    }
+
+    /// The container's name in the manifest: podman names it `<pod name>-<name>`.
+    fn container_name(&self, pod_prefix: &str) -> String {
+        self.names
+            .strip_prefix(pod_prefix)
+            .unwrap_or(&self.names)
+            .to_string()
+    }
+}
+
+/// The container configuration skate reports for `skate get pods`: only fields with a
+/// faithful Kubernetes form. Environment, mounts and ports are left out on purpose (env
+/// holds resolved Secret values and image defaults), so they come from the manifest.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerRuntimeSpec {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub infra: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+}
+
+/// `Entrypoint` is an array in newer podman and a space-joined string in older ones.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    Vec(Vec<String>),
+    String(String),
+}
+
+impl StringOrVec {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            StringOrVec::Vec(v) => v,
+            StringOrVec::String(s) => s.split_whitespace().map(str::to_string).collect(),
+        }
+    }
+}
+
+/// The parts of `podman container inspect` output skate reads. Everything else,
+/// notably `Config.Env`, is ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct PodmanContainerInspect {
+    pub id: String,
+    #[serde(default)]
+    pub is_infra: bool,
+    #[serde(default)]
+    pub config: PodmanContainerInspectConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct PodmanContainerInspectConfig {
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    entrypoint: Option<StringOrVec>,
+    #[serde(default)]
+    cmd: Option<Vec<String>>,
+    #[serde(default)]
+    working_dir: Option<String>,
+}
+
+impl From<PodmanContainerInspect> for ContainerRuntimeSpec {
+    fn from(c: PodmanContainerInspect) -> Self {
+        let non_empty = |v: Vec<String>| (!v.is_empty()).then_some(v);
+        ContainerRuntimeSpec {
+            infra: c.is_infra,
+            image: c.config.image.filter(|i| !i.is_empty()),
+            command: c
+                .config
+                .entrypoint
+                .map(StringOrVec::into_vec)
+                .and_then(non_empty),
+            args: c.config.cmd.and_then(non_empty),
+            working_dir: c.config.working_dir.filter(|w| !w.is_empty() && w != "/"),
+        }
+    }
+}
+
+/// Fills each container's `runtime` from `podman container inspect` output.
+pub(crate) fn attach_runtime_specs(
+    pods: &mut [PodmanPodInfo],
+    inspected: Vec<PodmanContainerInspect>,
+) {
+    let mut by_id: HashMap<String, ContainerRuntimeSpec> = inspected
+        .into_iter()
+        .map(|c| (c.id.clone(), c.into()))
+        .collect();
+    for c in pods
+        .iter_mut()
+        .flat_map(|p| p.containers.iter_mut().flatten())
+    {
+        c.runtime = by_id.remove(&c.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `podman pod ps --format json`, as an older skatelet reported it.
+    const POD_PS: &str = r#"[{"Id":"pod1","Name":"app.web","Status":"Running","Created":"2026-12-01T10:00:00+01:00","Labels":{"skate.io/name":"app","skate.io/namespace":"web"},"Containers":[{"Id":"c-infra","Names":"0123abcd-infra","Status":"running","RestartCount":0},{"Id":"c-app","Names":"app.web-app","Status":"running","RestartCount":2}]}]"#;
+
+    /// `podman container inspect` for the two containers, trimmed. `Env` holds a
+    /// resolved Secret value, which must never be reported.
+    const INSPECT: &str = r#"[
+      {"Id":"c-infra","IsInfra":true,"Config":{"Image":"localhost/podman-pause:5","Entrypoint":["/catatonit","-P"],"Cmd":null,"WorkingDir":"/","Env":[]}},
+      {"Id":"c-app","IsInfra":false,"Config":{"Image":"docker.io/library/busybox:latest","Entrypoint":"/bin/sh -c","Cmd":["sleep 3600"],"WorkingDir":"/srv","Env":["PATH=/usr/bin","PASSWORD=hunter2"]}}
+    ]"#;
+
+    fn inspected_pods() -> Vec<PodmanPodInfo> {
+        let mut pods: Vec<PodmanPodInfo> = serde_json::from_str(POD_PS).unwrap();
+        let inspected: Vec<PodmanContainerInspect> = serde_json::from_str(INSPECT).unwrap();
+        attach_runtime_specs(&mut pods, inspected);
+        pods
+    }
+
+    #[test]
+    fn live_pod_carries_the_inspected_container_configuration() {
+        let pods = inspected_pods();
+        let pod: Pod = (&pods[0]).into();
+        let containers = pod.spec.unwrap().containers;
+        // the infra container isn't part of the spec
+        assert_eq!(containers.len(), 1, "{containers:?}");
+        let c = &containers[0];
+        assert_eq!(c.name, "app");
+        assert_eq!(c.image.as_deref(), Some("docker.io/library/busybox:latest"));
+        // a space-joined Entrypoint from older podman is split
+        assert_eq!(
+            c.command,
+            Some(vec!["/bin/sh".to_string(), "-c".to_string()])
+        );
+        assert_eq!(c.args, Some(vec!["sleep 3600".to_string()]));
+        assert_eq!(c.working_dir.as_deref(), Some("/srv"));
+        assert!(c.env.is_none());
+    }
+
+    #[test]
+    fn runtime_environment_never_leaves_the_node() {
+        let report = serde_json::to_string(&inspected_pods()).unwrap();
+        assert!(!report.contains("hunter2"), "{report}");
+        assert!(!report.contains("PASSWORD"), "{report}");
+        let pod: Pod = (&inspected_pods()[0]).into();
+        assert!(!serde_json::to_string(&pod).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn older_skatelet_reports_still_parse() {
+        // what an older skatelet sends: no runtime configuration
+        let pods: Vec<PodmanPodInfo> = serde_json::from_str(POD_PS).unwrap();
+        let wire = serde_json::to_string(&pods).unwrap();
+        assert!(!wire.contains("Runtime"), "{wire}");
+        let parsed: Vec<PodmanPodInfo> = serde_json::from_str(&wire).unwrap();
+        let pod: Pod = (&parsed[0]).into();
+        let containers = pod.spec.unwrap().containers;
+        assert_eq!(containers.len(), 1, "{containers:?}");
+        assert_eq!(containers[0].name, "app");
+        assert!(containers[0].image.is_none());
+
+        // and a new report round-trips
+        let wire = serde_json::to_string(&inspected_pods()).unwrap();
+        let parsed: Vec<PodmanPodInfo> = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed, inspected_pods());
+    }
+
+    /// Bounds how much the inspected configuration adds to `system info` per container
+    /// (openspec export-pod-spec-yaml, task 3.4).
+    #[test]
+    fn runtime_configuration_adds_a_bounded_amount_per_container() {
+        let without: Vec<PodmanPodInfo> = serde_json::from_str(POD_PS).unwrap();
+        let before = serde_json::to_string(&without).unwrap().len();
+        let after = serde_json::to_string(&inspected_pods()).unwrap().len();
+        let per_container = (after - before) / 2;
+        // image, command, args and working dir of a typical container
+        assert!(per_container < 200, "{per_container} bytes per container");
+        // a node with 100 such containers grows by about 20 KB
+        assert!(per_container * 100 < 20_000);
+    }
 }

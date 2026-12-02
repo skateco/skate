@@ -395,8 +395,24 @@ Secret names and references in the `<name>.<namespace>` form, `skate.io/*` label
 annotations, and `metadata.generation`. That output can't be applied again as is, and
 `get all` says so on stderr. `--neat`, on `get all` and on each kind, prints the
 manifests as you applied them instead (`skate.io/` is reserved for skate, so all of it
-is removed), and `skate apply -f` accepts them again. It has no effect on pods, nodes or
+is removed), and `skate apply -f` accepts them again. It has no effect on nodes or
 tables.
+
+Pods work differently, since skate stores the workload, not each of its pods:
+
+```shell
+skate get pods -n web -o yaml                  # each pod as it runs
+skate get pod dpl-api-0 -n web -o yaml --neat # the manifest it was declared with
+```
+
+Without `--neat`, a pod's image, command, args and working directory come from the
+container runtime. Everything else is filled in from the pod's source: the Pod you
+applied, or the template of the Deployment, DaemonSet or CronJob that created it. With
+`--neat`, skate prints that source as a Pod named after the running one, without
+skate's additions. It fails for a pod whose source can't be found or no longer matches
+it, for example one left over from an older Deployment template, or one created before
+this skate version recorded template hashes, and never prints the running pod in its
+place.
 
 Without `--show-values`, Secrets print as `<redacted>` and stderr says so. `apply`
 refuses a Secret holding `<redacted>` values, so it never overwrites real ones.

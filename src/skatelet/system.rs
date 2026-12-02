@@ -133,6 +133,35 @@ fn internal_ip(execer: Box<dyn ShellExec>) -> Result<Option<String>, Box<dyn Err
 
 const BYTES_IN_MIB: u64 = 2u64.pow(20);
 
+/// Adds each pod container's configuration from one `podman container inspect` call.
+/// Best effort: on failure the pods are reported without it.
+fn inspect_containers(execer: &dyn ShellExec, pods: &mut [PodmanPodInfo]) {
+    let ids: Vec<String> = pods
+        .iter()
+        .flat_map(|p| p.containers.iter().flatten())
+        .map(|c| c.id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let args: Vec<&str> = ["podman", "container", "inspect"]
+        .into_iter()
+        .chain(ids.iter().map(String::as_str))
+        .collect();
+    let inspected = execer
+        .exec("sudo", &args, None)
+        .map_err(|e| e.to_string())
+        .and_then(|out| {
+            serde_json::from_str::<Vec<podman::PodmanContainerInspect>>(&out)
+                .map_err(|e| e.to_string())
+        });
+    match inspected {
+        Ok(inspected) => podman::attach_runtime_specs(pods, inspected),
+        Err(e) => eprintln!("failed to inspect containers: {}", e),
+    }
+}
+
 async fn info(
     db: SqlitePool,
     execer: Box<dyn ShellExec>,
@@ -175,8 +204,9 @@ pub(crate) async fn info_json(
         }
     };
 
-    let podman_pod_info: Vec<PodmanPodInfo> = serde_json::from_str(&pod_list_result)
+    let mut podman_pod_info: Vec<PodmanPodInfo> = serde_json::from_str(&pod_list_result)
         .map_err(|e| anyhow!(e).context("failed to deserialize pod info"))?;
+    inspect_containers(execer.as_ref(), &mut podman_pod_info);
 
     let resources = list_resources(&db).await?.try_vec_into()?;
 

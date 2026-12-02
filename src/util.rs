@@ -52,6 +52,10 @@ pub enum SkateLabels {
     Nodename,
     Hostname,
     Cronjob,
+    /// Hash of a workload's Pod template: an annotation on the workload, and a label on
+    /// each Pod generated from it, so a Pod can be matched to the template that made it.
+    #[strum(serialize = "template-hash")]
+    TemplateHash,
 }
 
 #[doc(hidden)]
@@ -124,6 +128,8 @@ pub fn calc_k8s_resource_hash(obj: impl Metadata<Ty = ObjectMeta> + Serialize + 
     let mut labels = obj.metadata().labels.clone().unwrap_or_default();
     // remove stuff that changes regardless
     labels.remove(&SkateLabels::Hash.to_string());
+    // derived from the template the pod came from: never a reason to restart it
+    labels.remove(&SkateLabels::TemplateHash.to_string());
     obj.metadata_mut().generation = None;
 
     // sort labels
@@ -147,6 +153,21 @@ pub fn calc_k8s_resource_hash(obj: impl Metadata<Ty = ObjectMeta> + Serialize + 
     let mut hasher = DefaultHasher::new();
     serialized.hash(&mut hasher);
     format!("{:x}", hasher.finish())
+}
+
+/// Hash of a workload's Pod template, as stored (after fixup), for `skate.io/template-hash`.
+pub fn pod_template_hash(template: &impl Serialize) -> String {
+    hash_string(serde_yaml::to_string(template).unwrap_or_default())
+}
+
+/// Sets `skate.io/template-hash` to `hash` in `labels`.
+pub fn set_template_hash_label(
+    labels: &mut Option<std::collections::BTreeMap<String, String>>,
+    hash: &str,
+) {
+    labels
+        .get_or_insert_with(Default::default)
+        .insert(SkateLabels::TemplateHash.to_string(), hash.to_string());
 }
 
 #[derive(Serialize, Default, Deserialize, Debug, Clone, Eq, Hash, PartialEq)]
@@ -680,6 +701,21 @@ mod tests {
     fn test_skate_labels_serialize() {
         assert_eq!("skate.io/name", SkateLabels::Name.to_string());
         assert_eq!("skate.io/daemonset", SkateLabels::Daemonset.to_string());
+        assert_eq!(
+            "skate.io/template-hash",
+            SkateLabels::TemplateHash.to_string()
+        );
+    }
+
+    #[test]
+    fn template_hash_label_does_not_change_the_resource_hash() {
+        use k8s_openapi::api::core::v1::Pod;
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("p".to_string());
+        use crate::util::{calc_k8s_resource_hash, set_template_hash_label};
+        let before = calc_k8s_resource_hash(pod.clone());
+        set_template_hash_label(&mut pod.metadata.labels, "abc");
+        assert_eq!(before, calc_k8s_resource_hash(pod));
     }
 
     mod apply_play {

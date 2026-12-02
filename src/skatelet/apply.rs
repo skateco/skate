@@ -103,6 +103,7 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
         SupportedResources::Pod(pod) => {
             let ctrl = PodController::new(execer(&deps));
             ctrl.apply(pod, &policy()?)?;
+            crate::controllers::pod::store_standalone_pod(&deps.get_db(), pod).await?;
         }
         SupportedResources::Secret(secret) => {
             let ctrl = SecretController::new(execer(&deps));
@@ -212,6 +213,66 @@ spec:
         let calls = deps.exec.podman_calls();
         assert_eq!(calls.len(), 1, "{:?}", calls);
         assert!(calls[0].starts_with("podman play kube "), "{:?}", calls);
+    }
+
+    #[tokio::test]
+    async fn applied_pod_is_stored_as_applied() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let yaml = PRIVILEGED_POD.replace("privileged: true", "privileged: false");
+        let mut pod = resource(&yaml);
+        let SupportedResources::Pod(p) = &mut pod else {
+            unreachable!()
+        };
+        crate::util::hash_k8s_resource(p);
+        // what the scheduler adds after hashing
+        p.metadata.labels.as_mut().unwrap().insert(
+            "nodeselector/skate.io/nodename".to_string(),
+            "n1".to_string(),
+        );
+        apply_supported_resource(deps.clone(), &pod).await.unwrap();
+        let stored = get_resource(&deps.db, &ResourceType::Pod, "app", "web")
+            .await
+            .unwrap()
+            .expect("pod record");
+        let stored_pod: k8s_openapi::api::core::v1::Pod =
+            serde_json::from_value(stored.manifest).unwrap();
+        let labels = stored_pod.metadata.labels.clone().unwrap();
+        assert!(!labels.keys().any(|k| k.starts_with("nodeselector/")));
+        assert_eq!(stored.hash, labels["skate.io/hash"]);
+        assert_eq!(stored_pod.metadata.name.as_deref(), Some("app.web"));
+
+        // re-applying a changed pod replaces the record
+        let mut changed = resource(&yaml.replace("busybox", "nginx"));
+        let SupportedResources::Pod(c) = &mut changed else {
+            unreachable!()
+        };
+        crate::util::hash_k8s_resource(c);
+        apply_supported_resource(deps.clone(), &changed)
+            .await
+            .unwrap();
+        let stored = get_resource(&deps.db, &ResourceType::Pod, "app", "web")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.manifest.to_string().contains("nginx"));
+    }
+
+    #[tokio::test]
+    async fn workload_pods_are_not_stored() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let yaml = PRIVILEGED_POD
+            .replace("privileged: true", "privileged: false")
+            .replace(
+                "namespace: web\n",
+                "namespace: web\n  labels: {skate.io/deployment: app}\n",
+            );
+        apply_supported_resource(deps.clone(), &resource(&yaml))
+            .await
+            .unwrap();
+        let stored = get_resource(&deps.db, &ResourceType::Pod, "app", "web")
+            .await
+            .unwrap();
+        assert!(stored.is_none());
     }
 
     #[tokio::test]

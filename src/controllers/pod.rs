@@ -1,10 +1,73 @@
 use crate::admission::Policy;
 use crate::exec::ShellExec;
+use crate::skatelet::database::resource::{self, ResourceType};
 use crate::supported_resources::SupportedResources;
 use crate::util::apply_play;
+use crate::util::{SkateLabels, get_skate_label_value};
 use anyhow::anyhow;
 use k8s_openapi::api::core::v1::Pod;
+use sqlx::SqlitePool;
 use std::error::Error;
+
+/// Whether a pod was applied directly rather than generated from a workload.
+pub fn is_standalone_pod(pod: &Pod) -> bool {
+    [
+        SkateLabels::Deployment,
+        SkateLabels::Daemonset,
+        SkateLabels::Cronjob,
+    ]
+    .iter()
+    .all(|l| get_skate_label_value(&pod.metadata.labels, l).is_none())
+}
+
+/// The name and namespace a pod record is stored under: its unqualified `skate.io/name`
+/// (falling back to `metadata.name` without the `.<namespace>` suffix) and namespace.
+fn record_name(pod: &Pod) -> (String, String) {
+    let ns = get_skate_label_value(&pod.metadata.labels, &SkateLabels::Namespace)
+        .or(pod.metadata.namespace.clone())
+        .unwrap_or_default();
+    let name =
+        get_skate_label_value(&pod.metadata.labels, &SkateLabels::Name).unwrap_or_else(|| {
+            let name = pod.metadata.name.clone().unwrap_or_default();
+            name.strip_suffix(&format!(".{ns}"))
+                .map(str::to_string)
+                .unwrap_or(name)
+        });
+    (name, ns)
+}
+
+/// Stores a directly applied pod's manifest so `skate get pods` can find its original.
+/// Pods generated from workloads are not stored: their workload is. The `nodeselector/*`
+/// labels the scheduler adds after hashing are dropped, so the record is the hashed pod.
+pub async fn store_standalone_pod(db: &SqlitePool, pod: &Pod) -> Result<(), Box<dyn Error>> {
+    if !is_standalone_pod(pod) {
+        return Ok(());
+    }
+    let mut pod = pod.clone();
+    if let Some(labels) = pod.metadata.labels.as_mut() {
+        labels.retain(|k, _| !k.starts_with("nodeselector/"));
+    }
+    let (name, namespace) = record_name(&pod);
+    let hash = get_skate_label_value(&pod.metadata.labels, &SkateLabels::Hash).unwrap_or_default();
+    let object = resource::Resource {
+        name,
+        namespace,
+        resource_type: ResourceType::Pod,
+        manifest: serde_json::to_value(&pod)?,
+        hash,
+        generation: pod.metadata.generation.unwrap_or(1).max(1),
+        ..Default::default()
+    };
+    resource::upsert_resource(db, &object).await?;
+    Ok(())
+}
+
+/// Removes a deleted pod's stored manifest, if it has one.
+pub async fn forget_pod(db: &SqlitePool, pod: &Pod) -> Result<(), Box<dyn Error>> {
+    let (name, namespace) = record_name(pod);
+    resource::delete_resource(db, &ResourceType::Pod, &name, &namespace).await?;
+    Ok(())
+}
 
 pub struct PodController {
     execer: Box<dyn ShellExec>,
