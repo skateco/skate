@@ -97,6 +97,7 @@ impl<D: RefreshDeps> Refresh<D> {
             Err(_) => ClusterState {
                 cluster_name: cluster_name.to_string(),
                 pinned_region: None,
+                node_rates: Default::default(),
                 nodes: vec![],
             },
         };

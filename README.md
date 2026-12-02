@@ -241,8 +241,8 @@ recreated (an edit, a crash, `skate cluster reschedule`, a cordon, a `nodeSelect
 change, or a node added with `skate create node`). Every node that can take the pod is
 scored as usual, plus a `VolumeLocality` score: 100 for the home node, and for any other
 node 100 minus one point per 6 seconds the volumes would take to move there (the PVCs'
-requested sizes over the rate of the last move between the two nodes, or a cautious
-2 MiB/s before one was measured). The pod moves only if the best node beats the home
+requested sizes over the rate of the last move between the two nodes; before a move
+was measured, the slower of the two nodes' probed rates, or a cautious 2 MiB/s). The pod moves only if the best node beats the home
 node by more than the class's `moveMargin`. The other scores rank nodes by pod count and
 free resources, so one extra pod can swing them by up to 200 points; the default margin
 of 200 means a pod moves only when its home node can't take it (cordoned, unhealthy, or
@@ -265,6 +265,15 @@ others: the pod starts on its home node again and the PVC keeps its home node. A
 transfer that breaks off leaves no volume on the target; a copy that arrived but whose pod
 then failed to start stays there unused, and the next move to that node replaces it.
 Running the command again retries only the moves that didn't complete.
+
+`skate create node` probes how fast the new node sends to another node (32 MiB of
+random data, over the same path a move takes), and `skate upgrade node` probes the
+node again if its rate is over a week old. `skate cluster probe-transfer [--node NAME]`
+probes on demand, eg after rewiring the network. Each node gets one rate, measured
+against the fastest other node so far, saved in the cluster config; a move between two
+nodes is estimated at the slower of their rates, since a node's own link (Wi-Fi, a USB
+dongle) is usually the bottleneck. A failed probe only prints a warning. The probe also
+checks early that the nodes can reach each other.
 
 Nodes must reach each other over SSH on their `peer_host` and `peer_port`; if the home
 node can't reach the target, the move fails up front and the pod stays where it is.

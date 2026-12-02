@@ -173,6 +173,8 @@ mod mock_transport {
         pub sign: Option<protocol::SignRequest>,
         pub bytes: u64,
         pub error: Option<String>,
+        /// Reported for a `TransferProbe` request.
+        pub probe: Option<protocol::ProbeResult>,
     }
 
     impl MockNodeClient {
@@ -381,6 +383,12 @@ mod mock_transport {
             }
             if let Some(e) = script.error {
                 return Err(e.into());
+            }
+            if let Some(probe) = script.probe {
+                return Ok(crate::gateway_session::Collected {
+                    events: vec![serde_json::json!({ protocol::TRANSFER_PROBE_EVENT: probe })],
+                    ..Default::default()
+                });
             }
             Ok(crate::gateway_session::Collected {
                 events: vec![serde_json::json!({ protocol::VOLUME_SENT_EVENT: script.bytes })],

@@ -253,6 +253,9 @@ async fn e2e_test() {
     test_pvc_cordoned_home_node()
         .await
         .expect("failed to test a PVC whose home node is cordoned");
+    test_probe_transfer()
+        .await
+        .expect("failed to probe the nodes' transfer rates");
     test_movable_pvc_moves_off_a_cordoned_node()
         .await
         .expect("failed to move a skate-movable PVC off a cordoned node");
@@ -1018,6 +1021,20 @@ async fn movable_pod_logs(lines: usize) -> Result<String, anyhow::Error> {
         }
     })
     .await
+}
+
+/// Every node's transfer rate is probed against another node (openspec
+/// add-movable-storage-class, task 2.4).
+async fn test_probe_transfer() -> Result<(), anyhow::Error> {
+    let (ok, out) = skate_status("cluster", &["probe-transfer"]).await?;
+    assert!(ok, "{out}");
+    for node in e2e_nodes() {
+        assert!(
+            out.contains(&format!("node {node} sends ")),
+            "no rate for {node}: {out}"
+        );
+    }
+    Ok(())
 }
 
 /// A pod with a `skate-movable` PVC moves, with its data, off its cordoned home node on

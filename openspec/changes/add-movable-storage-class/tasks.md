@@ -11,6 +11,7 @@ Requires `add-local-storage-class` to be implemented first.
 - [x] 2.1 Add a `VolumeLocality` score plugin: full points for the home node, points reduced by the estimated move time (size divided by the expected rate, using the last measured rate between the nodes from the PVC record, or a conservative default) for the others. Verify with plugin unit tests.
 - [x] 2.2 In `plan_pod`, for `skate-movable` PVCs, keep the home node unless the best eligible node beats it by more than `moveMargin`. Treat cordoned or `nodeSelector`-excluded home nodes as ineligible. Verify with scheduler tests: within margin stays, beyond margin moves, cordoned moves, `nodeSelector` change moves.
 - [x] 2.3 Fail the pod, creating nothing elsewhere, when the home node is missing from the refreshed state. Verify with a scheduler test.
+- [x] 2.4 Probe each node's transfer rate against the fastest other node (gateway `transfer-probe` and `probe-sink`), store it in the cluster config, and estimate unmeasured moves at the slower of the two nodes' rates. Probe from `skate create node`, from `skate upgrade node` when the rate is over a week old, and with `skate cluster probe-transfer`; a failed probe only warns. Verify with unit tests for the gateway ops, the reference choice, the age check, the probe's signing, and the estimate, and an e2e run of `skate cluster probe-transfer`.
 
 ## 3. Move operation
 

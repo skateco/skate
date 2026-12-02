@@ -373,6 +373,7 @@ mod tests {
         ClusterState {
             cluster_name: "c".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![slop.with_pod(&pod)],
         }
     }

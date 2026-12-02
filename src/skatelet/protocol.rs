@@ -71,6 +71,19 @@ pub enum Request {
         keys: Vec<String>,
         check_only: bool,
     },
+    /// Measures how fast this node sends to `target`: logs in to the target's deploy user
+    /// as `VolumeSend` does, sends `bytes` of random data to its `ProbeSink`, and reports
+    /// the bytes and milliseconds under [`TRANSFER_PROBE_EVENT`] (openspec change
+    /// `add-movable-storage-class`, design D1).
+    TransferProbe {
+        target: SendTarget,
+        /// OpenSSH public keys to offer the target, in order.
+        keys: Vec<String>,
+        bytes: u64,
+    },
+    /// Reads a `TransferProbe`'s data, in [`write_chunk`] chunks ending with an empty one,
+    /// and discards it.
+    ProbeSink {},
 }
 
 /// One volume of a `VolumeSend`.
@@ -96,6 +109,18 @@ pub struct SendTarget {
 pub const SIGN_REQUEST_EVENT: &str = "sign-request";
 /// Key of the `Event` frame a `VolumeSend` reports the bytes it sent under, as a number.
 pub const VOLUME_SENT_EVENT: &str = "volume-sent";
+/// Key of the `Event` frame a `TransferProbe` reports under, as [`ProbeResult`].
+pub const TRANSFER_PROBE_EVENT: &str = "transfer-probe";
+/// Most bytes one `TransferProbe` sends.
+pub const MAX_PROBE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What a `TransferProbe` measured: `bytes` sent in `millis`, login excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeResult {
+    pub bytes: u64,
+    pub millis: u64,
+}
 
 /// A request to sign one SSH public-key login, relayed from a node to the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

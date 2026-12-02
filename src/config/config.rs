@@ -68,6 +68,20 @@ pub struct Node {
     pub admin_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_key: Option<String>,
+    /// How fast this node sends to other nodes, from `skate cluster probe-transfer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_rate: Option<TransferRate>,
+}
+
+/// A node's probed transfer rate (openspec change `add-movable-storage-class`, design D1).
+#[derive(Serialize, Deserialize, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct TransferRate {
+    /// Bytes per second.
+    pub rate: u64,
+    /// The node it was measured against.
+    pub reference: String,
+    /// RFC 3339.
+    pub measured_at: String,
 }
 
 impl Node {

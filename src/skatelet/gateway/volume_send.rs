@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 /// Most volumes one request sends: one per PVC a pod mounts.
 const MAX_VOLUMES: usize = 16;
 /// Most public keys one request offers.
-const MAX_KEYS: usize = 16;
+pub(super) const MAX_KEYS: usize = 16;
 /// Limit on reaching the target's SSH port and finishing the key exchange.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -158,8 +158,7 @@ impl VolumeSend {
             podman_volume_exists(&config.podman, &v.volume)?;
         }
 
-        let transport = self
-            .login(config, input, sink)
+        let transport = login(config, &self.target, &self.keys, input, sink)
             .await
             .map_err(|e| format!("node {} can't log in to {}: {}", node, place, e))?;
 
@@ -238,35 +237,36 @@ impl VolumeSend {
             None => Err(format!("{} has no home node", pvc_name)),
         }
     }
+}
 
-    /// Connects to the target and logs in, relaying the one signature the login needs to
-    /// the client over this session.
-    async fn login(
-        &self,
-        config: &GatewayConfig,
-        input: &mut dyn Read,
-        sink: &FrameSink,
-    ) -> Result<Box<dyn ExecTransport>, String> {
-        let (tx, mut rx) = mpsc::channel::<SignJob>(1);
-        let signer = RelaySigner {
-            tx,
-            target: self.target.node.clone(),
-        };
-        let connect = config.connector.connect(&self.target, &self.keys, signer);
-        tokio::pin!(connect);
-        let mut signed = false;
-        loop {
-            tokio::select! {
-                result = &mut connect => return result,
-                Some(job) = rx.recv() => {
-                    let reply = if signed {
-                        Err("the target asked for a second signature; one login gets one".to_string())
-                    } else {
-                        signed = true;
-                        relay_sign(job.request, input, sink)
-                    };
-                    let _ = job.reply.send(reply);
-                }
+/// Connects to `target` and logs in, relaying the one signature the login needs to the
+/// client over this session.
+pub(super) async fn login(
+    config: &GatewayConfig,
+    target: &SendTarget,
+    keys: &[PublicKey],
+    input: &mut dyn Read,
+    sink: &FrameSink,
+) -> Result<Box<dyn ExecTransport>, String> {
+    let (tx, mut rx) = mpsc::channel::<SignJob>(1);
+    let signer = RelaySigner {
+        tx,
+        target: target.node.clone(),
+    };
+    let connect = config.connector.connect(target, keys, signer);
+    tokio::pin!(connect);
+    let mut signed = false;
+    loop {
+        tokio::select! {
+            result = &mut connect => return result,
+            Some(job) = rx.recv() => {
+                let reply = if signed {
+                    Err("the target asked for a second signature; one login gets one".to_string())
+                } else {
+                    signed = true;
+                    relay_sign(job.request, input, sink)
+                };
+                let _ = job.reply.send(reply);
             }
         }
     }
@@ -298,7 +298,7 @@ fn relay_sign(
 }
 
 /// A host name or address: letters, digits, `.`, `-`, `:` (IPv6), not starting with `-`.
-fn valid_host(host: &str) -> bool {
+pub(super) fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && !host.starts_with('-')
@@ -307,7 +307,7 @@ fn valid_host(host: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
 }
 
-fn valid_user(user: &str) -> bool {
+pub(super) fn valid_user(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= 253
         && !user.starts_with('-')

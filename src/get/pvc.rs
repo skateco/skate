@@ -176,6 +176,7 @@ mod tests {
         let state = ClusterState {
             cluster_name: "c".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![slop, slim],
         };
         let args = GetObjectArgs {

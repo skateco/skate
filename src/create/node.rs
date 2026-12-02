@@ -83,6 +83,7 @@ fn node_from_args(args: &CreateNodeArgs) -> Node {
         admin_user: None,
         admin_key: None,
         subnet_cidr: args.subnet_cidr.clone(),
+        transfer_rate: None,
     }
 }
 
@@ -198,6 +199,14 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     propagate_to_new_node(deps, &config, &cluster, &node, &session, &scheduler).await?;
 
+    crate::transfer_probe::probe_and_save(
+        deps.get().as_ref(),
+        &mut config,
+        &args.config.skateconfig,
+        &mut cluster,
+        &node.name,
+    )
+    .await;
     Ok(())
 }
 
@@ -511,6 +520,7 @@ mod pvc_propagation_tests {
         let state = ClusterState {
             cluster_name: "c".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![node1, node_state("node-2")],
         };
         let client = MockNodeClient::new("node-2");

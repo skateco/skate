@@ -176,6 +176,8 @@ enum Action {
     },
     VolumeImport(volume_import::VolumeImport),
     VolumeSend(volume_send::VolumeSend),
+    TransferProbe(transfer_probe::TransferProbe),
+    ProbeSink,
 }
 
 struct Prepared {
@@ -412,6 +414,20 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
                 action: Action::VolumeSend(send),
             })
         }
+        Request::TransferProbe {
+            target,
+            keys,
+            bytes,
+        } => {
+            let probe =
+                transfer_probe::TransferProbe::prepare(target, keys, bytes).map_err(no_targets)?;
+            Ok(Prepared {
+                targets: probe.targets(),
+                namespaces: BTreeSet::new(),
+                action: Action::TransferProbe(probe),
+            })
+        }
+        Request::ProbeSink {} => Ok(node_action(Action::ProbeSink)),
         Request::CreateJob {
             namespace,
             from,
@@ -663,6 +679,8 @@ async fn dispatch<D: GatewayDeps>(
         }
         Action::VolumeImport(import) => import.run(deps, config, input, sink).await,
         Action::VolumeSend(send) => send.run(deps, config, input, sink).await,
+        Action::TransferProbe(probe) => probe.run(config, input, sink).await,
+        Action::ProbeSink => transfer_probe::probe_sink(input),
     }
 }
 
@@ -908,6 +926,7 @@ fn peer_is_allowed(uid: u32, groups: &[u32]) -> bool {
     !entry.is_null() && groups.contains(&(unsafe { (*entry).gr_gid } as u32))
 }
 
+mod transfer_probe;
 mod volume_import;
 mod volume_send;
 

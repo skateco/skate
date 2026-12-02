@@ -39,6 +39,7 @@ mod rollout;
 pub mod sind;
 pub(crate) mod supported_resources;
 mod test_helpers;
+mod transfer_probe;
 mod upgrade;
 mod validation;
 mod volume_move;

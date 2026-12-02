@@ -585,6 +585,7 @@ mod tests {
             sign: Some(request("slim", "skate-deploy", key.public_key())),
             bytes: 4096,
             error: None,
+            probe: None,
         });
         let target = MockNodeClient::new("slim").with_deploy_endpoint(endpoint(Some(&path)));
         let conns = conns(source.clone(), target);

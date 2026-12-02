@@ -1047,6 +1047,7 @@ impl Node {
             key: self.key.clone().or(cluster.default_key.clone()),
             admin_user: self.admin_user.clone(),
             admin_key: self.admin_key.clone(),
+            transfer_rate: self.transfer_rate.clone(),
         }
     }
 

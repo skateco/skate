@@ -1584,17 +1584,18 @@ impl DefaultScheduler {
             .iter()
             .map(|(_, r)| pvc_size_bytes(r).unwrap_or(DEFAULT_VOLUME_SIZE))
             .sum();
-        // the slowest measured rate among the claims, per target
+        // per target: the slowest rate a move of these claims measured, else the
+        // slower of the two nodes' probed rates (design D1)
         let rates = state
             .nodes
             .iter()
             .filter_map(|n| {
-                let rate = homed
+                let moved = homed
                     .iter()
                     .map(|(_, r)| pvc_move_rate(r, &home, &n.node_name))
-                    .collect::<Option<Vec<u64>>>()?
-                    .into_iter()
-                    .min()?;
+                    .collect::<Option<Vec<u64>>>()
+                    .and_then(|r| r.into_iter().min());
+                let rate = moved.or_else(|| state.probed_rate(&home, &n.node_name))?;
                 Some((n.node_name.clone(), rate))
             })
             .collect();
@@ -2326,6 +2327,7 @@ mod tests {
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![
                 test_helpers::objects::node_state("node-1"),
                 test_helpers::objects::node_state("node-2"),
@@ -2362,6 +2364,7 @@ mod tests {
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         for r in fixed_up(include_str!("../hack/test-deployment.yaml")) {
@@ -2412,6 +2415,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         let yaml = format!(
@@ -2442,6 +2446,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![test_helpers::objects::node_state("node-1")],
         };
         let yaml = format!(
@@ -2485,6 +2490,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![],
         };
         let err = DefaultScheduler::plan_secret(&state, &redacted).unwrap_err();
@@ -2534,6 +2540,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![node],
         };
 
@@ -2567,6 +2574,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![node1, node2],
         };
 
@@ -2709,6 +2717,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![nodes[0].clone(), nodes[1].clone()],
         };
 
@@ -2776,6 +2785,7 @@ volumes:
         let state = ClusterState {
             cluster_name: "test".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![nodes[0].clone(), nodes[1].clone()],
         };
 
@@ -2886,6 +2896,7 @@ volumes:
         let mut state = ClusterState {
             cluster_name: "c".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![
                 test_helpers::objects::node_state("node-1"),
                 test_helpers::objects::node_state("node-2"),
@@ -2930,6 +2941,7 @@ volumes:
                 base: BASE,
                 size: 4 * crate::storage::UID_BLOCK,
             }),
+            node_rates: Default::default(),
             nodes: nodes
                 .iter()
                 .map(|n| {
@@ -4313,6 +4325,51 @@ volumes:
         let m = moves(&result);
         assert_eq!(m.len(), 1, "{:?}", result.placements);
         assert_eq!(m[0].volume_move.as_ref().unwrap().estimate_secs, 2);
+    }
+
+    #[tokio::test]
+    async fn probed_node_rates_feed_an_unmeasured_estimate() {
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        for n in ["slop", "slim"] {
+            let node = state.nodes.iter_mut().find(|x| x.node_name == n).unwrap();
+            node.host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources
+                .clear();
+        }
+        let mut r = fixed_up(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  storageClassName: skate-movable\n  resources: {requests: {storage: 1Mi}}\n",
+        )
+        .remove(0);
+        let SupportedResources::PersistentVolumeClaim(p) = &mut r else {
+            unreachable!()
+        };
+        set_annotation(p, UID_BASE_ANNOTATION, BASE.to_string());
+        set_annotation(p, HOME_NODE_ANNOTATION, "slop".into());
+        p.metadata.generation = Some(1);
+        hash_k8s_resource(p);
+        for n in ["slop", "slim"] {
+            with_record(
+                &mut state,
+                n,
+                crate::object_list_item::ObjectListItem::try_from(&r).unwrap(),
+            );
+        }
+        // slop is fast, slim is on 256 KiB/s Wi-Fi: 1 MiB takes 4s
+        state.node_rates = BTreeMap::from([
+            ("slop".to_string(), 100 * 1024 * 1024),
+            ("slim".to_string(), 256 * 1024),
+        ]);
+        running_pod(&mut state, "db", &["db-data"]).await;
+        cordon(&mut state, "slop");
+        let result = dry_apply(&mut state, &pod_yaml("db", "busybox", &["db-data"])).await;
+        let m = moves(&result);
+        assert_eq!(m.len(), 1, "{:?}", result.placements);
+        assert_eq!(m[0].volume_move.as_ref().unwrap().estimate_secs, 4);
     }
 
     #[tokio::test]
