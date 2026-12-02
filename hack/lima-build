@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
+# Builds Linux (aarch64) skate binaries from this checkout in the persistent
+# `skate-builder` Lima VM, and copies them to target/linux-aarch64/.
+#
+#   hack/lima-build [build] [BIN...]   build BINs (default: skatelet skate)
+#   hack/lima-build stop | delete
+#
+# The checkout's files (tracked and untracked, minus ignored ones) are copied into the
+# VM on every build, so it builds whichever worktree you run it from, uncommitted edits
+# included. Builds from different worktrees share the VM's cargo cache and are
+# serialised with a lock in the VM.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 LIMA_BIN=${LIMA_BIN:-limactl}
 INSTANCE=skate-builder
+OUT_DIR="$REPO_ROOT/target/linux-aarch64"
 
 instance_exists() {
   "$LIMA_BIN" list --json | python3 -c 'import json,sys; rows=(json.loads(line) for line in sys.stdin if line.strip()); sys.exit(0 if any(x.get("name")==sys.argv[1] for x in rows) else 1)' "$INSTANCE"
@@ -22,28 +33,75 @@ case "${1:-build}" in
     if instance_exists; then "$LIMA_BIN" delete --force "$INSTANCE"; fi
     exit 0
     ;;
-  build) ;;
-  *) echo "Usage: $0 [build|stop|delete]" >&2; exit 2 ;;
+  build) [ $# -gt 0 ] && shift ;;
 esac
 
+bins=("$@")
+for b in ${bins[@]+"${bins[@]}"}; do
+  if ! [[ "$b" =~ ^[a-z][a-z0-9_-]*$ ]]; then
+    echo "Usage: $0 [build] [BIN...] | stop | delete" >&2
+    exit 2
+  fi
+done
+if [ ${#bins[@]} -eq 0 ]; then bins=(skatelet skate); fi
+
 if ! instance_exists; then
-  rendered=$(mktemp -t skate-builder.XXXXXX.yaml)
-  trap 'rm -f "$rendered"' EXIT
-  REPO_PATH="$REPO_ROOT" TEMPLATE="$SCRIPT_DIR/lima/builder.yaml" OUTPUT="$rendered" python3 - <<'PY'
-import json, os, pathlib
-source = pathlib.Path(os.environ["TEMPLATE"]).read_text()
-path = json.dumps(os.environ["REPO_PATH"])
-pathlib.Path(os.environ["OUTPUT"]).write_text(source.replace("__REPO_PATH__", path[1:-1]))
-PY
-  "$LIMA_BIN" start --name "$INSTANCE" --tty=false "$rendered"
-else
-  status=$(instance_status)
-  if [ "$status" != Running ]; then "$LIMA_BIN" start "$INSTANCE"; fi
+  "$LIMA_BIN" start --name "$INSTANCE" --tty=false "$SCRIPT_DIR/lima/builder.yaml"
+elif [ "$(instance_status)" != Running ]; then
+  "$LIMA_BIN" start "$INSTANCE"
 fi
 
-"$LIMA_BIN" shell "$INSTANCE" -- bash -lc 'export PATH="$HOME/.cargo/bin:$PATH" CARGO_TARGET_DIR="$HOME/cargo-target"; cd /mnt/skate && cargo build --release --locked --bin skatelet --bin skate'
-mkdir -p "$REPO_ROOT/target/linux-aarch64"
-remote_home=$("$LIMA_BIN" shell "$INSTANCE" -- sh -lc 'printf %s "$HOME"')
-"$LIMA_BIN" copy "$INSTANCE:$remote_home/cargo-target/release/skatelet" "$REPO_ROOT/target/linux-aarch64/skatelet"
-"$LIMA_BIN" copy "$INSTANCE:$remote_home/cargo-target/release/skate" "$REPO_ROOT/target/linux-aarch64/skate"
-printf 'Linux binaries: %s\n' "$REPO_ROOT/target/linux-aarch64/skatelet" "$REPO_ROOT/target/linux-aarch64/skate"
+# A tar of the checkout: a git bundle of HEAD and its tags (skate's version comes from
+# git, and skate and skatelet must report the same one), the list of tracked files
+# deleted in the working tree, and every other tracked or untracked file as it is now.
+stage=$(mktemp -d -t lima-build.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+checkout_tar() {
+  (
+    cd "$REPO_ROOT"
+    git bundle create "$stage/.lima-build.bundle" HEAD --tags 2>/dev/null
+    git ls-files -z --deleted > "$stage/.lima-build.deleted"
+    {
+      git ls-files -z --cached --others --exclude-standard \
+        | python3 -c 'import os,sys; sys.stdout.buffer.write(b"".join(p+b"\0" for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.isfile(p)))'
+    } > "$stage/files"
+    export COPYFILE_DISABLE=1
+    tar --no-xattrs --null -T "$stage/files" -cf "$stage/checkout.tar"
+    tar --no-xattrs -C "$stage" -rf "$stage/checkout.tar" .lima-build.bundle .lima-build.deleted
+  )
+  cat "$stage/checkout.tar"
+}
+
+out="/tmp/lima-build-out-$$"
+bin_args=$(printf -- '--bin %q ' "${bins[@]}")
+echo "Building ${bins[*]} from $REPO_ROOT in $INSTANCE"
+# One build at a time: the source dir and cargo cache in the VM are shared.
+checkout_tar | "$LIMA_BIN" shell "$INSTANCE" -- bash -lc "
+  set -euo pipefail
+  export PATH=\"\$HOME/.cargo/bin:\$PATH\" CARGO_TARGET_DIR=\"\$HOME/cargo-target\"
+  exec 9>\"\$HOME/.lima-build.lock\"
+  flock 9
+  src=\"\$HOME/skate-src\" in=\"\$HOME/skate-src.in\"
+  rm -rf \"\$src\" \"\$in\" && mkdir -p \"\$src\" \"\$in\"
+  tar -xf - -C \"\$in\"
+  # check out the same commit, then lay the working tree's files over it
+  git -C \"\$src\" init -q
+  git -C \"\$src\" fetch -q --tags \"\$in/.lima-build.bundle\" HEAD
+  git -C \"\$src\" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+  (cd \"\$src\" && xargs -0 rm -f -- < \"\$in/.lima-build.deleted\")
+  rm -f \"\$in/.lima-build.bundle\" \"\$in/.lima-build.deleted\"
+  cp -a \"\$in/.\" \"\$src/\"
+  rm -rf \"\$in\"
+  cd \"\$src\"
+  cargo build --release --locked $bin_args
+  mkdir -p $out
+  for b in ${bins[*]}; do cp \"\$CARGO_TARGET_DIR/release/\$b\" $out/; done
+"
+
+mkdir -p "$OUT_DIR"
+for b in "${bins[@]}"; do
+  "$LIMA_BIN" copy "$INSTANCE:$out/$b" "$OUT_DIR/$b"
+done
+"$LIMA_BIN" shell "$INSTANCE" -- rm -rf "$out"
+printf 'Linux binaries:\n'
+printf '  %s\n' "${bins[@]/#/$OUT_DIR/}"
