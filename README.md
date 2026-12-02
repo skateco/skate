@@ -449,10 +449,12 @@ images set.
 
 ## Test clusters
 
-For Linux builds on an Apple Silicon Mac, run `make linux-build`. This builds
-`skate` and `skatelet` in the persistent `skate-builder` Lima VM and copies them
-to `target/linux-aarch64/`. Stop it with `hack/lima-build stop`; the VM keeps its
-Rust build cache for later runs.
+For Linux builds on an Apple Silicon Mac, run `make linux-build`. This copies the
+current checkout, including uncommitted and untracked files, into the persistent
+`skate-builder` Lima VM, builds `skate` and `skatelet` there, and copies them to
+`target/linux-aarch64/`. Build only some binaries with `hack/lima-build skatelet`.
+It works from any worktree; builds share the VM's cache and run one at a time. Stop
+the VM with `hack/lima-build stop`; it keeps its Rust build cache for later runs.
 
 To create a Lima test cluster, provide an SSH key and run:
 

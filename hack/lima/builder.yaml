@@ -1,13 +1,10 @@
-# Render __REPO_PATH__ in hack/lima-build before starting the builder.
+# The build VM for hack/lima-build, which copies the checkout in on each build.
 base: template:ubuntu-24.04
 vmType: vz
 cpus: 4
 memory: 8GiB
 disk: 40GiB
-mounts:
-  - location: __REPO_PATH__
-    mountPoint: /mnt/skate
-    writable: false
+mounts: []
 containerd:
   system: false
   user: false
