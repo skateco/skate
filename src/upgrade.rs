@@ -5,7 +5,8 @@ use crate::config::{Cluster, Node};
 use crate::create::node::ensure_pinned_region;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::node_client::{NodeClient, NodeClients, skatelet_release_url};
+use crate::github;
+use crate::node_client::{NodeClient, NodeClients, skatelet_release_url_for_tag};
 use crate::node_spec::NodeSpec;
 use crate::skate::{ConfigFileArgs, Platform};
 use anyhow::{anyhow, bail};
@@ -34,7 +35,7 @@ pub struct NodeArgs {
     pub name: String,
     #[arg(
         long,
-        long_help = "Install this local skatelet binary instead of the latest release. It must be built for the node's platform."
+        long_help = "Install this local skatelet binary instead of the release matching this skate's version. It must be built for the node's platform."
     )]
     pub skatelet_binary: Option<String>,
 }
@@ -121,18 +122,41 @@ pub(crate) async fn converge_node(
     conn.admin_provision(admin, binary, &spec_json).await
 }
 
-/// The skatelet binary to install: a local file, or the latest release for the
-/// node's platform from GitHub.
+/// The release tag this skate was built from, or None for an untagged build.
+fn cli_release_tag() -> Option<&'static str> {
+    Some(crate::build::TAG).filter(|t| !t.is_empty())
+}
+
+/// The skatelet binary to install: a local file, or the node platform's skatelet from
+/// the GitHub release tagged with this skate's own version, prereleases included.
 pub(crate) async fn skatelet_binary(
     platform: &Platform,
     local: Option<&str>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    skatelet_binary_from(&github::Client::new(), platform, local, cli_release_tag()).await
+}
+
+async fn skatelet_binary_from(
+    github_client: &github::Client,
+    platform: &Platform,
+    local: Option<&str>,
+    cli_tag: Option<&str>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     if let Some(path) = local {
         let path = shellexpand::tilde(path).to_string();
         return Ok(std::fs::read(&path).map_err(|e| anyhow!("failed to read {}: {}", path, e))?);
     }
-    let (version, url) = skatelet_release_url(platform).await?;
-    println!("downloading skatelet version {} from {}", version, url);
+    let tag = cli_tag.ok_or_else(|| {
+        anyhow!(
+            "this skate ({}) is not a tagged release, so no skatelet release matches it; pass --skatelet-binary with a skatelet built for the node's platform",
+            crate::util::version(false)
+        )
+    })?;
+    let url = skatelet_release_url_for_tag(github_client, platform, tag).await?;
+    println!(
+        "downloading skatelet {} (matching this skate) from {}",
+        tag, url
+    );
     let archive = download_release_archive(&url).await?;
     Ok(skatelet_from_archive(&archive).map_err(|e| anyhow!("{}: {:#}", url, e))?)
 }
@@ -444,5 +468,165 @@ mod tests {
         assert!(err.contains(&url), "{err}");
         assert!(err.contains("200"), "{err}");
         assert!(err.contains("HTML page"), "{err}");
+    }
+
+    type Routes = Vec<(String, &'static str, Vec<u8>)>;
+    type Requested = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Serves GitHub-like responses by request path on a local port until the test
+    /// ends; `routes` gets the server's base URL. Returns the base URL and the log of
+    /// requested paths. An unknown path is a 404.
+    async fn serve_paths(routes: impl FnOnce(&str) -> Routes) -> (String, Requested) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = routes(&base);
+        let requested: Requested = Default::default();
+        let log = requested.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                log.lock().unwrap().push(path.clone());
+                let (status, content_type, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, ct, body)| ("200 OK", *ct, body.clone()))
+                    .unwrap_or(("404 Not Found", "application/json", b"{}".to_vec()));
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(head.as_bytes()).await.unwrap();
+                sock.write_all(&body).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+        (base, requested)
+    }
+
+    const RC: &str = "v1.2.0-rc.1";
+    const UBUNTU_ASSET: &str = "skatelet-x86_64-unknown-linux-gnu.tar.gz";
+
+    /// A GitHub API whose only release is the prerelease `RC`, listing `assets`, each of
+    /// which downloads as a skatelet archive naming its release.
+    async fn rc_release_api(assets: &'static [&'static str]) -> (github::Client, Requested) {
+        let (base, requested) = serve_paths(|base| {
+            let release = serde_json::json!({
+                "tag_name": RC,
+                "prerelease": true,
+                "assets": assets.iter().map(|name| serde_json::json!({
+                    "name": name,
+                    "browser_download_url": format!("{base}/download/{RC}/{name}"),
+                })).collect::<Vec<_>>(),
+            });
+            let mut routes: Routes = vec![(
+                format!("/releases/tags/{RC}"),
+                "application/json",
+                release.to_string().into_bytes(),
+            )];
+            for name in assets {
+                routes.push((
+                    format!("/download/{RC}/{name}"),
+                    "application/octet-stream",
+                    tar_gz(&[("skatelet", format!("skatelet {RC}").as_bytes())]),
+                ));
+            }
+            routes
+        })
+        .await;
+        (github::Client::with_repo_api(&base), requested)
+    }
+
+    fn requested(r: &Requested) -> Vec<String> {
+        r.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn upgrade_downloads_the_skatelet_of_the_matching_prerelease() {
+        let (client, log) = rc_release_api(&[UBUNTU_ASSET]).await;
+        let binary = skatelet_binary_from(&client, &ubuntu(), None, Some(RC))
+            .await
+            .unwrap();
+        assert_eq!(binary, format!("skatelet {RC}").as_bytes());
+        assert_eq!(
+            requested(&log),
+            vec![
+                format!("/releases/tags/{RC}"),
+                format!("/download/{RC}/{UBUNTU_ASSET}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_fails_without_a_matching_release_and_does_not_fall_back() {
+        let (client, log) = rc_release_api(&[UBUNTU_ASSET]).await;
+        let err = skatelet_binary_from(&client, &ubuntu(), None, Some("v1.3.0-rc.2"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no published release with tag v1.3.0-rc.2"),
+            "{err}"
+        );
+        assert!(err.contains("--skatelet-binary"), "{err}");
+        // only the exact tag was looked up: no latest release, no download
+        assert_eq!(
+            requested(&log),
+            vec!["/releases/tags/v1.3.0-rc.2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_fails_without_a_matching_platform_asset_and_does_not_fall_back() {
+        let (client, log) = rc_release_api(&["skatelet-aarch64-unknown-linux-gnu.tar.gz"]).await;
+        let err = skatelet_binary_from(&client, &ubuntu(), None, Some(RC))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "release {RC} has no skatelet asset {UBUNTU_ASSET}"
+            )),
+            "{err}"
+        );
+        assert!(err.contains("--skatelet-binary"), "{err}");
+        assert_eq!(requested(&log), vec![format!("/releases/tags/{RC}")]);
+    }
+
+    #[tokio::test]
+    async fn upgrade_of_an_untagged_build_needs_a_local_binary() {
+        let (client, log) = rc_release_api(&[UBUNTU_ASSET]).await;
+        let err = skatelet_binary_from(&client, &ubuntu(), None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a tagged release"), "{err}");
+        assert!(err.contains("--skatelet-binary"), "{err}");
+        assert!(requested(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_skatelet_binary_bypasses_release_lookup() {
+        let (client, log) = rc_release_api(&[UBUNTU_ASSET]).await;
+        let path = std::env::temp_dir().join(format!("skatelet-local-{}", std::process::id()));
+        std::fs::write(&path, b"local skatelet").unwrap();
+        let binary = skatelet_binary_from(
+            &client,
+            &ubuntu(),
+            Some(path.to_str().unwrap()),
+            Some("v9.9.9"),
+        )
+        .await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(binary.unwrap(), b"local skatelet");
+        assert!(requested(&log).is_empty());
     }
 }

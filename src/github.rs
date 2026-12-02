@@ -1,33 +1,58 @@
 use crate::skate::Platform;
-use anyhow::anyhow;
-use semver::Version;
+use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::error::Error;
 // Name your user agent after your app?
 static APP_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
 
+const SKATE_REPO_API: &str = "https://api.github.com/repos/skateco/skate";
+
 pub struct Client {
     reqwest_client: reqwest::Client,
+    repo_api: String,
 }
 impl Client {
     pub fn new() -> Self {
+        Self::with_repo_api(SKATE_REPO_API)
+    }
+
+    /// A client for the GitHub REST API of the repository at `repo_api`
+    /// (`https://api.github.com/repos/<owner>/<repo>`).
+    pub fn with_repo_api(repo_api: &str) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(APP_USER_AGENT)
             .build()
             .unwrap();
         Client {
             reqwest_client: client,
+            repo_api: repo_api.trim_end_matches('/').to_string(),
         }
     }
-    pub async fn get_latest_release(&self) -> Result<Release, reqwest::Error> {
-        // From the documentation (https://docs.github.com/en/rest/releases/releases?apiVersion=2022-11-28)
-        // "The latest release is the most recent non-prerelease, non-draft release, sorted by the created_at attribute."
-        self.reqwest_client
-            .get("https://api.github.com/repos/skateco/skate/releases/latest")
+
+    /// The published release with exactly this tag, prereleases included. A missing
+    /// release is an error naming the tag.
+    pub async fn get_release_by_tag(&self, tag: &str) -> anyhow::Result<Release> {
+        let url = format!("{}/releases/tags/{}", self.repo_api, tag);
+        let resp = self
+            .reqwest_client
+            .get(&url)
             .send()
-            .await?
-            .json::<Release>()
             .await
+            .map_err(|e| anyhow!("failed to look up release {}: {}", tag, e))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            bail!("no published release with tag {} ({})", tag, url);
+        }
+        if !status.is_success() {
+            bail!(
+                "failed to look up release {}: HTTP {} ({})",
+                tag,
+                status,
+                url
+            );
+        }
+        resp.json::<Release>()
+            .await
+            .map_err(|e| anyhow!("invalid response for release {} ({}): {}", tag, url, e))
     }
 }
 
@@ -52,26 +77,16 @@ pub struct Release {
 }
 
 impl Release {
-    pub fn version(&self) -> Result<Version, Box<dyn Error>> {
-        if self.tag_name.is_none() {
-            return Err(anyhow!("missing tag_name field in response").into());
-        }
-        let result = Version::parse(
-            self.tag_name
-                .as_ref()
-                .unwrap()
-                .as_str()
-                .strip_prefix("v")
-                .unwrap_or(""),
-        )?;
-        Ok(result)
+    /// The skatelet release asset name for `platform`.
+    pub fn skatelet_archive_name(platform: &Platform) -> String {
+        let (dl_arch, dl_os, dl_gnu) = platform.arch_as_linux_target_triple();
+        format!("skatelet-{dl_arch}-{dl_os}-{dl_gnu}.tar.gz")
     }
 
     pub fn find_skatelet_archive(&self, platform: &Platform) -> Option<String> {
         self.assets.as_ref()?;
+        let filename = Self::skatelet_archive_name(platform);
         let asset = self.assets.as_ref().unwrap().iter().find(|asset| {
-            let (dl_arch, dl_os, dl_gnu) = platform.arch_as_linux_target_triple();
-            let filename = format!("skatelet-{dl_arch}-{dl_os}-{dl_gnu}.tar.gz");
             if asset.name.is_none() {
                 return false;
             }
@@ -93,30 +108,5 @@ impl Release {
         asset?;
 
         Some(asset.unwrap().browser_download_url.clone().unwrap())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::github::Client;
-    use std::env;
-
-    #[tokio::test]
-    async fn test_get_release() {
-        if env::var("GITHUB_ACTIONS").is_ok() {
-            println!(
-                "skipping test_get_release since running in action, doesn't seem to work there"
-            );
-            return;
-        }
-        let client = Client::new();
-        let release = client.get_latest_release().await;
-
-        assert!(release.is_ok(), "{:?}", release.err());
-        let release = release.unwrap();
-
-        println!("{:?}", release);
-        let version = release.version();
-        assert!(version.is_ok(), "{:?}", version.err());
     }
 }
