@@ -18,7 +18,6 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::Itertools;
 use russh::{ChannelMsg, CryptoVec};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fmt;
@@ -26,9 +25,6 @@ use std::fmt::{Debug, Formatter};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::mpsc;
-
-// TODO - move this to a config file
-const FALLBACK_SKATELET_VERSION: &str = "v0.1.55";
 
 /// Operations on one node.
 ///
@@ -398,39 +394,33 @@ pub(crate) async fn gateway_logs(
     Ok(())
 }
 
-/// The latest skatelet release for `platform`: its version and archive URL.
-pub(crate) async fn skatelet_release_url(
+/// The skatelet archive URL for `platform` in the release tagged exactly `tag`,
+/// prereleases included. There is no fallback: a missing
+/// release or platform asset is an error naming the tag and the asset.
+pub(crate) async fn skatelet_release_url_for_tag(
+    github_client: &github::Client,
     platform: &Platform,
-) -> Result<(Version, String), Box<dyn Error>> {
-    let github_client = github::Client::new();
-    let resp = github_client.get_latest_release().await?;
-
-    let version = match resp.version() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("ERROR: failed to get skatelet version: {}", e);
-            eprintln!(
-                "ERROR: falling back to version {}",
-                FALLBACK_SKATELET_VERSION
-            );
-            Version::parse(FALLBACK_SKATELET_VERSION.strip_prefix('v').unwrap())?
-        }
-    };
-
-    let download_url = match resp.find_skatelet_archive(platform) {
-        Some(url) => url,
-        None => {
-            eprintln!("ERROR: failed to find skatelet archive for platform");
-            eprintln!("ERROR: falling back to blind url download");
-
-            let (dl_arch, dl_os, dl_gnu) = platform.arch_as_linux_target_triple();
-            format!(
-                "https://github.com/skateco/skate/releases/download/v{version}/skatelet-{dl_arch}-{dl_os}-{dl_gnu}.tar.gz"
-            )
-        }
-    };
-
-    Ok((version, download_url))
+    tag: &str,
+) -> anyhow::Result<String> {
+    let asset = github::Release::skatelet_archive_name(platform);
+    let hint = "pass --skatelet-binary with a skatelet built for the node's platform to install one without a release";
+    let release = github_client.get_release_by_tag(tag).await.map_err(|e| {
+        anyhow!(
+            "no skatelet release matching this skate ({}): {:#}; {}",
+            tag,
+            e,
+            hint
+        )
+    })?;
+    release.find_skatelet_archive(platform).ok_or_else(|| {
+        anyhow!(
+            "release {} has no skatelet asset {} for platform {}; {}",
+            tag,
+            asset,
+            platform,
+            hint
+        )
+    })
 }
 
 impl Debug for RealSsh {

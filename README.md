@@ -63,6 +63,31 @@ Or leeroy jenkins it:
 curl -sL https://raw.githubusercontent.com/skateco/skate/refs/heads/main/hack/install-skate.sh | bash
 ```
 
+To install a specific release, including a prerelease, set `VERSION` to its GitHub tag:
+
+```shell
+curl -sL https://raw.githubusercontent.com/skateco/skate/refs/heads/main/hack/install-skate.sh \
+  | VERSION=v1.2.0-rc.1 bash
+```
+
+Without `VERSION`, the installer uses the latest stable release. The skatelet installer
+(`hack/install-skatelet.sh`) accepts the same `VERSION` selection.
+
+### Upgrading nodes
+
+`skate create node` and `skate upgrade node <name>` install the skatelet from the GitHub release whose tag matches
+the running `skate` (shown by `skate --version`), prereleases included. A `v1.2.0-rc.1`
+skate installs the `v1.2.0-rc.1` skatelet. If that release, or its skatelet asset for the
+node's platform, isn't published, the command fails and installs nothing; it never falls
+back to another release. A skate built from an untagged commit has no matching release.
+
+To install a skatelet you built yourself instead, for any skate version, pass it with
+`--skatelet-binary`. It must be built for the node's platform:
+
+```shell
+skate upgrade node node-1 --skatelet-binary ./target/x86_64-unknown-linux-gnu/release/skatelet
+```
+
 ### Built on
 - Podman
 - Openresty
