@@ -1,4 +1,4 @@
-use crate::get::lister::{NameFilters, export_manifest};
+use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
 use k8s_openapi::api::networking::v1::Ingress;
@@ -52,11 +52,7 @@ impl From<ObjectListItem> for IngressListItem {
             address,
             ports,
             age,
-            manifest: item
-                .manifest
-                .as_ref()
-                .map(export_manifest)
-                .unwrap_or_default(),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }

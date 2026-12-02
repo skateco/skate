@@ -31,7 +31,7 @@ use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetLister;
 use crate::get::deployment::DeploymentLister;
 use crate::get::ingress::IngressListItem;
-use crate::get::lister::{Lister, NameFilters, ResourceLister};
+use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
 use crate::get::node::NodeLister;
 use crate::get::pod::PodLister;
 use crate::get::pvc::PvcListItem;
@@ -73,6 +73,15 @@ impl<'a, T: Serialize> Serialize for GetListV1<'a, T> {
 }
 
 impl OutputFormat {
+    /// Prints `value` as json or yaml; `Name` has no table for it and prints yaml.
+    pub fn print_serialized<T: Serialize>(self, value: &T) {
+        match self {
+            OutputFormat::Json => println!("{}", serde_json::to_string_pretty(value).unwrap()),
+            OutputFormat::Yaml | OutputFormat::Name => {
+                println!("{}", serde_yaml::to_string(value).unwrap())
+            }
+        }
+    }
     pub fn print_one<T: Tabled + Serialize>(self, object: &T) {
         match self {
             OutputFormat::Json => {
@@ -122,6 +131,11 @@ pub struct GetObjectArgs {
         long_help = "List resources in every namespace except skate's internal `skate` namespace. This is the default without -n; `get all` also lists StorageClasses and ClusterIssuers."
     )]
     pub(crate) all_namespaces: bool,
+    #[arg(
+        long,
+        long_help = "With -o yaml or json, print each manifest as you applied it, without what `skate apply` added (the `<name>.<namespace>` form of Secret names and references, `skate.io/*` labels and annotations, `metadata.generation`), so `skate apply -f` accepts it again. Without it, the stored record prints. No effect on pods, nodes or tables."
+    )]
+    pub(crate) neat: bool,
     #[arg()]
     pub(crate) id: Option<String>,
     #[arg(long, short, long_help = "Output format. One of: (json, yaml, name)")]
@@ -161,7 +175,7 @@ pub enum GetCommands {
     Pvc(GetObjectArgs),
     /// Every resource kind `skate apply` takes, except Pods: Deployments, DaemonSets,
     /// CronJobs, Services, Ingresses, Secrets, PVCs, StorageClasses and ClusterIssuers.
-    /// With `-o yaml`, the output can be applied again.
+    /// With `-o yaml --neat`, the output can be applied again.
     #[command()]
     All(GetAllArgs),
 }
@@ -212,8 +226,22 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         }
 
         let output_format = args.output.clone().unwrap_or(OutputFormat::Name);
+        let one = args.id.is_some() && objects.len() == 1;
 
-        if args.id.is_some() && objects.len() == 1 {
+        if args.neat && !matches!(output_format, OutputFormat::Name) {
+            // the items serialize as their stored manifest
+            let manifests: Vec<serde_yaml::Value> = objects
+                .iter()
+                .map(|o| export_manifest(&serde_yaml::to_value(o).expect("failed to serialize")))
+                .collect();
+            match one {
+                true => output_format.print_serialized(&manifests[0]),
+                false => output_format.print_serialized(&GetListV1 { items: &manifests }),
+            }
+            return;
+        }
+
+        if one {
             output_format.print_one(&objects[0]);
         } else {
             output_format.print_many(&objects);
@@ -315,7 +343,13 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             .await
     }
 
-    async fn get_pod(&self, global_args: GetArgs, args: GetObjectArgs) -> Result<(), SkateError> {
+    async fn get_pod(
+        &self,
+        global_args: GetArgs,
+        mut args: GetObjectArgs,
+    ) -> Result<(), SkateError> {
+        // a pod's manifest is rebuilt from podman, not stored by apply: nothing to undo
+        args.neat = false;
         let lister = PodLister {};
         self.get_objects(ResourceType::Pod, global_args, args, &lister)
             .await
@@ -341,7 +375,12 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             .await
     }
 
-    async fn get_nodes(&self, global_args: GetArgs, args: GetObjectArgs) -> Result<(), SkateError> {
+    async fn get_nodes(
+        &self,
+        global_args: GetArgs,
+        mut args: GetObjectArgs,
+    ) -> Result<(), SkateError> {
+        args.neat = false;
         let lister = NodeLister {};
         self.get_objects(ResourceType::Node, global_args, args, &lister)
             .await
@@ -498,6 +537,7 @@ mod tests {
             },
             namespace: Some("homepage".to_string()),
             all_namespaces: false,
+            neat: false,
             id: id.map(str::to_string),
             output: None,
         }

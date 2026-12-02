@@ -1,4 +1,4 @@
-use crate::get::lister::{NameFilters, export_manifest};
+use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
 use k8s_openapi::api::core::v1::Secret;
@@ -42,11 +42,7 @@ impl From<ObjectListItem> for SecretListItem {
             name: item.name.name.clone(),
             data,
             age: age(item.created_at),
-            manifest: item
-                .manifest
-                .as_ref()
-                .map(export_manifest)
-                .unwrap_or_default(),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }
@@ -93,9 +89,16 @@ mod tests {
         assert!(!output.contains("c2VjcmV0"));
         assert!(output.contains("token: <redacted>"));
         assert!(output.contains("password: <redacted>"));
-        // stored as `sample.default`, printed as applied
-        assert!(output.contains("name: sample\n"), "{output}");
-        assert!(!output.contains("sample.default"), "{output}");
-        assert!(!output.contains("skate.io/"), "{output}");
+        // without --neat: the stored record, named `sample.default`
+        assert!(output.contains("name: sample.default"), "{output}");
+        // with --neat: as applied, still redacted
+        let neat = serde_yaml::to_string(&crate::get::lister::export_manifest(
+            &serde_yaml::to_value(&list_item).unwrap(),
+        ))
+        .unwrap();
+        assert!(neat.contains("name: sample\n"), "{neat}");
+        assert!(!neat.contains("sample.default"), "{neat}");
+        assert!(!neat.contains("skate.io/"), "{neat}");
+        assert!(neat.contains("password: <redacted>"), "{neat}");
     }
 }

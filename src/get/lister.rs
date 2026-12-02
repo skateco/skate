@@ -102,7 +102,7 @@ pub(crate) fn export_manifest(manifest: &serde_yaml::Value) -> serde_yaml::Value
     }
 }
 
-fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, serde_yaml::Error> {
+pub(crate) fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, serde_yaml::Error> {
     match r {
         SupportedResources::Pod(x) => serde_yaml::to_value(x),
         SupportedResources::Deployment(x) => serde_yaml::to_value(x),

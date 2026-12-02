@@ -8,10 +8,10 @@ There is no way to dump a cluster's resources so they can be re-applied, for a b
 
 - New `skate get all` subcommand. It lists every user resource kind skate stores: Deployment, DaemonSet, CronJob, Service, Ingress, Secret, PersistentVolumeClaim, StorageClass and ClusterIssuer.
 - New `-A` / `--all-namespaces` flag on `skate get`. It lists every user namespace. Skate's internal resources in the `skate` namespace stay hidden, except the cluster-scoped kinds a user applies (StorageClass, ClusterIssuer).
-- With `-o yaml`, `get all` prints a multi-document YAML stream (`---`-separated). Each document can be applied with `skate apply -f`.
-- Exported manifests are cleaned of what `apply` added: Secret refs lose the `.<ns>` suffix, Secret names lose the `.<ns>` suffix, and skate's labels and annotations, `metadata.generation`, and the forwarded pod-template namespace and name are removed. The forced `skate` namespace on StorageClasses is removed too. Applying the export and then exporting again gives the same output.
+- With `-o yaml`, `get all` prints a multi-document YAML stream (`---`-separated).
+- New `--neat` flag on `skate get`. With it, manifests are cleaned of what `apply` added, and each document can be applied with `skate apply -f`. Without it, `-o yaml|json` prints the stored record as before, and `get all` hints at `--neat` on stderr. Cleaned manifests: Secret refs lose the `.<ns>` suffix, Secret names lose the `.<ns>` suffix, and skate's labels and annotations, `metadata.generation`, and the forwarded pod-template namespace and name are removed. The forced `skate` namespace on StorageClasses is removed too. Applying the export and then exporting again gives the same output.
 - Secrets are redacted by default. `get all --show-values` reads them over the admin credential, which asks for sudo, as `get secret --show-values` already does. Without it, the export prints a warning to stderr that the Secrets hold placeholder values.
-- `skate apply` also accepts a `kind: List` document and applies each item. Existing `get <kind> -o yaml` output can then be applied as well.
+- `skate apply` also accepts a `kind: List` document and applies each item. `skate get <kind> -o yaml --neat` output can then be applied as well.
 - `skate apply` schedules resources by kind dependency (StorageClass, PVC, Secret, ClusterIssuer, Service, workloads, Ingress), whatever the input order. Today only StorageClasses and PVCs are ordered, so a Deployment that comes before its Secret can fail to start.
 - Pods and Nodes are not exported: Pods belong to their workloads, and bare pods are not stored as manifests.
 

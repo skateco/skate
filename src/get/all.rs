@@ -33,6 +33,8 @@ use tabled::{Table, Tabled};
 pub(crate) const REDACTED_WARNING: &str =
     "warning: Secret values are redacted; re-run with --show-values for an export you can apply";
 
+pub(crate) const NEAT_HINT: &str = "hint: this output is the stored record and can't be re-applied as is; add --neat for manifests skate apply accepts";
+
 #[derive(Clone, Debug, Args)]
 #[command(mut_arg("id", |a| a.hide(true).value_parser(reject_name)))]
 pub struct GetAllArgs {
@@ -40,7 +42,7 @@ pub struct GetAllArgs {
     pub(crate) object: GetObjectArgs,
     #[arg(
         long,
-        long_help = "Print the Secrets' values instead of `<redacted>`, so the export can be applied. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin)."
+        long_help = "Print the Secrets' values instead of `<redacted>`, so an export taken with --neat can be applied. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin)."
     )]
     pub(crate) show_values: bool,
 }
@@ -71,11 +73,7 @@ impl From<ObjectListItem> for ClusterObjectListItem {
             namespace: item.name.namespace.clone(),
             name: item.name.name.clone(),
             age: age(item.created_at),
-            manifest: item
-                .manifest
-                .as_ref()
-                .map(export_manifest)
-                .unwrap_or_default(),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }
@@ -102,6 +100,7 @@ impl Section {
         title: &'static str,
         resource_type: ResourceType,
         mut items: Vec<T>,
+        neat: bool,
     ) -> Option<Self> {
         if items.is_empty() {
             return None;
@@ -113,10 +112,14 @@ impl Section {
             title,
             resource_type,
             table: table.to_string(),
-            // the items serialize as their (exported) manifest
+            // the items serialize as their stored manifest
             manifests: items
                 .iter()
                 .map(|i| serde_yaml::to_value(i).expect("failed to serialize manifest"))
+                .map(|m| match neat {
+                    true => export_manifest(&m),
+                    false => m,
+                })
                 .collect(),
         })
     }
@@ -159,36 +162,43 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             "deployments",
             ResourceType::Deployment,
             DeploymentLister {}.list(ResourceType::Deployment, args, state),
+            args.neat,
         ),
         Section::new(
             "daemonsets",
             ResourceType::DaemonSet,
             DaemonsetLister {}.list(ResourceType::DaemonSet, args, state),
+            args.neat,
         ),
         Section::new(
             "cronjobs",
             ResourceType::CronJob,
             ResourceLister::<CronListItem>::new().list(ResourceType::CronJob, args, state),
+            args.neat,
         ),
         Section::new(
             "services",
             ResourceType::Service,
             ResourceLister::<ServiceListItem>::new().list(ResourceType::Service, args, state),
+            args.neat,
         ),
         Section::new(
             "ingresses",
             ResourceType::Ingress,
             ResourceLister::<IngressListItem>::new().list(ResourceType::Ingress, args, state),
+            args.neat,
         ),
         Section::new(
             "secrets",
             ResourceType::Secret,
             ResourceLister::<SecretListItem>::new().list(ResourceType::Secret, args, state),
+            args.neat,
         ),
         Section::new(
             "persistentvolumeclaims",
             ResourceType::PersistentVolumeClaim,
             pvcs,
+            args.neat,
         ),
     ];
     let ns = args.namespace.as_deref();
@@ -212,11 +222,13 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             "storageclasses",
             ResourceType::StorageClass,
             classes,
+            args.neat,
         ));
         sections.push(Section::new(
             "clusterissuers",
             ResourceType::ClusterIssuer,
             issuers,
+            args.neat,
         ));
     }
     sections
@@ -269,6 +281,16 @@ pub(crate) fn redaction_warning(
     (export && !show_values && secrets).then_some(REDACTED_WARNING)
 }
 
+/// The stderr hint for a yaml or json `get all` without `--neat` (design D6).
+pub(crate) fn neat_hint(
+    sections: &[Section],
+    output: &Option<OutputFormat>,
+    neat: bool,
+) -> Option<&'static str> {
+    let export = matches!(output, Some(OutputFormat::Yaml | OutputFormat::Json));
+    (export && !neat && !sections.is_empty()).then_some(NEAT_HINT)
+}
+
 impl<D: GetDeps + RefreshDeps> Get<D> {
     pub(crate) async fn get_all(&self, args: GetAllArgs) -> Result<(), SkateError> {
         let config = Config::load(Some(args.object.config.skateconfig.clone()))?;
@@ -282,6 +304,9 @@ impl<D: GetDeps + RefreshDeps> Get<D> {
         );
         if let Some(warning) = redaction_warning(&sections, &output, args.show_values) {
             eprintln!("{warning}");
+        }
+        if let Some(hint) = neat_hint(&sections, &output, args.object.neat) {
+            eprintln!("{hint}");
         }
         Ok(())
     }
@@ -438,6 +463,7 @@ mod tests {
             },
             namespace: namespace.map(str::to_string),
             all_namespaces: namespace.is_none(),
+            neat: true,
             id: None,
             output: None,
         }
@@ -580,5 +606,38 @@ mod tests {
             }
             assert_eq!(resource_hash(&fixed), record.manifest_hash, "{rt} {name}");
         }
+    }
+
+    #[test]
+    fn sections_print_the_stored_record_without_neat() {
+        let raw_args = GetObjectArgs {
+            neat: false,
+            ..args(None)
+        };
+        let raw = render(
+            &collect_sections(&state(), &raw_args),
+            Some(OutputFormat::Yaml),
+            None,
+        );
+        assert!(raw.contains("skate.io/"), "{raw}");
+        let neat = render(
+            &collect_sections(&state(), &args(None)),
+            Some(OutputFormat::Yaml),
+            None,
+        );
+        assert!(!neat.contains("skate.io/"), "{neat}");
+    }
+
+    #[test]
+    fn neat_hint_only_for_exports_without_neat() {
+        let sections = collect_sections(&state(), &args(None));
+        let yaml = Some(OutputFormat::Yaml);
+        let json = Some(OutputFormat::Json);
+        assert_eq!(neat_hint(&sections, &yaml, false), Some(NEAT_HINT));
+        assert_eq!(neat_hint(&sections, &json, false), Some(NEAT_HINT));
+        assert_eq!(neat_hint(&sections, &yaml, true), None);
+        assert_eq!(neat_hint(&sections, &None, false), None);
+        assert_eq!(neat_hint(&sections, &Some(OutputFormat::Name), false), None);
+        assert_eq!(neat_hint(&[], &yaml, false), None);
     }
 }

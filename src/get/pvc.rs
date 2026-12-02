@@ -1,4 +1,4 @@
-use crate::get::lister::{NameFilters, export_manifest};
+use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::storage::{
     describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
@@ -61,11 +61,7 @@ impl From<ObjectListItem> for PvcListItem {
                 c => c.join(", "),
             },
             age: age(item.created_at),
-            manifest: item
-                .manifest
-                .as_ref()
-                .map(export_manifest)
-                .unwrap_or_default(),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }
@@ -190,6 +186,7 @@ mod tests {
             },
             namespace: Some("web".into()),
             all_namespaces: false,
+            neat: false,
             id: None,
             output: None,
         };

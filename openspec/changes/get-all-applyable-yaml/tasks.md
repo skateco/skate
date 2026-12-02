@@ -35,6 +35,13 @@
 - [x] 6.3 On a sind or dev cluster with a Deployment using `envFrom` Secrets, run `skate get all -A -o yaml --show-values > all.yaml`, then `skate apply -f all.yaml`. Verify that apply reports no changes and no admission errors, and that a second export diffs clean against `all.yaml`.
 - [x] 6.4 Look into whether `apply` should refuse Secrets whose values are all `<redacted>` (design risk). Record the decision as a follow-up issue or TODO.md entry instead of implementing it here.
 
+## 7. Opt-in cleanup with `--neat`
+
+- [x] 7.1 Add `--neat` to `GetObjectArgs` and thread it to the manifest-producing listers and `get all`, so `export_manifest` runs only with the flag (design D2). Verify with tests that `get deployment -o yaml` prints the stored record by default (qualified refs, `skate.io/*` labels) and the cleaned manifest with `--neat`, and update the existing 3.1/3.2/5.5 tests to pass `--neat`.
+- [x] 7.2 Print the stderr hint when `get all` prints yaml or json without `--neat` (design D6). Verify with a unit test of the condition.
+- [x] 7.3 Update README's "Exporting resources" section and backup example, and the `get all` / `--neat` help text, to use `--neat`. Drop the note that `get -o yaml` no longer shows `skate.io/*` labels. Verify that the README commands match `--help`.
+- [x] 7.4 Run `cargo test`, `cargo fmt --check` and `cargo clippy`. Then, only after the user confirms again, re-run the round-trip with `--neat` on a fresh `sind-e2e` cluster with an isolated HOME: export, re-apply unchanged, identical re-export, and the raw export showing the hint.
+
 ## Workflow follow-up
 
 - Archive the change after review and merge.

@@ -1,5 +1,5 @@
 use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters, export_manifest};
+use crate::get::lister::{Lister, NameFilters};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::{PodParent, PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
@@ -128,12 +128,7 @@ impl Lister<DeploymentListItem> for DeploymentLister {
                     up_to_date: all_pods.len().to_string(),
                     available: health_pods.to_string(),
                     age: its_age,
-                    manifest: d
-                        .object
-                        .manifest
-                        .as_ref()
-                        .map(export_manifest)
-                        .unwrap_or_default(),
+                    manifest: d.object.manifest.clone().unwrap_or_default(),
                 }
             })
             .collect()
@@ -177,6 +172,7 @@ mod tests {
             },
             namespace: Some("web".into()),
             all_namespaces: false,
+            neat: false,
             id: Some("api".into()),
             output: None,
         };
@@ -187,7 +183,18 @@ mod tests {
             (rows[0].namespace.as_str(), rows[0].name.as_str()),
             ("web", "api")
         );
-        let yaml = serde_yaml::to_string(&rows[0]).unwrap();
+        // without --neat the row serializes as the stored record
+        let raw = serde_yaml::to_string(&rows[0]).unwrap();
+        assert!(raw.contains("skate.io/"), "{raw}");
+        assert!(
+            raw.contains("db.web") && raw.contains("app-env.web"),
+            "{raw}"
+        );
+        // with --neat, as the user applied it
+        let yaml = serde_yaml::to_string(&crate::get::lister::export_manifest(
+            &serde_yaml::to_value(&rows[0]).unwrap(),
+        ))
+        .unwrap();
         assert!(!yaml.contains("skate.io/"), "{yaml}");
         assert!(
             !yaml.contains("db.web") && !yaml.contains("app-env.web"),

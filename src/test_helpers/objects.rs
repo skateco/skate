@@ -154,5 +154,8 @@ pub fn stored_record(
         .labels
         .get_or_insert_default()
         .insert(SkateLabels::Hash.to_string(), hash);
-    crate::object_list_item::ObjectListItem::try_from(&r).unwrap()
+    let mut item = crate::object_list_item::ObjectListItem::try_from(&r).unwrap();
+    // nodes store the bare manifest, not the tagged `SupportedResources` enum
+    item.manifest = Some(crate::get::lister::to_manifest(&r).unwrap());
+    item
 }

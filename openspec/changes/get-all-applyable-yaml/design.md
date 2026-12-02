@@ -34,10 +34,12 @@ Put the inverse beside the code it inverts, so a change to one shows up next to 
 
 *Alternative:* store the user's original manifest next to the fixed-up one on each node. Rejected: it changes the node store and skatelet protocol, and records that already exist would still need this inverse.
 
-### D2: Clean every `get -o yaml|json`, not only `get all`
-Run the manifest-producing listers (Deployment, DaemonSet, CronJob, Service, Ingress, Secret, PVC) through one `export_manifest(&Value) -> Value`. It parses the value into `SupportedResources`, runs `unfixup` and serializes the result. If parsing fails, the manifest prints unchanged and a warning goes to stderr. `get deployment -o yaml` and `get all` then agree, and either output can be applied. The table columns still read the stored manifest, so status columns are unchanged.
+### D2: Cleanup behind `--neat`
+`--neat` is a flag on `GetObjectArgs`, so every `get` subcommand and `get all` accept it. Only when it is set do the manifest-producing listers (Deployment, DaemonSet, CronJob, Service, Ingress, Secret, PVC) and `get all` run each manifest through one `export_manifest(&Value) -> Value`. Without it, the stored manifest prints unchanged, as before this change. The flag has no effect on Pods, Nodes or table output. It parses the value into `SupportedResources`, runs `unfixup` and serializes the result. If parsing fails, the manifest prints unchanged and a warning goes to stderr. With `--neat`, `get deployment -o yaml` and `get all` agree, and either output can be applied. The table columns still read the stored manifest, so status columns are unchanged.
 
-*Trade-off:* the hash and generation no longer show in `-o yaml`. Every `skate.io/` key is stripped, not a fixed list of the keys skate adds today: the prefix is reserved for skate, and a fixed list would leak any bookkeeping key added later (a leaked `skate.io/home-node` would pin a restored PVC to a node that may not exist).
+*Alternative:* clean by default. Rejected: it changed the existing `get -o yaml` output, which scripts and debugging rely on to see the stored record (hash, generation, qualified names). `get all` follows the same rule, so one flag means the same thing everywhere. The cost is that the backup command needs `--neat`, so D6 hints at it.
+
+With `--neat`, every `skate.io/` key is stripped, not a fixed list of the keys skate adds today: the prefix is reserved for skate, and a fixed list would leak any bookkeeping key added later (a leaked `skate.io/home-node` would pin a restored PVC to a node that may not exist).
 
 ### D3: `get all` assembles typed sections
 `GetCommands::All(GetAllArgs)`, where `GetAllArgs` flattens `GetObjectArgs` and adds `--show-values`. The command refreshes state once: through `refreshed_state_with_secret_values` with `SecretValues::Include` on the admin path when `--show-values` is set, otherwise through the deploy path. It then runs the existing listers in the dependency order the spec gives. Output:
@@ -59,7 +61,7 @@ When a document has `kind: List` and an `items` sequence, each item is pushed th
 *Alternative:* rely on the export's document order. Rejected: it protects only `get all` output, not hand-written files, several `-f` files, or a single-kind List.
 
 ### D6: Warn on redacted exports
-When `get all -o yaml|json` runs without `--show-values` and prints at least one Secret, a line goes to stderr: `warning: Secret values are redacted; re-run with --show-values for an export you can apply`. stdout stays clean, so redirecting it to a file is safe.
+When `get all -o yaml|json` runs without `--show-values` and prints at least one Secret, a line goes to stderr: `warning: Secret values are redacted; re-run with --show-values for an export you can apply`. When `get all -o yaml|json` runs without `--neat`, another stderr line says the output is the stored record and to add `--neat` for manifests apply accepts. stdout stays clean, so redirecting it to a file is safe.
 
 ## Risks / Trade-offs
 

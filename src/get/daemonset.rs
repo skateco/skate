@@ -1,5 +1,5 @@
 use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters, export_manifest};
+use crate::get::lister::{Lister, NameFilters};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::{PodParent, PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
@@ -145,12 +145,7 @@ impl Lister<DaemonsetListItem> for DaemonsetLister {
                     available: "".to_string(),
                     node_selector,
                     age: age(created),
-                    manifest: d
-                        .object
-                        .manifest
-                        .as_ref()
-                        .map(export_manifest)
-                        .unwrap_or_default(),
+                    manifest: d.object.manifest.clone().unwrap_or_default(),
                 }
             })
             .collect()

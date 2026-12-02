@@ -381,24 +381,28 @@ deletes its PVCs and their volumes.
 
 `skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
 PVCs, Secrets, ClusterIssuers, Services, Deployments, DaemonSets, CronJobs and Ingresses.
-With `-o yaml` it prints one document per resource, in the order apply needs them,
-and the output can be applied again as is.
+With `-o yaml` it prints one document per resource, in the order apply needs them.
 
 ```shell
-skate get all -A                                  # a table per kind, every namespace
-skate get all -n web -o yaml                      # one namespace, Secrets redacted
-skate get all -A -o yaml --show-values > all.yaml # a full backup; asks for the sudo password
-skate apply -f all.yaml                           # restore it, here or on another cluster
+skate get all -A                                         # a table per kind, every namespace
+skate get all -n web -o yaml                             # the stored records
+skate get all -A -o yaml --neat --show-values > all.yaml # a full backup; asks for the sudo password
+skate apply -f all.yaml                                  # restore it, here or on another cluster
 ```
+
+By default, `-o yaml` and `-o json` print what skate stored, which `apply` changed:
+Secret names and references in the `<name>.<namespace>` form, `skate.io/*` labels and
+annotations, and `metadata.generation`. That output can't be applied again as is, and
+`get all` says so on stderr. `--neat`, on `get all` and on each kind, prints the
+manifests as you applied them instead (`skate.io/` is reserved for skate, so all of it
+is removed), and `skate apply -f` accepts them again. It has no effect on pods, nodes or
+tables.
 
 Without `--show-values`, Secrets print as `<redacted>` and stderr says so. `apply`
 refuses a Secret holding `<redacted>` values, so it never overwrites real ones.
 Volume data is not exported, only the PVC objects.
 
-The YAML that `skate get` prints, for `get all` and for each kind, is the manifest as
-you applied it. Skate's own changes are removed: the `<name>.<namespace>` form of
-Secret names and references, the `skate.io/*` labels and annotations (`skate.io/` is
-reserved for skate), and `metadata.generation`. `skate apply` also reads the `kind: List` that `skate get <kind> -o yaml`
+`skate apply` also reads the `kind: List` that `skate get <kind> -o yaml --neat`
 prints, and it applies resources in kind order (StorageClasses and PVCs, then
 Secrets, ClusterIssuers, Services, workloads and Ingresses), whatever order the files
 list them in.
