@@ -65,6 +65,11 @@ pub struct CreateNodeArgs {
         long_help = "Install this local skatelet binary instead of the latest release. It must be built for the node's platform."
     )]
     skatelet_binary: Option<String>,
+    #[arg(
+        long,
+        long_help = "Don't probe the node's transfer rate. Volume moves are then estimated at the default rate until 'skate cluster probe-transfer' measures it."
+    )]
+    skip_transfer_probe: bool,
 
     #[command(flatten)]
     config: ConfigFileArgs,
@@ -199,14 +204,16 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     propagate_to_new_node(deps, &config, &cluster, &node, &session, &scheduler).await?;
 
-    crate::transfer_probe::probe_and_save(
-        deps.get().as_ref(),
-        &mut config,
-        &args.config.skateconfig,
-        &mut cluster,
-        &node.name,
-    )
-    .await;
+    if !args.skip_transfer_probe {
+        crate::transfer_probe::probe_and_save(
+            deps.get().as_ref(),
+            &mut config,
+            &args.config.skateconfig,
+            &mut cluster,
+            &node.name,
+        )
+        .await;
+    }
     Ok(())
 }
 

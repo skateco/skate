@@ -38,6 +38,11 @@ pub struct NodeArgs {
         long_help = "Install this local skatelet binary instead of the release matching this skate's version. It must be built for the node's platform."
     )]
     pub skatelet_binary: Option<String>,
+    #[arg(
+        long,
+        long_help = "Don't probe the node's transfer rate, even if its saved rate is over a week old."
+    )]
+    pub skip_transfer_probe: bool,
 }
 pub trait UpgradeDeps: With<dyn SshManager> {}
 
@@ -104,11 +109,13 @@ impl<D: UpgradeDeps> Upgrade<D> {
         )
         .await?;
 
-        if crate::transfer_probe::needs_probe(
-            cluster,
-            &node.name,
-            crate::transfer_probe::PROBE_MAX_AGE,
-        ) {
+        if !args.skip_transfer_probe
+            && crate::transfer_probe::needs_probe(
+                cluster,
+                &node.name,
+                crate::transfer_probe::PROBE_MAX_AGE,
+            )
+        {
             let mut cluster = cluster.clone();
             crate::transfer_probe::probe_and_save(
                 ssh_mgr.as_ref(),

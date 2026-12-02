@@ -58,3 +58,4 @@ flate2 = "=1.0.31"
 
 [dev-dependencies]
 proptest = "=1.9.0"
+tokio = { version = "1.50.0", features = ["test-util"] }

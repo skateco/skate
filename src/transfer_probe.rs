@@ -20,8 +20,41 @@ pub const PROBE_BYTES: u64 = 32 * 1024 * 1024;
 /// How old a rate can be before `skate upgrade node` probes the node again.
 pub const PROBE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Measures how fast `source` sends to `target`, in bytes per second.
-pub async fn probe(conns: &NodeClients, source: &str, target: &str) -> Result<u64, String> {
+/// How long the transfer of a probe may take during `skate create node` and
+/// `skate upgrade node`, so a slow link doesn't hold up provisioning.
+pub const NODE_SETUP_PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Why a probe didn't produce a rate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeError {
+    /// The transfer didn't finish within the limit, and was abandoned.
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl std::fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProbeError::TimedOut(limit) => write!(f, "took over {}s", limit.as_secs()),
+            ProbeError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for ProbeError {
+    fn from(e: String) -> Self {
+        ProbeError::Failed(e)
+    }
+}
+
+/// Measures how fast `source` sends to `target`, in bytes per second. With a `limit`,
+/// the transfer is abandoned if it hasn't finished in that time.
+pub async fn probe(
+    conns: &NodeClients,
+    source: &str,
+    target: &str,
+    limit: Option<Duration>,
+) -> Result<u64, ProbeError> {
     let client = conns
         .find(source)
         .ok_or_else(|| format!("no connection to node {}", source))?;
@@ -46,10 +79,14 @@ pub async fn probe(conns: &NodeClients, source: &str, target: &str) -> Result<u6
         keys: signer.public_keys(),
         bytes: PROBE_BYTES,
     };
-    let out = client
-        .volume_send(request, &mut signer)
-        .await
-        .map_err(|e| e.to_string())?;
+    let send = client.volume_send(request, &mut signer);
+    let out = match limit {
+        Some(limit) => tokio::time::timeout(limit, send)
+            .await
+            .map_err(|_| ProbeError::TimedOut(limit))?,
+        None => send.await,
+    }
+    .map_err(|e| e.to_string())?;
     let result: ProbeResult = out
         .events
         .iter()
@@ -100,8 +137,14 @@ pub fn needs_probe(cluster: &Cluster, node: &str, max_age: Duration) -> bool {
 /// Probes each of `nodes` against its reference and records the rates in `cluster`.
 /// A reference without a rate of its own gets the same one, until it's probed itself.
 /// Never fails: a probe that fails is reported, and the node keeps its old rate.
+/// With a `limit`, each probe's transfer is abandoned after that long.
 /// Returns whether any rate changed.
-pub async fn probe_nodes(cluster: &mut Cluster, conns: &NodeClients, nodes: &[String]) -> bool {
+pub async fn probe_nodes(
+    cluster: &mut Cluster,
+    conns: &NodeClients,
+    nodes: &[String],
+    limit: Option<Duration>,
+) -> bool {
     let mut changed = false;
     for node in nodes {
         let Some(reference) = reference_for(cluster, conns, node) else {
@@ -111,7 +154,13 @@ pub async fn probe_nodes(cluster: &mut Cluster, conns: &NodeClients, nodes: &[St
             );
             continue;
         };
-        match probe(conns, node, &reference).await {
+        println!(
+            "- probing node {}'s transfer rate to {} ({})...",
+            node,
+            reference,
+            human_bytes(PROBE_BYTES)
+        );
+        match probe(conns, node, &reference, limit).await {
             Ok(rate) => {
                 println!(
                     "{} node {} sends {}/s (to {})",
@@ -133,6 +182,14 @@ pub async fn probe_nodes(cluster: &mut Cluster, conns: &NodeClients, nodes: &[St
                 }
                 changed = true;
             }
+            Err(ProbeError::TimedOut(limit)) => println!(
+                "{} probing node {}'s transfer rate to {} took over {}s; skipped. Run 'skate cluster probe-transfer --node {}' at another time to measure it.",
+                crate::util::CROSS_EMOJI,
+                node,
+                reference,
+                limit.as_secs(),
+                node
+            ),
             Err(e) => println!(
                 "{} probing node {}'s transfer rate to {} failed: {}",
                 crate::util::CROSS_EMOJI,
@@ -164,7 +221,13 @@ pub async fn probe_and_save(
         );
         return;
     };
-    if probe_nodes(cluster, &conns, &[node.to_string()]).await
+    if probe_nodes(
+        cluster,
+        &conns,
+        &[node.to_string()],
+        Some(NODE_SETUP_PROBE_LIMIT),
+    )
+    .await
         && let Err(e) = config
             .replace_cluster(cluster)
             .and_then(|_| config.persist(Some(path.to_string())))
@@ -255,24 +318,25 @@ mod tests {
         assert!(needs_probe(&cluster, "bad", PROBE_MAX_AGE));
     }
 
-    #[tokio::test]
-    async fn probe_signs_the_login_and_reads_the_rate() {
+    /// Conns for a source `slop` whose sends follow `script`, and a reference `slim`
+    /// with a deploy key in `dir`.
+    fn probe_conns(
+        dir: &crate::test_helpers::tempdir::TempDir,
+        script: impl FnOnce(
+            crate::skatelet::protocol::SignRequest,
+        ) -> crate::test_helpers::ssh_mocks::VolumeSendScript,
+    ) -> (MockNodeClient, NodeClients) {
         use crate::move_signer::testing::{key_file, new_key, request};
         use crate::node_client::DeployEndpoint;
-        use crate::test_helpers::ssh_mocks::VolumeSendScript;
-        let dir = crate::test_helpers::tempdir::TempDir::new();
         let key = new_key(1);
-        let DeployKeySource::File(path) = key_file(&dir, &key) else {
+        let DeployKeySource::File(path) = key_file(dir, &key) else {
             unreachable!()
         };
-        let source = MockNodeClient::new("slop").with_volume_send(VolumeSendScript {
-            sign: Some(request("slim", "skate-deploy", key.public_key())),
-            probe: Some(ProbeResult {
-                bytes: PROBE_BYTES,
-                millis: 500,
-            }),
-            ..Default::default()
-        });
+        let source = MockNodeClient::new("slop").with_volume_send(script(request(
+            "slim",
+            "skate-deploy",
+            key.public_key(),
+        )));
         let target = MockNodeClient::new("slim").with_deploy_endpoint(DeployEndpoint {
             host: "10.0.0.2".into(),
             port: 22,
@@ -282,11 +346,83 @@ mod tests {
         let conns = NodeClients {
             clients: vec![Box::new(source.clone()), Box::new(target)],
         };
-        assert_eq!(probe(&conns, "slop", "slim").await, Ok(PROBE_BYTES * 2));
+        (source, conns)
+    }
+
+    #[tokio::test]
+    async fn probe_signs_the_login_and_reads_the_rate() {
+        use crate::test_helpers::ssh_mocks::VolumeSendScript;
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let (source, conns) = probe_conns(&dir, |sign| VolumeSendScript {
+            sign: Some(sign),
+            probe: Some(ProbeResult {
+                bytes: PROBE_BYTES,
+                millis: 500,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            probe(&conns, "slop", "slim", Some(NODE_SETUP_PROBE_LIMIT)).await,
+            Ok(PROBE_BYTES * 2)
+        );
         assert!(source.sign_replies.lock().unwrap()[0].signature.is_some());
         let sent: Request = serde_json::from_str(&source.calls()[0].1).unwrap();
         assert!(
             matches!(sent, Request::TransferProbe { bytes, ref target, .. } if bytes == PROBE_BYTES && target.node == "slim")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_transfer_times_out() {
+        use crate::test_helpers::ssh_mocks::VolumeSendScript;
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let (source, conns) = probe_conns(&dir, |sign| VolumeSendScript {
+            sign: Some(sign),
+            hang: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            probe(&conns, "slop", "slim", Some(NODE_SETUP_PROBE_LIMIT)).await,
+            Err(ProbeError::TimedOut(NODE_SETUP_PROBE_LIMIT))
+        );
+        // signing happened before the limit cut the transfer off
+        assert!(source.sign_replies.lock().unwrap()[0].signature.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_probe_leaves_the_rate_unchanged() {
+        use crate::test_helpers::ssh_mocks::VolumeSendScript;
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let (_, conns) = probe_conns(&dir, |sign| VolumeSendScript {
+            sign: Some(sign),
+            hang: true,
+            ..Default::default()
+        });
+        let at = "2026-01-01T00:00:00Z";
+        let mut cluster = Cluster {
+            nodes: vec![node("slop", Some(7), at), node("slim", None, "")],
+            ..Default::default()
+        };
+        let before = cluster.nodes.clone();
+        assert!(
+            !probe_nodes(
+                &mut cluster,
+                &conns,
+                &["slop".to_string()],
+                Some(NODE_SETUP_PROBE_LIMIT)
+            )
+            .await
+        );
+        assert_eq!(
+            cluster
+                .nodes
+                .iter()
+                .map(|n| n.transfer_rate.clone())
+                .collect::<Vec<_>>(),
+            before
+                .iter()
+                .map(|n| n.transfer_rate.clone())
+                .collect::<Vec<_>>()
         );
     }
 }

@@ -586,6 +586,7 @@ mod tests {
             bytes: 4096,
             error: None,
             probe: None,
+            hang: false,
         });
         let target = MockNodeClient::new("slim").with_deploy_endpoint(endpoint(Some(&path)));
         let conns = conns(source.clone(), target);

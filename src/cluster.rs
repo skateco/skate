@@ -89,7 +89,7 @@ impl<D: ClusterDeps> Cluster<D> {
             eprintln!("{}", errors)
         }
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
-        if crate::transfer_probe::probe_nodes(&mut cluster, &conns, &nodes).await {
+        if crate::transfer_probe::probe_nodes(&mut cluster, &conns, &nodes, None).await {
             config.replace_cluster(&cluster)?;
             config.persist(Some(config_args.skateconfig.clone()))?;
         }
