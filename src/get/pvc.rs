@@ -61,7 +61,7 @@ impl From<ObjectListItem> for PvcListItem {
                 c => c.join(", "),
             },
             age: age(item.created_at),
-            manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }
@@ -185,6 +185,8 @@ mod tests {
                 context: None,
             },
             namespace: Some("web".into()),
+            all_namespaces: false,
+            neat: false,
             id: None,
             output: None,
         };

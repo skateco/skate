@@ -2,6 +2,7 @@ use crate::get::GetObjectArgs;
 use crate::object_list_item::ObjectListItem;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
+use crate::supported_resources::SupportedResources;
 use std::marker::PhantomData;
 use tabled::Tabled;
 
@@ -83,5 +84,36 @@ impl<T: Tabled + NameFilters + From<ObjectListItem>> Lister<T> for ResourceListe
             .collect();
 
         resources
+    }
+}
+
+/// The manifest `get -o yaml|json` prints for a stored record: the one the user applied,
+/// without what `apply` added (openspec `get-all-applyable-yaml`, design D2). If the record
+/// doesn't parse, it prints as stored, with a warning on stderr.
+pub(crate) fn export_manifest(manifest: &serde_yaml::Value) -> serde_yaml::Value {
+    let exported = SupportedResources::try_from(manifest)
+        .and_then(|r| to_manifest(&r.unfixup()).map_err(Into::into));
+    match exported {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: printing a stored manifest as is: {e}");
+            manifest.clone()
+        }
+    }
+}
+
+pub(crate) fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, serde_yaml::Error> {
+    match r {
+        SupportedResources::Pod(x) => serde_yaml::to_value(x),
+        SupportedResources::Deployment(x) => serde_yaml::to_value(x),
+        SupportedResources::DaemonSet(x) => serde_yaml::to_value(x),
+        SupportedResources::Ingress(x) => serde_yaml::to_value(x),
+        SupportedResources::CronJob(x) => serde_yaml::to_value(x),
+        SupportedResources::Secret(x) => serde_yaml::to_value(x),
+        SupportedResources::Service(x) => serde_yaml::to_value(x),
+        SupportedResources::ClusterIssuer(x) => serde_yaml::to_value(x),
+        SupportedResources::Namespace(x) => serde_yaml::to_value(x),
+        SupportedResources::PersistentVolumeClaim(x) => serde_yaml::to_value(x),
+        SupportedResources::StorageClass(x) => serde_yaml::to_value(x),
     }
 }

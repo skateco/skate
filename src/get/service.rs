@@ -47,7 +47,7 @@ impl From<ObjectListItem> for ServiceListItem {
             external_ip: "-".to_string(),
             ports: ports.join(","),
             age,
-            manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }

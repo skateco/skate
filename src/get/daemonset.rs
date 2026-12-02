@@ -145,7 +145,7 @@ impl Lister<DaemonsetListItem> for DaemonsetLister {
                     available: "".to_string(),
                     node_selector,
                     age: age(created),
-                    manifest: d.object.manifest.clone().unwrap_or(serde_yaml::Value::Null),
+                    manifest: d.object.manifest.clone().unwrap_or_default(),
                 }
             })
             .collect()

@@ -52,7 +52,7 @@ impl From<ObjectListItem> for IngressListItem {
             address,
             ports,
             age,
-            manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }

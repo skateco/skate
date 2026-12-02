@@ -492,6 +492,199 @@ impl SupportedResources {
         };
         Ok(resource)
     }
+
+    /// Removes the `.<ns>` suffix `fixup` appends, only when the name ends with it, so an
+    /// unqualified name (an old record) is left as is.
+    fn unqualify(name: &mut String, ns: &str) {
+        if let Some(stripped) = name.strip_suffix(&format!(".{}", ns)) {
+            *name = stripped.to_string();
+        }
+    }
+
+    /// Inverse of `fixup_pod_spec`.
+    fn unfixup_pod_spec(spec: &mut PodSpec, ns: &str) {
+        let containers = spec
+            .containers
+            .iter_mut()
+            .chain(spec.init_containers.iter_mut().flatten());
+        for container in containers {
+            for e in container.env.iter_mut().flatten() {
+                if let Some(key_ref) = e
+                    .value_from
+                    .as_mut()
+                    .and_then(|v| v.secret_key_ref.as_mut())
+                {
+                    Self::unqualify(&mut key_ref.name, ns);
+                }
+            }
+            for e in container.env_from.iter_mut().flatten() {
+                if let Some(secret_ref) = e.secret_ref.as_mut() {
+                    Self::unqualify(&mut secret_ref.name, ns);
+                }
+            }
+        }
+        for volume in spec.volumes.iter_mut().flatten() {
+            if let Some(name) = volume.secret.as_mut().and_then(|s| s.secret_name.as_mut()) {
+                Self::unqualify(name, ns);
+            }
+        }
+    }
+
+    /// Inverse of `fixup_metadata` plus what the scheduler adds: drops every `skate.io/`
+    /// label and annotation, the `io.skate` annotation and `generation`. Maps that end up
+    /// empty become `None`.
+    fn unfixup_metadata(mut meta: ObjectMeta) -> ObjectMeta {
+        let is_skate = |k: &String| k.starts_with("skate.io/");
+        meta.labels = meta
+            .labels
+            .map(|l| l.into_iter().filter(|(k, _)| !is_skate(k)).collect())
+            .filter(|l: &std::collections::BTreeMap<_, _>| !l.is_empty());
+        meta.annotations = meta
+            .annotations
+            .map(|a| {
+                a.into_iter()
+                    .filter(|(k, _)| !is_skate(k) && k != "io.skate")
+                    .collect()
+            })
+            .filter(|a: &std::collections::BTreeMap<_, _>| !a.is_empty());
+        meta.generation = None;
+        meta
+    }
+
+    /// Inverse of the pod template handling in `fixup`: unqualifies Secret refs, cleans the
+    /// metadata, drops the forwarded namespace and the name fixup filled in (when it equals
+    /// the workload's name). Metadata left empty becomes `None`; fixup treats both the same.
+    fn unfixup_pod_template(
+        mut template: PodTemplateSpec,
+        ns: &str,
+        workload_name: Option<&str>,
+    ) -> PodTemplateSpec {
+        if let Some(spec) = template.spec.as_mut() {
+            Self::unfixup_pod_spec(spec, ns);
+        }
+        template.metadata = template
+            .metadata
+            .map(Self::unfixup_metadata)
+            .and_then(|mut m| {
+                m.namespace = None;
+                if m.name.is_some() && m.name.as_deref() == workload_name {
+                    m.name = None;
+                }
+                (m != ObjectMeta::default()).then_some(m)
+            });
+        template
+    }
+
+    /// Inverse of `fixup`: turns a stored resource back into the manifest the user applied,
+    /// so it can be applied again. Also drops what the scheduler adds (`generation`, the
+    /// `skate.io/hash` label, PVC `skate.io/*` annotations).
+    pub fn unfixup(self) -> Self {
+        let mut resource = self;
+        match resource {
+            SupportedResources::Secret(ref mut s) => {
+                let ns = s.metadata.namespace.clone().unwrap_or_default();
+                let original = s
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(&SkateLabels::Name.to_string()).cloned());
+                match original {
+                    Some(name) => s.metadata.name = Some(name),
+                    None => {
+                        if let Some(name) = s.metadata.name.as_mut() {
+                            Self::unqualify(name, &ns);
+                        }
+                    }
+                }
+                s.metadata = Self::unfixup_metadata(s.metadata.clone());
+            }
+            SupportedResources::Pod(ref mut p) => {
+                let ns = p.metadata.namespace.clone().unwrap_or_default();
+                if let Some(name) = p.metadata.name.as_mut() {
+                    Self::unqualify(name, &ns);
+                }
+                p.metadata = Self::unfixup_metadata(p.metadata.clone());
+                if let Some(spec) = p.spec.as_mut() {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
+            SupportedResources::Deployment(ref mut d) => {
+                let ns = d.metadata.namespace.clone().unwrap_or_default();
+                d.metadata = Self::unfixup_metadata(d.metadata.clone());
+                if let Some(spec) = d.spec.as_mut() {
+                    spec.template = Self::unfixup_pod_template(
+                        spec.template.clone(),
+                        &ns,
+                        d.metadata.name.as_deref(),
+                    );
+                }
+            }
+            SupportedResources::DaemonSet(ref mut ds) => {
+                let ns = ds.metadata.namespace.clone().unwrap_or_default();
+                ds.metadata = Self::unfixup_metadata(ds.metadata.clone());
+                if let Some(spec) = ds.spec.as_mut() {
+                    spec.template = Self::unfixup_pod_template(
+                        spec.template.clone(),
+                        &ns,
+                        ds.metadata.name.as_deref(),
+                    );
+                }
+            }
+            SupportedResources::CronJob(ref mut c) => {
+                let ns = c.metadata.namespace.clone().unwrap_or_default();
+                c.metadata = Self::unfixup_metadata(c.metadata.clone());
+                if let Some(job_spec) = c.spec.as_mut().and_then(|s| s.job_template.spec.as_mut()) {
+                    job_spec.template = Self::unfixup_pod_template(
+                        job_spec.template.clone(),
+                        &ns,
+                        c.metadata.name.as_deref(),
+                    );
+                }
+            }
+            SupportedResources::StorageClass(ref mut class) => {
+                class.metadata = Self::unfixup_metadata(class.metadata.clone());
+                class.metadata.namespace = None;
+            }
+            // ClusterIssuer keeps its namespace: the user has to set it to `skate`.
+            SupportedResources::ClusterIssuer(ref mut issuer) => {
+                issuer.metadata = Self::unfixup_metadata(issuer.metadata.clone());
+            }
+            SupportedResources::Ingress(ref mut i) => {
+                i.metadata = Self::unfixup_metadata(i.metadata.clone());
+            }
+            SupportedResources::Service(ref mut s) => {
+                s.metadata = Self::unfixup_metadata(s.metadata.clone());
+            }
+            SupportedResources::Namespace(ref mut n) => {
+                n.metadata = Self::unfixup_metadata(n.metadata.clone());
+            }
+            SupportedResources::PersistentVolumeClaim(ref mut pvc) => {
+                pvc.metadata = Self::unfixup_metadata(pvc.metadata.clone());
+            }
+        }
+        resource
+    }
+}
+
+impl SupportedResources {
+    /// Order in which resources are scheduled within one apply: storage classes before
+    /// the claims that use them, claims and secrets before the workloads that reference
+    /// them, and namespaces last.
+    pub fn apply_rank(&self) -> u8 {
+        match self {
+            SupportedResources::StorageClass(_) => 0,
+            SupportedResources::PersistentVolumeClaim(_) => 1,
+            SupportedResources::Secret(_) => 2,
+            SupportedResources::ClusterIssuer(_) => 3,
+            SupportedResources::Service(_) => 4,
+            SupportedResources::Pod(_)
+            | SupportedResources::Deployment(_)
+            | SupportedResources::DaemonSet(_)
+            | SupportedResources::CronJob(_) => 5,
+            SupportedResources::Ingress(_) => 6,
+            SupportedResources::Namespace(_) => 7,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -674,5 +867,213 @@ volumes:
         };
         let template = c.spec.unwrap().job_template.spec.unwrap().template;
         assert_refs_qualified(template.spec.as_ref().unwrap());
+    }
+
+    fn parsed(yaml: &str) -> SupportedResources {
+        let v: Value = serde_yaml::from_str(yaml).unwrap();
+        SupportedResources::try_from(&v).unwrap()
+    }
+
+    fn meta_mut(r: &mut SupportedResources) -> &mut ObjectMeta {
+        match r {
+            SupportedResources::Pod(x) => &mut x.metadata,
+            SupportedResources::Deployment(x) => &mut x.metadata,
+            SupportedResources::DaemonSet(x) => &mut x.metadata,
+            SupportedResources::Ingress(x) => &mut x.metadata,
+            SupportedResources::CronJob(x) => &mut x.metadata,
+            SupportedResources::Secret(x) => &mut x.metadata,
+            SupportedResources::Service(x) => &mut x.metadata,
+            SupportedResources::ClusterIssuer(x) => &mut x.metadata,
+            SupportedResources::Namespace(x) => &mut x.metadata,
+            SupportedResources::PersistentVolumeClaim(x) => &mut x.metadata,
+            SupportedResources::StorageClass(x) => &mut x.metadata,
+        }
+    }
+
+    fn hash(r: &SupportedResources) -> String {
+        use crate::util::calc_k8s_resource_hash as h;
+        match r.clone() {
+            SupportedResources::Pod(x) => h(x),
+            SupportedResources::Deployment(x) => h(x),
+            SupportedResources::DaemonSet(x) => h(x),
+            SupportedResources::Ingress(x) => h(x),
+            SupportedResources::CronJob(x) => h(x),
+            SupportedResources::Secret(x) => h(x),
+            SupportedResources::Service(x) => h(x),
+            SupportedResources::ClusterIssuer(x) => h(x),
+            SupportedResources::Namespace(x) => h(x),
+            SupportedResources::PersistentVolumeClaim(x) => h(x),
+            SupportedResources::StorageClass(x) => h(x),
+        }
+    }
+
+    /// What the scheduler adds to a fixed-up resource before storing it.
+    fn scheduled(mut r: SupportedResources) -> SupportedResources {
+        let meta = meta_mut(&mut r);
+        meta.generation = Some(3);
+        meta.labels
+            .get_or_insert_default()
+            .insert(SkateLabels::Hash.to_string(), "abc123".to_string());
+        r
+    }
+
+    /// `unfixup(fixup(x)) == x`, and re-applying the export of a stored record yields the
+    /// same hash as the stored record, so apply sees no change.
+    fn assert_round_trips(yaml: &str) {
+        let x = parsed(yaml);
+        let fixed = x.clone().fixup().unwrap();
+        assert_eq!(fixed.clone().unfixup(), x);
+
+        let stored = scheduled(fixed);
+        let reapplied = stored.clone().unfixup().fixup().unwrap();
+        assert_eq!(hash(&reapplied), hash(&stored));
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_deployment() {
+        assert_round_trips(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: web\n  labels: {{app: api}}\n  annotations: {{example.com/x: y}}\nspec:\n  replicas: 2\n  selector: {{matchLabels: {{app: api}}}}\n  template:\n    metadata:\n      labels: {{app: api}}\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        // template without metadata: fixup fills it in, unfixup takes it all back out
+        assert_round_trips(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: api, namespace: web}}\nspec:\n  selector: {{}}\n  template:\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        // a template name other than the workload's survives
+        assert_round_trips(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {}\n  template:\n    metadata: {name: other}\n    spec:\n      containers:\n      - {name: app, image: busybox}\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_daemonset() {
+        assert_round_trips(&format!(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: agent, namespace: web}}\nspec:\n  selector: {{matchLabels: {{app: agent}}}}\n  template:\n    metadata:\n      labels: {{app: agent}}\n      annotations: {{example.com/x: y}}\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        assert_round_trips(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_cronjob() {
+        assert_round_trips(&format!(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: backup, namespace: web, labels: {{app: backup}}}}\nspec:\n  schedule: \"* * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n{}",
+            secret_refs_spec(10)
+        ));
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_secret() {
+        assert_round_trips(
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web, labels: {app: api}}\ntype: Opaque\nstringData: {password: hunter2}\n",
+        );
+        let SupportedResources::Secret(s) = fixed_up(
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\ndata: {password: aHVudGVyMg==}\n",
+        )
+        .unfixup() else {
+            panic!("expected a secret")
+        };
+        assert_eq!(s.metadata.name.as_deref(), Some("db"));
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_service() {
+        assert_round_trips(
+            "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web, annotations: {example.com/x: y}}\nspec:\n  selector: {app: api}\n  ports:\n  - {port: 80, targetPort: 8080}\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_round_trips_an_ingress() {
+        assert_round_trips(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules:\n  - host: example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend: {service: {name: api, port: {number: 80}}}\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_pvc() {
+        let yaml = "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  accessModes: [ReadWriteOnce]\n  storageClassName: fast\n  resources: {requests: {storage: 1Gi}}\n";
+        let x = parsed(yaml);
+        assert_eq!(x.clone().fixup().unwrap().unfixup(), x);
+
+        // The scheduler also annotates a stored PVC with its placement (home node, uid
+        // base). Those are skate's bookkeeping, not the user's, so unfixup drops them and
+        // re-applying hashes equal only once the scheduler has added them back.
+        let placement = |mut r: SupportedResources| {
+            let a = meta_mut(&mut r).annotations.get_or_insert_default();
+            a.insert("skate.io/home-node".into(), "node-1".into());
+            a.insert("skate.io/uid-base".into(), "100000".into());
+            r
+        };
+        let stored = placement(scheduled(x.clone().fixup().unwrap()));
+        assert_eq!(stored.clone().unfixup(), x);
+        let reapplied = placement(stored.clone().unfixup().fixup().unwrap());
+        assert_eq!(hash(&reapplied), hash(&stored));
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_storage_class() {
+        // fixup forces the namespace to `skate`; the user's manifest has none
+        assert_round_trips(
+            "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: fast\n  annotations: {storageclass.kubernetes.io/is-default-class: \"true\"}\nprovisioner: skate.io/local\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_cluster_issuer() {
+        assert_round_trips(
+            "apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: letsencrypt, namespace: skate}\nspec:\n  acme: {email: ops@example.com, server: https://acme.example.com/directory}\n",
+        );
+        let SupportedResources::ClusterIssuer(c) = fixed_up(
+            "apiVersion: cert-manager.io/v1\nkind: ClusterIssuer\nmetadata: {name: letsencrypt, namespace: skate}\nspec:\n  acme: {email: ops@example.com, server: https://acme.example.com/directory}\n",
+        )
+        .unfixup() else {
+            panic!("expected a cluster issuer")
+        };
+        assert_eq!(c.metadata.namespace.as_deref(), Some("skate"));
+    }
+
+    #[test]
+    fn unfixup_round_trips_a_pod() {
+        assert_round_trips(&format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: app, namespace: web}}\nspec:\n{}",
+            secret_refs_spec(2)
+        ));
+    }
+
+    #[test]
+    fn unfixup_keeps_unqualified_refs_and_user_metadata() {
+        // An old record whose refs were never qualified, carrying user labels/annotations
+        // alongside skate's.
+        let stored = parsed(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: web\n  generation: 4\n  labels: {{app: api, skate.io/name: api, skate.io/hash: abc}}\n  annotations: {{example.com/x: y, io.skate: \"true\"}}\nspec:\n  selector: {{}}\n  template:\n    metadata:\n      name: api\n      namespace: web\n      labels: {{app: api, skate.io/deployment: api}}\n      annotations: {{example.com/x: y}}\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        let want = parsed(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: web\n  labels: {{app: api}}\n  annotations: {{example.com/x: y}}\nspec:\n  selector: {{}}\n  template:\n    metadata:\n      labels: {{app: api}}\n      annotations: {{example.com/x: y}}\n    spec:\n{}",
+            secret_refs_spec(6)
+        ));
+        assert_eq!(stored.unfixup(), want);
+
+        // a ref that merely looks qualified for another namespace is left alone
+        let SupportedResources::Pod(p) = parsed(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: app.web, namespace: web}\nspec:\n  volumes:\n  - name: certs\n    secret: {secretName: tls.other}\n  containers:\n  - {name: app, image: busybox}\n",
+        )
+        .unfixup() else {
+            panic!("expected a pod")
+        };
+        assert_eq!(p.metadata.name.as_deref(), Some("app"));
+        assert_eq!(
+            p.spec.unwrap().volumes.unwrap()[0]
+                .secret
+                .as_ref()
+                .unwrap()
+                .secret_name
+                .as_deref(),
+            Some("tls.other")
+        );
     }
 }

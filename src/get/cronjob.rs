@@ -47,7 +47,7 @@ impl From<ObjectListItem> for CronListItem {
             active: "-".to_string(),
             last_schedule: "-".to_string(),
             age,
-            manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
+            manifest: item.manifest.clone().unwrap_or_default(),
         }
     }
 }
