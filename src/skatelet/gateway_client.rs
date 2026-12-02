@@ -82,9 +82,31 @@ where
         copied
     });
 
-    io::copy(&mut gateway_out, &mut client_out)?;
-    client_out.flush()?;
+    copy_flushing(&mut gateway_out, &mut client_out)?;
     Ok(upstream)
+}
+
+/// Copies `from` into `to`, flushing after every read. The client's output is the
+/// process's stdout, a `LineWriter` that holds anything without a newline until its
+/// buffer fills; frames are binary JSON with escaped newlines, so a frame the gateway
+/// sends mid-session (a volume move's sign request, a `logs -f` line) would otherwise
+/// wait there until the session ends, while the gateway waits for the client.
+fn copy_flushing<R: Read + ?Sized, W: Write + ?Sized>(from: &mut R, to: &mut W) -> io::Result<u64> {
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+        to.flush()?;
+        total += n as u64;
+    }
+    to.flush()?;
+    Ok(total)
 }
 
 pub(crate) const GATEWAY_SOCKET: &str = "/run/skate/gateway.sock";
@@ -338,6 +360,65 @@ mod socket_tests {
     use crate::skatelet::protocol::{Response, VERSION};
     use std::io::Cursor;
     use std::os::unix::net::UnixStream;
+
+    /// The gateway sends a frame mid-session and waits for the client's answer (a
+    /// volume move's sign request), so the frame must reach the client while the
+    /// gateway's side is still open. The client side is a `LineWriter`, as the
+    /// process's stdout is: it would hold a short frame without a newline until the
+    /// session ends, and the gateway would wait for an answer that can't come.
+    #[test]
+    fn relay_delivers_each_frame_before_the_gateway_finishes() {
+        let mut hello = vec![];
+        protocol::write_frame(
+            &mut hello,
+            &Hello {
+                version: VERSION,
+                id: "x".into(),
+            },
+        )
+        .unwrap();
+        let mut event = vec![];
+        protocol::write_frame(
+            &mut event,
+            &Response::Event {
+                data: serde_json::json!({"sign-request": "short, no newline"}),
+            },
+        )
+        .unwrap();
+        assert!(!event.contains(&b'\n'));
+
+        let (gateway_side, mut server_side) = UnixStream::pair().unwrap();
+        let gateway_out = gateway_side.try_clone().unwrap();
+        let to_client = SharedBuf::default();
+        let client_out = io::LineWriter::new(to_client.clone());
+        let relay_thread = std::thread::spawn(move || {
+            relay(
+                "x",
+                HELLO_TIMEOUT,
+                Cursor::new(hello),
+                client_out,
+                move || Ok((gateway_side, gateway_out)),
+            )
+            .map(|_| ())
+        });
+
+        // read the whole hello: on Linux, closing a Unix socket with unread data makes
+        // the peer's next read fail with ECONNRESET instead of returning end-of-file
+        let bound: Hello = protocol::read_frame(&mut server_side).unwrap();
+        assert_eq!(bound.id, "x");
+        server_side.write_all(&event).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while to_client.0.lock().unwrap().len() < event.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the frame didn't reach the client while the gateway waited"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*to_client.0.lock().unwrap(), event);
+        drop(server_side);
+        relay_thread.join().unwrap().unwrap();
+    }
 
     #[test]
     fn relay_round_trips_over_a_real_unix_stream_pair() {

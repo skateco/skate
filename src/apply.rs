@@ -269,6 +269,7 @@ mod tests {
         let mut state = ClusterState {
             cluster_name: "test".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![node_state("node-1")],
         };
         schedule_resources(&DefaultScheduler::new(), &conns, &mut state, objects, false).await

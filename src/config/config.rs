@@ -55,6 +55,11 @@ pub struct Node {
     pub subnet_cidr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The SSH port other nodes reach this node on at `peer_host`. Defaults to `port`.
+    /// Differs from `port` when the CLI reaches the node through NAT, port forwarding or
+    /// a bastion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +68,27 @@ pub struct Node {
     pub admin_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_key: Option<String>,
+    /// How fast this node sends to other nodes, from `skate cluster probe-transfer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_rate: Option<TransferRate>,
+}
+
+/// A node's probed transfer rate (openspec change `add-movable-storage-class`, design D1).
+#[derive(Serialize, Deserialize, Clone, Debug, Hash, PartialEq, Eq)]
+pub struct TransferRate {
+    /// Bytes per second.
+    pub rate: u64,
+    /// The node it was measured against.
+    pub reference: String,
+    /// RFC 3339.
+    pub measured_at: String,
+}
+
+impl Node {
+    /// The SSH port other nodes connect to: `peer_port`, else `port`, else 22.
+    pub fn effective_peer_port(&self) -> u16 {
+        self.peer_port.or(self.port).unwrap_or(22)
+    }
 }
 
 impl Config {
@@ -167,6 +193,38 @@ mod tests {
         assert!(cluster.deploy_keys.is_empty());
         assert_eq!(cluster.nodes[0].admin_user, None);
         assert_eq!(cluster.nodes[0].admin_key, None);
+    }
+
+    #[test]
+    fn peer_port_defaults_to_port_then_22() {
+        let n: Node = serde_yaml::from_str("name: n\nhost: h\nsubnet_cidr: 20.1.0.0/16\n").unwrap();
+        assert_eq!(n.peer_port, None);
+        assert_eq!(n.effective_peer_port(), 22);
+        let n: Node =
+            serde_yaml::from_str("name: n\nhost: h\nsubnet_cidr: 20.1.0.0/16\nport: 2221\n")
+                .unwrap();
+        assert_eq!(n.effective_peer_port(), 2221);
+        let n: Node = serde_yaml::from_str(
+            "name: n\nhost: h\nsubnet_cidr: 20.1.0.0/16\nport: 2221\npeer_port: 22\n",
+        )
+        .unwrap();
+        assert_eq!(n.peer_port, Some(22));
+        assert_eq!(n.effective_peer_port(), 22);
+    }
+
+    #[test]
+    fn peer_port_is_serialized_only_when_set() {
+        let mut n = Node {
+            name: "n".into(),
+            port: Some(2221),
+            ..Default::default()
+        };
+        assert!(!serde_yaml::to_string(&n).unwrap().contains("peer_port"));
+        n.peer_port = Some(22);
+        let yaml = serde_yaml::to_string(&n).unwrap();
+        assert!(yaml.contains("peer_port: 22"), "{yaml}");
+        let back: Node = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back.peer_port, Some(22));
     }
 
     #[test]

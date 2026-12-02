@@ -1,0 +1,47 @@
+---
+# A skate-movable PVC and a Deployment whose one replica appends %VERSION% to a file on
+# it. The e2e test moves it to another node by cordoning its home node.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: test-move
+spec:
+  storageClassName: skate-movable
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db
+  namespace: test-move
+spec:
+  replicas: 1
+  selector: {}
+  template:
+    spec:
+      containers:
+        - name: db
+          image: busybox:1.28
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: VERSION
+              value: "%VERSION%"
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              while read inside outside count; do echo "uid_map=$inside $outside $count"; done < /proc/self/uid_map;
+              if echo "$VERSION" >> /data/log; then echo "appended=$VERSION"; else echo "append-failed=$VERSION"; fi;
+              sed 's/^/line=/' /data/log;
+              sleep 3600
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: data

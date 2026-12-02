@@ -49,6 +49,11 @@ pub struct CreateNodeArgs {
     key: Option<String>,
     #[arg(long, long_help = "Ssh port for connecting")]
     port: Option<u16>,
+    #[arg(
+        long,
+        long_help = "Ssh port of the node from other cluster hosts, at peer-host. Defaults to --port. Set it when the cli reaches the node through NAT, port forwarding or a bastion."
+    )]
+    peer_port: Option<u16>,
     #[validate(regex(path = *RE_CIDR, message = "subnet-cidr must be a valid ipv4 cidr range"))]
     #[arg(
         long,
@@ -63,6 +68,23 @@ pub struct CreateNodeArgs {
 
     #[command(flatten)]
     config: ConfigFileArgs,
+}
+
+/// The cluster config entry for the node `args` describes.
+fn node_from_args(args: &CreateNodeArgs) -> Node {
+    Node {
+        name: args.name.clone(),
+        host: args.host.clone(),
+        peer_host: args.peer_host.clone().unwrap_or(args.host.clone()),
+        port: args.port,
+        peer_port: args.peer_port,
+        user: args.user.clone(),
+        key: args.key.clone(),
+        admin_user: None,
+        admin_key: None,
+        subnet_cidr: args.subnet_cidr.clone(),
+        transfer_rate: None,
+    }
 }
 
 /// Provisions a node: checks it, then stages the skatelet binary and a node spec and
@@ -85,17 +107,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     // will clobber
     // TODO - ask
 
-    let node = Node {
-        name: args.name.clone(),
-        host: args.host.clone(),
-        peer_host: args.peer_host.clone().unwrap_or(args.host.clone()),
-        port: args.port,
-        user: args.user.clone(),
-        key: args.key.clone(),
-        admin_user: None,
-        admin_key: None,
-        subnet_cidr: args.subnet_cidr.clone(),
-    };
+    let node = node_from_args(&args);
 
     match existing_index {
         Some(idx) => {
@@ -187,6 +199,14 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     propagate_to_new_node(deps, &config, &cluster, &node, &session, &scheduler).await?;
 
+    crate::transfer_probe::probe_and_save(
+        deps.get().as_ref(),
+        &mut config,
+        &args.config.skateconfig,
+        &mut cluster,
+        &node.name,
+    )
+    .await;
     Ok(())
 }
 
@@ -500,6 +520,7 @@ mod pvc_propagation_tests {
         let state = ClusterState {
             cluster_name: "c".into(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![node1, node_state("node-2")],
         };
         let client = MockNodeClient::new("node-2");
@@ -775,6 +796,46 @@ pod.cluster.skate:5053 {
                 input
             );
         }
+    }
+
+    fn parse_args(extra: &[&str]) -> super::CreateNodeArgs {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: super::CreateNodeArgs,
+        }
+        let mut argv = vec![
+            "skate",
+            "--name",
+            "n1",
+            "--host",
+            "127.0.0.1",
+            "--peer-host",
+            "172.17.0.2",
+            "--port",
+            "2221",
+            "--subnet-cidr",
+            "20.1.0.0/16",
+        ];
+        argv.extend_from_slice(extra);
+        Cli::try_parse_from(argv).unwrap().args
+    }
+
+    #[test]
+    fn peer_port_flag_is_stored_in_node_config() {
+        let node = super::node_from_args(&parse_args(&["--peer-port", "22"]));
+        assert_eq!(node.peer_host, "172.17.0.2");
+        assert_eq!(node.port, Some(2221));
+        assert_eq!(node.peer_port, Some(22));
+        assert_eq!(node.effective_peer_port(), 22);
+    }
+
+    #[test]
+    fn peer_port_is_unset_without_the_flag() {
+        let node = super::node_from_args(&parse_args(&[]));
+        assert_eq!(node.peer_port, None);
+        assert_eq!(node.effective_peer_port(), 2221);
     }
 
     #[test]

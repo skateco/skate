@@ -103,6 +103,22 @@ impl<D: UpgradeDeps> Upgrade<D> {
             Some(&binary),
         )
         .await?;
+
+        if crate::transfer_probe::needs_probe(
+            cluster,
+            &node.name,
+            crate::transfer_probe::PROBE_MAX_AGE,
+        ) {
+            let mut cluster = cluster.clone();
+            crate::transfer_probe::probe_and_save(
+                ssh_mgr.as_ref(),
+                &mut config,
+                &main_args.config.skateconfig,
+                &mut cluster,
+                &args.name,
+            )
+            .await;
+        }
         Ok(())
     }
 }

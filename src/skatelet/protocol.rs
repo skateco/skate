@@ -45,6 +45,104 @@ pub enum Request {
         name: String,
         wait: bool,
     },
+    /// Imports a volume moved from another node into podman volume `volume` of PVC
+    /// `namespace/claim`. The request is followed by the volume's export (a tar),
+    /// compressed as `compression` says, in [`write_chunk`] chunks ending with an empty
+    /// one (openspec change `add-movable-storage-class`).
+    VolumeImport {
+        namespace: String,
+        claim: String,
+        volume: String,
+        compression: String,
+    },
+    /// Sends volumes of PVCs that live on this node directly to `target`'s gateway, as
+    /// `VolumeImport` requests over one SSH connection to the target's deploy user. The
+    /// connection is authenticated with one of `keys`: the gateway relays the single
+    /// signature it needs to the client as a [`SIGN_REQUEST_EVENT`] and reads the
+    /// client's [`SignReply`] frame from its input. With `check_only`, it only checks
+    /// that the target's SSH port answers (openspec change `add-movable-storage-class`,
+    /// design D5).
+    VolumeSend {
+        namespace: String,
+        volumes: Vec<SendVolume>,
+        compression: String,
+        target: SendTarget,
+        /// OpenSSH public keys to offer the target, in order.
+        keys: Vec<String>,
+        check_only: bool,
+    },
+    /// Measures how fast this node sends to `target`: logs in to the target's deploy user
+    /// as `VolumeSend` does, sends `bytes` of random data to its `ProbeSink`, and reports
+    /// the bytes and milliseconds under [`TRANSFER_PROBE_EVENT`] (openspec change
+    /// `add-movable-storage-class`, design D1).
+    TransferProbe {
+        target: SendTarget,
+        /// OpenSSH public keys to offer the target, in order.
+        keys: Vec<String>,
+        bytes: u64,
+    },
+    /// Reads a `TransferProbe`'s data, in [`write_chunk`] chunks ending with an empty one,
+    /// and discards it.
+    ProbeSink {},
+}
+
+/// One volume of a `VolumeSend`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendVolume {
+    pub claim: String,
+    pub volume: String,
+}
+
+/// Where a `VolumeSend` connects: the target node's name, its `peer_host`, SSH port and
+/// deploy user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendTarget {
+    pub node: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
+/// Key of the `Event` frame carrying a [`SignRequest`].
+pub const SIGN_REQUEST_EVENT: &str = "sign-request";
+/// Key of the `Event` frame a `VolumeSend` reports the bytes it sent under, as a number.
+pub const VOLUME_SENT_EVENT: &str = "volume-sent";
+/// Key of the `Event` frame a `TransferProbe` reports under, as [`ProbeResult`].
+pub const TRANSFER_PROBE_EVENT: &str = "transfer-probe";
+/// Most bytes one `TransferProbe` sends.
+pub const MAX_PROBE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What a `TransferProbe` measured: `bytes` sent in `millis`, login excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeResult {
+    pub bytes: u64,
+    pub millis: u64,
+}
+
+/// A request to sign one SSH public-key login, relayed from a node to the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignRequest {
+    /// The node the login is for, as the requesting node declares it.
+    pub target: String,
+    /// OpenSSH public key to sign with.
+    pub key: String,
+    /// RSA hash algorithm (`sha256`, `sha512`), if any.
+    pub hash_alg: Option<String>,
+    /// The data to sign, base64: the SSH userauth request including the session id.
+    pub data: String,
+}
+
+/// The client's answer to a [`SignRequest`]: the SSH signature blob, base64, or why it
+/// refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignReply {
+    pub signature: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +215,55 @@ pub fn read_frame_counted<R: Read, T: for<'de> Deserialize<'de>>(
     Ok((value, len + 4))
 }
 
+/// Largest data chunk following a request.
+pub const MAX_CHUNK: usize = 1024 * 1024;
+
+/// Writes one chunk of a data stream: a big-endian u32 length, then the bytes. An empty
+/// chunk ends the stream.
+pub fn write_chunk<W: Write + ?Sized>(w: &mut W, data: &[u8]) -> io::Result<()> {
+    if data.len() > MAX_CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunk exceeds maximum size",
+        ));
+    }
+    w.write_all(&(data.len() as u32).to_be_bytes())?;
+    w.write_all(data)
+}
+
+/// Reads one chunk into `buf`. Returns `false` for the empty chunk ending the stream.
+/// A stream that ends without one is an `UnexpectedEof` error: the sender went away.
+pub fn read_chunk<R: Read + ?Sized>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<bool> {
+    let mut header = [0u8; 4];
+    r.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunk exceeds maximum size",
+        ));
+    }
+    buf.resize(len, 0);
+    r.read_exact(buf)?;
+    Ok(len > 0)
+}
+
+/// Copies `r` to `w` as chunks, ending with the empty chunk. Returns the bytes sent.
+#[cfg(test)]
+pub fn copy_chunked<R: Read, W: Write>(r: &mut R, w: &mut W) -> io::Result<u64> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            write_chunk(w, &[])?;
+            return Ok(total);
+        }
+        write_chunk(w, &buf[..n])?;
+        total += n as u64;
+    }
+}
+
 pub fn check_hello(hello: &Hello) -> Result<(), String> {
     if hello.version != VERSION {
         Err(format!(
@@ -144,6 +291,10 @@ mod tests {
             r#"{"operation":"cordon","extra":1}"#,
             r#"{"operation":"uncordon","extra":1}"#,
             r#"{"operation":"create-job","namespace":"a","from":"cronjob/b","name":"c","wait":false,"extra":1}"#,
+            r#"{"operation":"volume-import","namespace":"a","claim":"b","volume":"skate-a_b","compression":"zstd","extra":1}"#,
+            r#"{"operation":"volume-send","namespace":"a","volumes":[],"compression":"zstd","target":{"node":"n","host":"h","port":22,"user":"u"},"keys":[],"check_only":false,"extra":1}"#,
+            r#"{"operation":"volume-send","namespace":"a","volumes":[{"claim":"b","volume":"v","extra":1}],"compression":"zstd","target":{"node":"n","host":"h","port":22,"user":"u"},"keys":[],"check_only":false}"#,
+            r#"{"operation":"volume-send","namespace":"a","volumes":[],"compression":"zstd","target":{"node":"n","host":"h","port":22,"user":"u","extra":1},"keys":[],"check_only":false}"#,
         ] {
             assert!(
                 serde_json::from_str::<Request>(json).is_err(),
@@ -159,6 +310,34 @@ mod tests {
             serde_json::from_str::<Request>(json).unwrap();
         }
     }
+    #[test]
+    fn chunks_round_trip_and_end_with_an_empty_chunk() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut wire = vec![];
+        assert_eq!(copy_chunked(&mut &data[..], &mut wire).unwrap(), 200_000);
+        let mut r = &wire[..];
+        let mut out = vec![];
+        let mut buf = vec![];
+        while read_chunk(&mut r, &mut buf).unwrap() {
+            out.extend_from_slice(&buf);
+        }
+        assert_eq!(out, data);
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn a_stream_without_its_end_chunk_is_an_error() {
+        let mut wire = vec![];
+        write_chunk(&mut wire, b"partial").unwrap();
+        let mut r = &wire[..];
+        let mut buf = vec![];
+        assert!(read_chunk(&mut r, &mut buf).unwrap());
+        let err = read_chunk(&mut r, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let oversize = ((MAX_CHUNK as u32) + 1).to_be_bytes();
+        assert!(read_chunk(&mut &oversize[..], &mut buf).is_err());
+    }
+
     #[test]
     fn frame_round_trip() {
         let req = Request::Apply {

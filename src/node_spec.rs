@@ -262,7 +262,7 @@ impl NodeSpec {
             match platform.distribution {
                 Distribution::Debian | Distribution::Raspbian | Distribution::Ubuntu => (
                     PackageManager::Apt,
-                    vec!["podman", "keepalived"],
+                    vec!["podman", "keepalived", "zstd"],
                     true,
                     false,
                     vec!["apparmor.service"],
@@ -270,7 +270,7 @@ impl NodeSpec {
                 ),
                 Distribution::Fedora => (
                     PackageManager::Dnf,
-                    vec!["podman", "keepalived"],
+                    vec!["podman", "keepalived", "zstd"],
                     false,
                     true,
                     vec!["firewalld.service"],

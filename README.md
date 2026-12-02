@@ -229,8 +229,26 @@ the pod's namespace, so manifests from before PVCs keep working.
 The built-in class `skate-local` is the default. A PVC without `storageClassName` uses
 the StorageClass annotated `storageclass.kubernetes.io/is-default-class: "true"` if
 there is one, and `skate-local` otherwise. StorageClasses are cluster-wide, so applying
-one takes the admin path (it asks for the sudo password). Every class currently places
-volumes like `skate-local`. A PVC's class can't change after it's created.
+one takes the admin path (it asks for the sudo password). A PVC's class can't change
+after it's created.
+
+The built-in class `skate-movable` lets a pod's volumes follow it to another node (see
+[Moving volumes](#moving-volumes)). A StorageClass with `provisioner: skate-movable`
+tunes it:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rebalancing
+provisioner: skate-movable
+parameters:
+  moveMargin: "120"     # points another node must win by; default 200
+  compression: zstd     # zstd (default) or none
+  allowMove: "true"     # "false" places volumes exactly like skate-local
+```
+
+Every other class places volumes like `skate-local`.
 
 ### Placement
 
@@ -240,6 +258,64 @@ later pod that mounts the PVC, including a pod recreated after an edit and every
 replica of a Deployment, is created on the home node only. If the home node is
 cordoned, unreachable or gone, the pod isn't created anywhere, the pod that's already
 running is left alone, and `skate apply` fails naming the PVC and the node.
+
+### Moving volumes
+
+A pod whose PVCs are all `skate-movable` is placed by score whenever it's created or
+recreated (an edit, a crash, `skate cluster reschedule`, a cordon, a `nodeSelector`
+change, or a node added with `skate create node`). Every node that can take the pod is
+scored as usual, plus a `VolumeLocality` score: 100 for the home node, and for any other
+node 100 minus one point per 6 seconds the volumes would take to move there (the PVCs'
+requested sizes over the rate of the last move between the two nodes; before a move
+was measured, the slower of the two nodes' probed rates, or a cautious 2 MiB/s). The pod moves only if the best node beats the home
+node by more than the class's `moveMargin`. The other scores rank nodes by pod count and
+free resources, so one extra pod can swing them by up to 200 points; the default margin
+of 200 means a pod moves only when its home node can't take it (cordoned, unhealthy, or
+excluded by the pod's `nodeSelector`). Lower the margin to let pods rebalance.
+
+A move:
+
+1. stops the pod on the home node, so nothing writes to the volume,
+2. streams each volume, compressed, directly from the home node to the target over SSH
+   (the data never passes through the machine running `skate`),
+3. imports it into a new volume on the target, owned by the same UID block,
+4. starts the pod on the target, and
+5. makes the target the PVC's home node, and marks the old node's copy *stale*.
+
+The pod is down for the whole transfer, so a move of a large volume over a slow link
+takes a while. `skate apply --dry-run` and `skate cluster reschedule --dry-run` list each
+planned move with the volume size and the estimated time, and change nothing. Moves run
+one at a time, after everything else in the apply. A failed move doesn't stop the
+others: the pod starts on its home node again and the PVC keeps its home node. A
+transfer that breaks off leaves no volume on the target; a copy that arrived but whose pod
+then failed to start stays there unused, and the next move to that node replaces it.
+Running the command again retries only the moves that didn't complete.
+
+`skate create node` probes how fast the new node sends to another node (32 MiB of
+random data, over the same path a move takes), and `skate upgrade node` probes the
+node again if its rate is over a week old. `skate cluster probe-transfer [--node NAME]`
+probes on demand, eg after rewiring the network. Each node gets one rate, measured
+against the fastest other node so far, saved in the cluster config; a move between two
+nodes is estimated at the slower of their rates, since a node's own link (Wi-Fi, a USB
+dongle) is usually the bottleneck. A failed probe only prints a warning. The probe also
+checks early that the nodes can reach each other.
+
+Nodes must reach each other over SSH on their `peer_host` and `peer_port`; if the home
+node can't reach the target, the move fails up front and the pod stays where it is.
+`peer_port` defaults to the node's `port` (or 22). Set it with
+`skate create node --peer-port` when `skate` reaches a node on a different port than
+other nodes do, eg through NAT, port forwarding or a bastion. The home node signs in
+to the target as the deploy user with the cluster's deploy key, through the `skate` you're
+running: the home node relays the login's challenge back over its connection to `skate`,
+which signs it once, so the key never leaves your machine (it can be in a key file or
+your ssh-agent) and no node's `authorized_keys` changes. `skate` can't tell which node
+that one login is really for: it trusts the home node to use it for the target it named.
+A pod's volumes can't move while another pod
+mounts the same PVC (eg the other replicas of a Deployment); then it stays on its home
+node, or fails if the home node can't take it.
+
+If the home node is unreachable or gone, the pod isn't created anywhere, as with
+`skate-local`: a move needs the home node to send the data.
 
 ### Ownership
 
@@ -279,12 +355,18 @@ volume named after the `claimName`, with plain `--userns=auto`.
 skate get pvc [-n <namespace>] [<name>]       # class, home node, UID base, size, implicit
 skate describe pvc -n <namespace> <name>      # the same, and the pods that mount it
 skate delete pvc -n <namespace> <name>
+skate delete stale-copy -n <namespace> <name> --node <node>
 ```
+
+`skate get pvc` and `skate describe pvc` list a PVC's stale copies, the volumes a move
+left on its old node, with their node and age. They're kept until you remove them with
+`skate delete stale-copy`, which deletes the volumes from that node only.
 
 Deleting a pod or a Deployment, or scaling a Deployment down, never deletes volumes;
 scaling back up reuses the replicas' volumes. `skate delete pvc` removes the PVC's
-record on every node and its volumes on its home node. It's refused while a pod mounts
-the PVC, naming the pod, and while the home node is unreachable. Deleting a namespace
+record on every node and its volumes on its home node and every node with a stale copy.
+It's refused while a pod mounts the PVC, naming the pod, and while the home node or a
+node with a stale copy is unreachable. Deleting a namespace
 deletes its PVCs and their volumes.
 
 ## Developing
@@ -392,7 +474,9 @@ password on the command line or in the environment.
 `sind create` does this for its nodes. It configures the `sind` cluster with
 `admin_user: skate`, `default_user: skate-deploy`, and `admin_key` and `default_key` both set
 to `--ssh-private-key`
-(the deploy key comes from its `.pub`), and pipes the sudo password to
+(the deploy key comes from its `.pub`), gives each node `--peer-port 22` (`skate` reaches
+the containers on mapped ports 2221, 2222, ..., while they reach each other on port 22),
+and pipes the sudo password to
 `skate create node --sudo-password-stdin`. The password is the first line of
 `--sudo-password-file`, or by default `skate-test`, the test-only password the sind
 images set.

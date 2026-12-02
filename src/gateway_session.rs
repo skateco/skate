@@ -63,6 +63,48 @@ pub trait ExecTransport: Send + Sync {
     async fn open_exec(&self, command: &str) -> anyhow::Result<Box<dyn ExecChannel>>;
 }
 
+/// Data sent after a request, one chunk at a time.
+#[async_trait]
+pub trait ChunkSource: Send {
+    /// Fills `buf` with the next chunk, at most [`protocol::MAX_CHUNK`] bytes. Returns
+    /// `false`, leaving `buf` empty, once all data has been read and the source has
+    /// confirmed it is complete.
+    async fn next_chunk(&mut self, buf: &mut Vec<u8>) -> anyhow::Result<bool>;
+}
+
+/// Answers the sign requests a gateway relays during a request.
+#[async_trait]
+pub trait SignAnswer: Send {
+    async fn answer(&mut self, request: protocol::SignRequest) -> protocol::SignReply;
+}
+
+/// The sign request an `Event` frame carries, if it is one.
+fn sign_request(data: &serde_json::Value) -> Option<protocol::SignRequest> {
+    serde_json::from_value(data.get(protocol::SIGN_REQUEST_EVENT)?.clone()).ok()
+}
+
+/// Writes `body` as chunks ending with the empty chunk. Stops without the end chunk if
+/// `body` fails. Returns the bytes sent.
+async fn send_body(ch: &mut dyn ExecChannel, body: &mut dyn ChunkSource) -> anyhow::Result<u64> {
+    let mut buf = Vec::with_capacity(protocol::MAX_CHUNK);
+    let mut framed = Vec::with_capacity(protocol::MAX_CHUNK + 4);
+    let mut total = 0u64;
+    loop {
+        buf.clear();
+        let more = body.next_chunk(&mut buf).await?;
+        if more && buf.is_empty() {
+            continue;
+        }
+        framed.clear();
+        protocol::write_chunk(&mut framed, if more { &buf } else { &[] })?;
+        ch.write_stdin(&framed).await?;
+        if !more {
+            return Ok(total);
+        }
+        total += buf.len() as u64;
+    }
+}
+
 /// Output delivered while a request runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GatewayOutput {
@@ -80,7 +122,7 @@ pub struct Collected {
 }
 
 impl Collected {
-    fn push(&mut self, out: GatewayOutput) {
+    pub fn push(&mut self, out: GatewayOutput) {
         match out {
             GatewayOutput::Stdout(s) => self.stdout.push_str(&s),
             GatewayOutput::Stderr(s) => self.stderr.push_str(&s),
@@ -176,6 +218,39 @@ impl<'a> GatewaySession<'a> {
         request: Request,
         on_output: &mut (dyn FnMut(GatewayOutput) + Send),
     ) -> Result<(), GatewayError> {
+        self.run_with(request, None, None, on_output).await
+    }
+
+    /// Runs `request` followed by the data of `body`, as chunks ending with an empty one
+    /// (`volume-import`). If `body` fails, the end chunk isn't sent, so the gateway sees
+    /// a truncated stream and discards it.
+    pub async fn run_with_body(
+        &self,
+        request: Request,
+        body: &mut dyn ChunkSource,
+        on_output: &mut (dyn FnMut(GatewayOutput) + Send),
+    ) -> Result<(), GatewayError> {
+        self.run_with(request, Some(body), None, on_output).await
+    }
+
+    /// Runs `request` with stdin kept open, answering each [`protocol::SignRequest`] the
+    /// gateway relays with `answer`'s [`protocol::SignReply`] (`volume-send`).
+    pub async fn run_answering(
+        &self,
+        request: Request,
+        answer: &mut dyn SignAnswer,
+        on_output: &mut (dyn FnMut(GatewayOutput) + Send),
+    ) -> Result<(), GatewayError> {
+        self.run_with(request, None, Some(answer), on_output).await
+    }
+
+    async fn run_with(
+        &self,
+        request: Request,
+        body: Option<&mut dyn ChunkSource>,
+        mut answer: Option<&mut dyn SignAnswer>,
+        on_output: &mut (dyn FnMut(GatewayOutput) + Send),
+    ) -> Result<(), GatewayError> {
         if !valid_deployer_id(&self.deployer_id) {
             return Err(GatewayError::Transport(format!(
                 "invalid deployer id {:?} (the ssh user)",
@@ -191,12 +266,22 @@ impl<'a> GatewaySession<'a> {
             .await
             .map_err(transport)?;
         ch.write_stdin(&frames).await.map_err(transport)?;
-        ch.close_stdin().await.map_err(transport)?;
+        // a failure sending the body; the gateway's own report is preferred if it has one
+        let mut body_error = None;
+        if let Some(body) = body {
+            body_error = send_body(ch.as_mut(), body).await.err();
+        }
+        if answer.is_none() {
+            ch.close_stdin().await.map_err(transport)?;
+        }
 
         let mut buf = vec![];
         let mut diagnostics = vec![];
         let mut exit = None;
-        while let Some(event) = ch.next_event().await {
+        let result = 'events: loop {
+            let Some(event) = ch.next_event().await else {
+                break 'events None;
+            };
             match event {
                 ChannelEvent::Stdout(data) => {
                     buf.extend(data);
@@ -204,15 +289,30 @@ impl<'a> GatewaySession<'a> {
                         match frame {
                             Response::Stdout { data } => on_output(GatewayOutput::Stdout(data)),
                             Response::Stderr { data } => on_output(GatewayOutput::Stderr(data)),
-                            Response::Event { data } => on_output(GatewayOutput::Event(data)),
-                            Response::Status { success: true, .. } => return Ok(()),
+                            Response::Event { data } => match sign_request(&data) {
+                                Some(req) => {
+                                    let reply = match answer.as_mut() {
+                                        Some(a) => a.answer(req).await,
+                                        None => protocol::SignReply {
+                                            signature: None,
+                                            error: Some("this session signs nothing".into()),
+                                        },
+                                    };
+                                    let mut frame = vec![];
+                                    protocol::write_frame(&mut frame, &reply)
+                                        .map_err(|e| GatewayError::Transport(e.to_string()))?;
+                                    ch.write_stdin(&frame).await.map_err(transport)?;
+                                }
+                                None => on_output(GatewayOutput::Event(data)),
+                            },
+                            Response::Status { success: true, .. } => break 'events Some(Ok(())),
                             Response::Status {
                                 success: false,
                                 error,
                             } => {
-                                return Err(GatewayError::Failed(
+                                break 'events Some(Err(GatewayError::Failed(
                                     error.unwrap_or_else(|| "request failed".to_string()),
-                                ));
+                                )));
                             }
                         }
                     }
@@ -220,6 +320,20 @@ impl<'a> GatewaySession<'a> {
                 ChannelEvent::Stderr(data) => diagnostics.extend(data),
                 ChannelEvent::Exit(code) => exit = Some(code),
             }
+        };
+        if answer.is_some() {
+            let _ = ch.close_stdin().await;
+        }
+        match (result, body_error) {
+            (Some(Err(e)), _) => return Err(e),
+            (_, Some(e)) => {
+                return Err(GatewayError::Failed(format!(
+                    "sending the data failed: {}",
+                    e
+                )));
+            }
+            (Some(Ok(())), None) => return Ok(()),
+            (None, None) => {}
         }
 
         let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
@@ -399,6 +513,125 @@ mod tests {
             );
         }
         assert!(t.calls().is_empty());
+    }
+
+    struct Answer(Vec<protocol::SignRequest>);
+
+    #[async_trait]
+    impl SignAnswer for Answer {
+        async fn answer(&mut self, request: protocol::SignRequest) -> protocol::SignReply {
+            self.0.push(request);
+            protocol::SignReply {
+                signature: Some("U0lH".into()),
+                error: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_a_relayed_sign_request_on_stdin_and_hides_it_from_output() {
+        let req = protocol::SignRequest {
+            target: "slim".into(),
+            key: "ssh-ed25519 AAAA".into(),
+            hash_alg: None,
+            data: "ZGF0YQ==".into(),
+        };
+        let t = MockTransport::with_responses(&[
+            Response::Event {
+                data: serde_json::json!({ protocol::SIGN_REQUEST_EVENT: req.clone() }),
+            },
+            Response::Event {
+                data: serde_json::json!({ protocol::VOLUME_SENT_EVENT: 7 }),
+            },
+            ok(),
+        ]);
+        let mut answer = Answer(vec![]);
+        let mut seen = vec![];
+        GatewaySession::new(&t, "deploy")
+            .run_answering(Request::Cordon {}, &mut answer, &mut |o| seen.push(o))
+            .await
+            .unwrap();
+        assert_eq!(answer.0, [req]);
+        assert_eq!(
+            seen,
+            [GatewayOutput::Event(
+                serde_json::json!({ protocol::VOLUME_SENT_EVENT: 7 })
+            )]
+        );
+        let call = &t.calls()[0];
+        let mut r = &call.stdin[..];
+        let _: Hello = protocol::read_frame(&mut r).unwrap();
+        let _: Request = protocol::read_frame(&mut r).unwrap();
+        let reply: protocol::SignReply = protocol::read_frame(&mut r).unwrap();
+        assert_eq!(reply.signature.as_deref(), Some("U0lH"));
+        assert!(call.stdin_closed);
+    }
+
+    struct Chunks(Vec<Result<Vec<u8>, String>>);
+
+    #[async_trait]
+    impl ChunkSource for Chunks {
+        async fn next_chunk(&mut self, buf: &mut Vec<u8>) -> anyhow::Result<bool> {
+            if self.0.is_empty() {
+                return Ok(false);
+            }
+            match self.0.remove(0) {
+                Ok(d) => {
+                    buf.extend(d);
+                    Ok(true)
+                }
+                Err(e) => anyhow::bail!(e),
+            }
+        }
+    }
+
+    fn body_chunks(stdin: &[u8]) -> (Vec<Vec<u8>>, bool) {
+        let mut r = stdin;
+        let _: Hello = protocol::read_frame(&mut r).unwrap();
+        let _: Request = protocol::read_frame(&mut r).unwrap();
+        let mut chunks = vec![];
+        let mut buf = vec![];
+        loop {
+            match protocol::read_chunk(&mut r, &mut buf) {
+                Ok(true) => chunks.push(buf.clone()),
+                Ok(false) => return (chunks, true),
+                Err(_) => return (chunks, false),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_follows_the_request_as_chunks_ending_with_an_empty_one() {
+        let t = MockTransport::with_responses(&[ok()]);
+        GatewaySession::new(&t, "deploy")
+            .run_with_body(
+                Request::Cordon {},
+                &mut Chunks(vec![Ok(b"ab".to_vec()), Ok(b"cd".to_vec())]),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        let (chunks, complete) = body_chunks(&t.calls()[0].stdin);
+        assert_eq!(chunks, [b"ab".to_vec(), b"cd".to_vec()]);
+        assert!(complete);
+    }
+
+    #[tokio::test]
+    async fn a_failed_body_is_cut_short_and_reported() {
+        let t = MockTransport::with_responses(&[ok()]);
+        let err = GatewaySession::new(&t, "deploy")
+            .run_with_body(
+                Request::Cordon {},
+                &mut Chunks(vec![Ok(b"ab".to_vec()), Err("export failed".into())]),
+                &mut |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("export failed"), "{err}");
+        let (chunks, complete) = body_chunks(&t.calls()[0].stdin);
+        assert_eq!(chunks, [b"ab".to_vec()]);
+        assert!(!complete);
+        assert!(t.calls()[0].stdin_closed);
     }
 
     #[tokio::test]

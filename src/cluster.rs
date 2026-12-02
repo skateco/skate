@@ -26,6 +26,19 @@ pub enum Commands {
         long_about = "Re-apply all resources in the cluster. Useful after cordon/uncordon or node creation"
     )]
     Reschedule(RescheduleArgs),
+    #[command(
+        long_about = "Measure how fast each node sends to another, so moves of skate-movable volumes are estimated from a measurement. Each node sends 32 MiB to the fastest other node; the rates are saved in the cluster config."
+    )]
+    ProbeTransfer(ProbeTransferArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProbeTransferArgs {
+    #[arg(
+        long = "node",
+        long_help = "Probe only this node; repeat for more. Default: every node"
+    )]
+    pub nodes: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -50,7 +63,37 @@ impl<D: ClusterDeps> Cluster<D> {
                 args.config = global_args.config;
                 self.reschedule(args).await
             }
+            Commands::ProbeTransfer(args) => self.probe_transfer(&global_args.config, args).await,
         }
+    }
+
+    pub async fn probe_transfer(
+        &self,
+        config_args: &ConfigFileArgs,
+        args: ProbeTransferArgs,
+    ) -> Result<(), SkateError> {
+        let mut config = Config::load(Some(config_args.skateconfig.clone()))?;
+        let mut cluster = config.active_cluster(config_args.context.clone())?.clone();
+        let nodes = if args.nodes.is_empty() {
+            cluster.nodes.iter().map(|n| n.name.clone()).collect()
+        } else {
+            for n in &args.nodes {
+                if !cluster.nodes.iter().any(|c| c.name == *n) {
+                    return Err(format!("node {} is not in cluster {}", n, cluster.name).into());
+                }
+            }
+            args.nodes
+        };
+        let (conns, errors) = self.deps.get().cluster_connect(&cluster).await;
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
+        }
+        let conns = conns.ok_or("failed to get cluster connections".to_string())?;
+        if crate::transfer_probe::probe_nodes(&mut cluster, &conns, &nodes).await {
+            config.replace_cluster(&cluster)?;
+            config.persist(Some(config_args.skateconfig.clone()))?;
+        }
+        Ok(())
     }
 
     pub async fn reschedule(&self, args: RescheduleArgs) -> Result<(), SkateError> {

@@ -300,6 +300,9 @@ pub struct ClusterState {
     /// The cluster's pinned ID region, from the config. PVC UID bases come from it.
     #[serde(default)]
     pub pinned_region: Option<PinnedRegion>,
+    /// Each node's probed transfer rate in bytes per second, from the config.
+    #[serde(default)]
+    pub node_rates: BTreeMap<String, u64>,
     pub nodes: Vec<NodeState>,
 }
 
@@ -373,6 +376,7 @@ impl ClusterState {
                 let state = ClusterState {
                     cluster_name: cluster_name.to_string(),
                     pinned_region: None,
+                    node_rates: Default::default(),
                     nodes: vec![],
                 };
                 Ok(state)
@@ -427,6 +431,13 @@ impl ClusterState {
         node.reconcile_object_deletion(object)
     }
 
+    /// The estimated rate from `source` to `target` from probes: the slower of the two
+    /// nodes' rates, since a node's own link is usually the bottleneck.
+    pub fn probed_rate(&self, source: &str, target: &str) -> Option<u64> {
+        let rate = |n: &str| self.node_rates.get(n).copied();
+        Some(rate(source)?.min(rate(target)?))
+    }
+
     pub fn reconcile_all_nodes(
         &mut self,
         cluster_name: &str,
@@ -435,6 +446,12 @@ impl ClusterState {
     ) -> Result<ReconciledResult, Box<dyn Error>> {
         let cluster = config.active_cluster(Some(cluster_name.to_string()))?;
         self.pinned_region = cluster.pinned_id_region;
+        self.node_rates = cluster
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n.name.clone(), n.transfer_rate.as_ref()?.rate)))
+            .filter(|(_, r)| *r > 0)
+            .collect();
 
         let state_hosts: HashSet<String> = self.nodes.iter().map(|n| n.node_name.clone()).collect();
 
@@ -757,6 +774,7 @@ mod tests {
         let state = ClusterState {
             cluster_name: "test".to_string(),
             pinned_region: None,
+            node_rates: Default::default(),
             nodes: vec![
                 NodeState {
                     node_name: "node1".to_string(),
