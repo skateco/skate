@@ -1004,3 +1004,41 @@ fn pvc_volumes_of_other_namespaces_are_rejected() {
         assert!(e.to_string().contains(claim), "{}", e);
     }
 }
+
+#[test]
+fn cronjob_pod_carries_the_template_labels() {
+    use k8s_openapi::api::core::v1::PodTemplateSpec;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+    use std::collections::BTreeMap;
+    let labels = |pairs: &[(&str, &str)]| {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    let cron_meta = ObjectMeta {
+        name: Some("tick".to_string()),
+        labels: labels(&[("skate.io/name", "tick"), ("skate.io/hash", "h")]),
+        ..Default::default()
+    };
+    let template = PodTemplateSpec {
+        metadata: Some(ObjectMeta {
+            labels: labels(&[
+                ("app", "tick"),
+                ("skate.io/cronjob", "tick"),
+                ("skate.io/template-hash", "t"),
+            ]),
+            ..Default::default()
+        }),
+        spec: Some(Default::default()),
+    };
+    let pod = cronjob_pod(&cron_meta, &template, "crn-tick.pe");
+    let got = pod.metadata.labels.unwrap();
+    assert_eq!(got["skate.io/cronjob"], "tick");
+    assert_eq!(got["skate.io/template-hash"], "t");
+    assert_eq!(got["app"], "tick");
+    assert_eq!(got["skate.io/hash"], "h");
+    assert_eq!(got["skate.io/name"], "tick");
+}
