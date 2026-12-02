@@ -402,8 +402,10 @@ mod socket_tests {
             .map(|_| ())
         });
 
-        let mut bound = [0u8; 4];
-        server_side.read_exact(&mut bound).unwrap();
+        // read the whole hello: on Linux, closing a Unix socket with unread data makes
+        // the peer's next read fail with ECONNRESET instead of returning end-of-file
+        let bound: Hello = protocol::read_frame(&mut server_side).unwrap();
+        assert_eq!(bound.id, "x");
         server_side.write_all(&event).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while to_client.0.lock().unwrap().len() < event.len() {
