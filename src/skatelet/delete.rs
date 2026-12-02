@@ -335,6 +335,7 @@ impl<D: DeleteDeps> Deleter<D> {
             SupportedResources::Pod(p) => {
                 let ctrl = PodController::new(With::<dyn ShellExec>::get(&self.deps));
                 ctrl.delete(p, grace_period)?;
+                crate::controllers::pod::forget_pod(&self.deps.get_db(), p).await?;
             }
             SupportedResources::Deployment(d) => {
                 let pod_controller = PodController::new(self.execer());
@@ -410,5 +411,50 @@ impl<D: DeleteDeps> Deleter<D> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skatelet::database::resource::{ResourceType, get_resource};
+    use crate::test_helpers::deps::TestDeps;
+    use k8s_openapi::api::core::v1::Pod;
+
+    #[tokio::test]
+    async fn deleted_pod_forgets_its_record() {
+        let deps = TestDeps::new(None).await;
+        let v: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: app, namespace: web}\nspec:\n  containers:\n  - {name: app, image: busybox}\n",
+        )
+        .unwrap();
+        let SupportedResources::Pod(pod) =
+            SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+        else {
+            unreachable!()
+        };
+        crate::controllers::pod::store_standalone_pod(&deps.db, &pod)
+            .await
+            .unwrap();
+        assert!(
+            get_resource(&deps.db, &ResourceType::Pod, "app", "web")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // the scheduler deletes pods as rebuilt from podman: name `app.web`, skate labels
+        let running: Pod = (&crate::skatelet::system::podman::PodmanPodInfo::from(pod)).into();
+        let deleter = Deleter { deps: deps.clone() };
+        deleter
+            .manifest_delete(&SupportedResources::Pod(running), None)
+            .await
+            .unwrap();
+        assert!(
+            get_resource(&deps.db, &ResourceType::Pod, "app", "web")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
