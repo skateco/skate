@@ -1,6 +1,8 @@
 use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
-use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport, GatewaySession};
+use crate::gateway_session::{
+    ChannelEvent, Collected, ExecChannel, ExecTransport, GatewaySession, SignAnswer,
+};
 use crate::github;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
@@ -111,9 +113,55 @@ pub trait NodeClient: Send + Sync {
     ) -> Result<(), Box<dyn Error>>;
     async fn execute(&self, cmd: &str, print_cmd: bool) -> Result<String, Box<dyn Error>>;
     fn node_name(&self) -> String;
+    /// How other nodes reach this node's deploy user, for volume moves. `None` if this
+    /// client wasn't made from the node's deploy configuration.
+    fn deploy_endpoint(&self) -> Option<DeployEndpoint> {
+        None
+    }
+    /// Deploy path: the gateway's `volume-send`, answering the sign request it relays
+    /// with `answer` (openspec change `add-movable-storage-class`, design D5).
+    async fn volume_send(
+        &self,
+        _request: Request,
+        _answer: &mut dyn SignAnswer,
+    ) -> Result<Collected, Box<dyn Error>> {
+        Err(anyhow!("node {} can't send volumes", self.node_name()).into())
+    }
     async fn connect(n: &Node) -> Result<Self, NodeClientError>
     where
         Self: Sized;
+}
+
+/// A node's deploy SSH endpoint as other nodes reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeployEndpoint {
+    /// `peer_host`, or `host` if it's unset.
+    pub host: String,
+    /// `peer_port`, or `port` if it's unset, or 22.
+    pub port: u16,
+    pub user: String,
+    /// The deploy private key file, if one is configured; the ssh-agent otherwise.
+    pub key: Option<String>,
+}
+
+impl DeployEndpoint {
+    /// From a node with its cluster defaults applied (`Node::with_cluster_defaults`).
+    pub fn from_deploy_node(node: &Node) -> Self {
+        let host = if node.peer_host.trim().is_empty() {
+            node.host.clone()
+        } else {
+            node.peer_host.clone()
+        };
+        DeployEndpoint {
+            host,
+            port: node.effective_peer_port(),
+            user: node
+                .user
+                .clone()
+                .unwrap_or_else(|| crate::node_spec::DEPLOY_USER.to_string()),
+            key: node.key.clone().filter(|k| !k.trim().is_empty()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -132,13 +180,15 @@ pub struct RealSsh {
     pub client: Client,
     /// Separate administrator SSH session used only by admin operations.
     pub admin_client: Option<Client>,
+    /// Set when connected with the node's deploy configuration.
+    pub endpoint: Option<DeployEndpoint>,
 }
 
 /// An exec channel split into halves so stdin can be written while channel messages are
 /// drained. russh forwards every message for a channel (including window adjustments)
 /// through a bounded queue; if nothing reads it while a large stdin payload is written,
 /// the queue fills, the session loop blocks and the write stalls forever.
-struct SshExecChannel {
+pub(crate) struct SshExecChannel {
     read: russh::ChannelReadHalf,
     write: russh::ChannelWriteHalf<russh::client::Msg>,
     pending: std::collections::VecDeque<ChannelEvent>,
@@ -146,7 +196,7 @@ struct SshExecChannel {
 }
 
 impl SshExecChannel {
-    fn new(ch: russh::Channel<russh::client::Msg>) -> Self {
+    pub(crate) fn new(ch: russh::Channel<russh::client::Msg>) -> Self {
         let (read, write) = ch.split();
         SshExecChannel {
             read,
@@ -673,6 +723,22 @@ impl NodeClient for RealSsh {
         self.node_name.clone()
     }
 
+    fn deploy_endpoint(&self) -> Option<DeployEndpoint> {
+        self.endpoint.clone()
+    }
+
+    async fn volume_send(
+        &self,
+        request: Request,
+        answer: &mut dyn SignAnswer,
+    ) -> Result<Collected, Box<dyn Error>> {
+        let mut collected = Collected::default();
+        GatewaySession::new(self, &self.user)
+            .run_answering(request, answer, &mut |out| collected.push(out))
+            .await?;
+        Ok(collected)
+    }
+
     async fn connect(node: &Node) -> Result<Self, NodeClientError> {
         let key = node.key.as_ref().and_then(|k| {
             let key = k.trim();
@@ -716,6 +782,7 @@ impl NodeClient for RealSsh {
             user: node.user.clone().unwrap_or_default(),
             client: ssh_client,
             admin_client: None,
+            endpoint: None,
         })
     }
 
@@ -971,6 +1038,7 @@ impl Node {
             peer_host: self.peer_host.clone(),
             subnet_cidr: self.subnet_cidr.clone(),
             port: self.port.or(Some(22)),
+            peer_port: self.peer_port,
             user: self
                 .user
                 .clone()
@@ -1081,6 +1149,40 @@ mod tests {
         let selected = node_override.with_cluster_defaults(&custom_cluster);
         assert_eq!(selected.user.as_deref(), Some("node-deploy"));
         assert_eq!(selected.key.as_deref(), Some("/node-deploy"));
+    }
+
+    #[test]
+    fn deploy_endpoint_uses_peer_host_and_peer_port() {
+        let cluster = Cluster::default();
+        let node = Node {
+            name: "n".into(),
+            host: "127.0.0.1".into(),
+            peer_host: "172.17.0.3".into(),
+            port: Some(2221),
+            peer_port: Some(22),
+            ..Default::default()
+        };
+        let e = DeployEndpoint::from_deploy_node(&node.with_cluster_defaults(&cluster));
+        assert_eq!((e.host.as_str(), e.port), ("172.17.0.3", 22));
+
+        // without peer_port, other nodes use port, then 22
+        let e = DeployEndpoint::from_deploy_node(
+            &Node {
+                peer_port: None,
+                ..node.clone()
+            }
+            .with_cluster_defaults(&cluster),
+        );
+        assert_eq!(e.port, 2221);
+        let e = DeployEndpoint::from_deploy_node(
+            &Node {
+                port: None,
+                peer_port: None,
+                ..node
+            }
+            .with_cluster_defaults(&cluster),
+        );
+        assert_eq!(e.port, 22);
     }
 
     #[test]

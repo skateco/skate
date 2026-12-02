@@ -6,7 +6,7 @@ use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
-use crate::storage::pvc_home_node;
+use crate::storage::{pvc_home_node, pvc_stale_copies};
 use crate::util::CHECKBOX_EMOJI;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
@@ -33,6 +33,9 @@ pub enum DeleteCommands {
     ClusterIssuer(DeleteResourceArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(DeleteResourceArgs),
+    /// Removes the stale copy of a PVC's volumes that a move left on a node.
+    #[command(alias("stale-copies"))]
+    StaleCopy(DeleteStaleCopyArgs),
     Cluster(DeleteClusterArgs),
     Namespace(DeleteNamespaceArgs),
 }
@@ -49,6 +52,18 @@ pub struct DeleteResourceArgs {
     name: String,
     #[arg(long, short, global = true, long_help = "Namespace of the resource.", default_value_t = String::from("default"))]
     namespace: String,
+    #[command(flatten)]
+    config: ConfigFileArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteStaleCopyArgs {
+    /// The PVC.
+    name: String,
+    #[arg(long, short, long_help = "Namespace of the PVC.", default_value_t = String::from("default"))]
+    namespace: String,
+    #[arg(long, long_help = "The node holding the stale copy.")]
+    node: String,
     #[command(flatten)]
     config: ConfigFileArgs,
 }
@@ -95,6 +110,7 @@ impl<D: DeleteDeps> Delete<D> {
                     .await?
             }
             DeleteCommands::Pvc(args) => self.delete_pvc(args).await?,
+            DeleteCommands::StaleCopy(args) => self.delete_stale_copy(args).await?,
             DeleteCommands::Cluster(args) => self.delete_cluster(args).await?,
             DeleteCommands::Namespace(args) => {
                 self.delete_resource(
@@ -182,6 +198,34 @@ impl<D: DeleteDeps> Delete<D> {
             .await
     }
 
+    /// Removes a stale copy left by a move (openspec `add-movable-storage-class`).
+    async fn delete_stale_copy(&self, args: DeleteStaleCopyArgs) -> Result<(), SkateError> {
+        let config = Config::load(Some(args.config.skateconfig.clone()))?;
+        let cluster = config.active_cluster(args.config.context.clone())?;
+        let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
+        if let Some(errors) = &errors {
+            eprintln!("{}", errors)
+        }
+        let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
+        let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+        let admin = crate::admin_session::AdminSession::for_cli();
+        crate::volume_move::remove_stale_copy(
+            &conns,
+            admin.cluster(&cluster.name),
+            &mut state,
+            &args.namespace,
+            &args.name,
+            &args.node,
+        )
+        .await
+        .map_err(|e| anyhow!("{}", e))?;
+        println!(
+            "{} deleted the stale copy of PersistentVolumeClaim {}/{} on node {}",
+            CHECKBOX_EMOJI, args.namespace, args.name, args.node
+        );
+        Ok(())
+    }
+
     async fn delete_node(&self, args: DeleteResourceArgs) -> Result<(), SkateError> {
         let mut config = Config::load(Some(args.config.skateconfig.clone()))?;
 
@@ -251,11 +295,24 @@ pub(crate) fn check_pvc_deletable(
         )
         .into());
     }
-    if let Some(home) = pvc_home_node(&pvc)
-        && !state
+    // the home node and every node holding a stale copy keep volumes of the PVC
+    let unreachable = |node: &str| {
+        !state
             .nodes
             .iter()
-            .any(|n| n.node_name == home && n.host_info.is_some())
+            .any(|n| n.node_name == node && n.host_info.is_some())
+    };
+    if let Some(node) = pvc_stale_copies(&pvc).into_keys().find(|n| unreachable(n)) {
+        return Err(anyhow!(
+            "PersistentVolumeClaim {}/{} has a stale copy on node {}, which is unreachable; it would be left behind",
+            namespace,
+            name,
+            node
+        )
+        .into());
+    }
+    if let Some(home) = pvc_home_node(&pvc)
+        && unreachable(home)
     {
         return Err(anyhow!(
             "PersistentVolumeClaim {}/{} keeps its volume on node {}, which is unreachable; its volume would be left behind",
@@ -349,5 +406,35 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("slop") && err.contains("unreachable"), "{err}");
+    }
+
+    #[test]
+    fn pvc_with_a_stale_copy_on_an_unreachable_node_is_not_deleted() {
+        let mut state = state_with_pvc(&[]);
+        let item = &mut state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources[0];
+        let mut pvc: k8s_openapi::api::core::v1::PersistentVolumeClaim =
+            serde_yaml::from_value(item.manifest.clone().unwrap()).unwrap();
+        crate::storage::set_stale_copies(
+            &mut pvc,
+            &std::collections::BTreeMap::from([(
+                "flim".to_string(),
+                "2026-12-01T10:00:00Z".to_string(),
+            )]),
+        );
+        item.manifest = Some(serde_yaml::to_value(&pvc).unwrap());
+        let err = check_pvc_deletable(&state, "web", "db-data")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("stale copy on node flim") && err.contains("unreachable"),
+            "{err}"
+        );
     }
 }

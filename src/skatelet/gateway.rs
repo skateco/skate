@@ -30,6 +30,10 @@ pub(crate) const RESERVED_NAMESPACES: &[&str] = &["skate"];
 
 pub(crate) const AUDIT_TARGET: &str = "skatelet-audit";
 
+/// File under the var path holding this node's name in the cluster, written by node
+/// setup.
+pub(crate) const NODE_NAME_FILE: &str = "node_name";
+
 /// Idle limit on each read of a socket session's input. The gateway reads only the
 /// hello and the request, which a client sends at once, so this bounds a connection
 /// that sends nothing without limiting how long a handler (or `logs -f`) runs: once
@@ -85,7 +89,11 @@ pub(crate) struct GatewayConfig {
     pub podman: String,
     /// Program used for cronjob logs.
     pub journalctl: String,
+    /// Program used to compress sent and decompress imported volumes.
+    pub zstd: String,
     pub capture: Capture,
+    /// How `volume-send` reaches other nodes.
+    pub connector: std::sync::Arc<dyn volume_send::TargetConnector>,
 }
 
 impl Default for GatewayConfig {
@@ -94,7 +102,9 @@ impl Default for GatewayConfig {
             var_path: PathBuf::from(VAR_PATH),
             podman: "podman".to_string(),
             journalctl: "journalctl".to_string(),
+            zstd: "zstd".to_string(),
             capture: Capture::ProcessFds,
+            connector: std::sync::Arc::new(volume_send::RusshConnector),
         }
     }
 }
@@ -164,6 +174,8 @@ enum Action {
         namespace: String,
         job: JobArgs,
     },
+    VolumeImport(volume_import::VolumeImport),
+    VolumeSend(volume_send::VolumeSend),
 }
 
 struct Prepared {
@@ -360,6 +372,44 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
                 },
                 targets: vec![format!("{}/{}/{}", kind, namespace, name)],
                 namespaces: BTreeSet::from([namespace]),
+            })
+        }
+        Request::VolumeImport {
+            namespace,
+            claim,
+            volume,
+            compression,
+        } => {
+            let import =
+                volume_import::VolumeImport::prepare(namespace, claim, volume, &compression)
+                    .map_err(no_targets)?;
+            Ok(Prepared {
+                targets: import.targets(),
+                namespaces: BTreeSet::from([import.namespace.clone()]),
+                action: Action::VolumeImport(import),
+            })
+        }
+        Request::VolumeSend {
+            namespace,
+            volumes,
+            compression,
+            target,
+            keys,
+            check_only,
+        } => {
+            let send = volume_send::VolumeSend::prepare(
+                namespace,
+                volumes,
+                &compression,
+                target,
+                keys,
+                check_only,
+            )
+            .map_err(no_targets)?;
+            Ok(Prepared {
+                targets: send.targets(),
+                namespaces: BTreeSet::from([send.namespace.clone()]),
+                action: Action::VolumeSend(send),
             })
         }
         Request::CreateJob {
@@ -560,6 +610,7 @@ async fn dispatch<D: GatewayDeps>(
     deps: &D,
     config: &GatewayConfig,
     action: Action,
+    input: &mut dyn Read,
     sink: &FrameSink,
 ) -> Result<(), String> {
     match action {
@@ -610,6 +661,8 @@ async fn dispatch<D: GatewayDeps>(
                 .await
                 .map_err(|e| e.to_string())
         }
+        Action::VolumeImport(import) => import.run(deps, config, input, sink).await,
+        Action::VolumeSend(send) => send.run(deps, config, input, sink).await,
     }
 }
 
@@ -708,7 +761,7 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
 
     let result = match config.capture.start(sink) {
         Ok(guard) => {
-            let result = dispatch(deps, config, prepared.action, sink).await;
+            let result = dispatch(deps, config, prepared.action, input, sink).await;
             guard.finish();
             result
         }
@@ -854,6 +907,9 @@ fn peer_is_allowed(uid: u32, groups: &[u32]) -> bool {
     let entry = unsafe { libc::getgrnam(name.as_ptr()) };
     !entry.is_null() && groups.contains(&(unsafe { (*entry).gr_gid } as u32))
 }
+
+mod volume_import;
+mod volume_send;
 
 #[cfg(test)]
 mod tests;

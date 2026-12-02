@@ -33,7 +33,9 @@ impl Harness {
                 var_path: var.path().to_path_buf(),
                 podman: "podman".to_string(),
                 journalctl: "journalctl".to_string(),
+                zstd: "zstd".to_string(),
                 capture: Capture::None,
+                connector: std::sync::Arc::new(volume_send::RusshConnector),
             },
             _var: var,
         }
@@ -874,4 +876,642 @@ async fn silent_socket_session_times_out_waiting_for_hello() {
 fn receive_timeout_skips_non_sockets() {
     let f = File::open("/dev/null").unwrap();
     assert!(!set_receive_timeout(f.as_raw_fd(), SESSION_READ_TIMEOUT).unwrap());
+}
+
+// ---- volume-import (openspec add-movable-storage-class) ----
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+/// A gateway whose `podman` and `zstd` are stub scripts. `podman` logs its arguments and
+/// saves what `volume import` reads; `zstd` checks the zstd magic and passes the rest on.
+struct ImportHarness {
+    h: Harness,
+    dir: TempDir,
+}
+
+impl ImportHarness {
+    async fn new(node_name: Option<&str>) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = Harness::new().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("podman.log");
+        let imported = dir.path().join("imported");
+        let podman = dir.path().join("podman");
+        std::fs::write(
+            &podman,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {log}\nif [ \"$1 $2\" = \"volume exists\" ]; then [ -e {dir}/exists ]; exit $?; fi\nif [ \"$1 $2\" = \"volume import\" ]; then cat > {imported}; fi\n",
+                log = log.display(),
+                dir = dir.path().display(),
+                imported = imported.display(),
+            ),
+        )
+        .unwrap();
+        let zstd = dir.path().join("zstd");
+        std::fs::write(
+            &zstd,
+            "#!/bin/sh\nmagic=$(dd bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d ' \\n')\nif [ \"$magic\" != \"28b52ffd\" ]; then cat > /dev/null; echo 'zstd: stdin: unsupported format' >&2; exit 1; fi\ncat\n",
+        )
+        .unwrap();
+        for f in [&podman, &zstd] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        h.config.podman = podman.display().to_string();
+        h.config.zstd = zstd.display().to_string();
+        if let Some(n) = node_name {
+            std::fs::write(h.config.var_path.join(NODE_NAME_FILE), format!("{n}\n")).unwrap();
+        }
+        ImportHarness { h, dir }
+    }
+
+    async fn record(&self, move_target: Option<&str>, home: &str) {
+        let target = move_target
+            .map(|t| format!(", skate.io/move-target: {t}"))
+            .unwrap_or_default();
+        let SupportedResources::PersistentVolumeClaim(p) = fixed_up(&format!(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\n  namespace: web\n  annotations: {{skate.io/uid-base: \"102400000\", skate.io/home-node: {home}{target}}}\nspec: {{storageClassName: skate-movable}}\n"
+        )) else {
+            unreachable!()
+        };
+        upsert_resource(
+            &self.h.deps.get_db(),
+            &Resource {
+                name: "data".to_string(),
+                namespace: "web".to_string(),
+                resource_type: ResourceType::PersistentVolumeClaim,
+                manifest: serde_json::to_value(&p).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn send(&self, volume: &str, payload: Option<&[u8]>) -> Session {
+        let mut bytes = session_bytes(
+            "ci",
+            &Request::VolumeImport {
+                namespace: "web".into(),
+                claim: "data".into(),
+                volume: volume.into(),
+                compression: "zstd".into(),
+            },
+        );
+        if let Some(p) = payload {
+            protocol::copy_chunked(&mut &p[..], &mut bytes).unwrap();
+        }
+        self.h.run_raw(&bytes).await
+    }
+
+    fn podman_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("podman.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn imported(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.path().join("imported")).ok()
+    }
+}
+
+fn compressed(tar: &[u8]) -> Vec<u8> {
+    [&ZSTD_MAGIC[..], tar].concat()
+}
+
+#[tokio::test]
+async fn volume_import_writes_a_planned_move_into_a_new_volume() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(Some("slim"), "slop").await;
+    // larger than one chunk
+    let tar: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    let s = t.send("skate-web_data", Some(&compressed(&tar))).await;
+    s.assert_ok();
+    assert_eq!(t.imported().as_deref(), Some(&tar[..]));
+    assert_eq!(
+        t.podman_calls(),
+        [
+            "volume exists skate-web_data",
+            "volume create --label skate.io/namespace=web --label skate.io/claim=data --label skate.io/uid-base=102400000 skate-web_data",
+            "volume import skate-web_data -",
+        ]
+    );
+    assert_eq!(s.audit().operation, "volume-import");
+    assert_eq!(
+        s.audit().targets,
+        ["persistentvolumeclaim/web/data", "volume/skate-web_data"]
+    );
+}
+
+#[tokio::test]
+async fn volume_import_replaces_a_stale_copy() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(Some("slim"), "slop").await;
+    std::fs::write(t.dir.path().join("exists"), "").unwrap();
+    t.send("skate-web_data", Some(&compressed(b"tar")))
+        .await
+        .assert_ok();
+    assert_eq!(t.podman_calls()[1], "volume rm --force skate-web_data");
+}
+
+#[tokio::test]
+async fn volume_import_refuses_a_move_planned_elsewhere() {
+    let t = ImportHarness::new(Some("flim")).await;
+    t.record(Some("slim"), "slop").await;
+    let s = t.send("skate-web_data", Some(&compressed(b"tar"))).await;
+    assert!(!s.success);
+    assert!(
+        s.status_error()
+            .contains("no move of PersistentVolumeClaim web/data to node flim is planned"),
+        "{}",
+        s.status_error()
+    );
+    assert!(t.podman_calls().is_empty(), "{:?}", t.podman_calls());
+}
+
+#[tokio::test]
+async fn volume_import_refuses_without_a_planned_move_or_node_name() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(None, "slop").await;
+    let s = t.send("skate-web_data", Some(&compressed(b"tar"))).await;
+    assert!(s.status_error().contains("no move"), "{}", s.status_error());
+
+    // the home node's own volume is never replaced
+    let t = ImportHarness::new(Some("slop")).await;
+    t.record(Some("slop"), "slop").await;
+    let s = t.send("skate-web_data", Some(&compressed(b"tar"))).await;
+    assert!(
+        s.status_error().contains("already lives on node slop"),
+        "{}",
+        s.status_error()
+    );
+
+    let t = ImportHarness::new(None).await;
+    t.record(Some("slim"), "slop").await;
+    let s = t.send("skate-web_data", Some(&compressed(b"tar"))).await;
+    assert!(
+        s.status_error().contains("doesn't know its name"),
+        "{}",
+        s.status_error()
+    );
+    assert!(t.podman_calls().is_empty());
+}
+
+#[tokio::test]
+async fn volume_import_rejects_a_volume_of_another_claim() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(Some("slim"), "slop").await;
+    for volume in [
+        "skate-web_other",
+        "skate-kube_data",
+        "data",
+        "skate-web_data_x",
+    ] {
+        let s = t.send(volume, Some(&compressed(b"tar"))).await;
+        s.assert_rejected("is not a volume of PersistentVolumeClaim web/data");
+    }
+    assert!(t.podman_calls().is_empty());
+}
+
+#[tokio::test]
+async fn volume_import_of_a_malformed_stream_removes_the_partial_volume() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(Some("slim"), "slop").await;
+    let s = t.send("skate-web_data", Some(b"not zstd at all")).await;
+    assert!(!s.success);
+    assert!(s.status_error().contains("zstd"), "{}", s.status_error());
+    assert!(s.stderr().contains("unsupported format"), "{}", s.stderr());
+    assert_eq!(
+        t.podman_calls().last().map(String::as_str),
+        Some("volume rm --force skate-web_data")
+    );
+}
+
+#[tokio::test]
+async fn volume_import_of_a_truncated_stream_removes_the_partial_volume() {
+    let t = ImportHarness::new(Some("slim")).await;
+    t.record(Some("slim"), "slop").await;
+    // a chunk, then the connection drops before the end chunk
+    let mut bytes = session_bytes(
+        "ci",
+        &Request::VolumeImport {
+            namespace: "web".into(),
+            claim: "data".into(),
+            volume: "skate-web_data".into(),
+            compression: "zstd".into(),
+        },
+    );
+    protocol::write_chunk(&mut bytes, &compressed(b"partial tar")).unwrap();
+    let s = t.h.run_raw(&bytes).await;
+    assert!(!s.success);
+    assert!(
+        s.status_error().contains("ended early"),
+        "{}",
+        s.status_error()
+    );
+    assert_eq!(
+        t.podman_calls().last().map(String::as_str),
+        Some("volume rm --force skate-web_data")
+    );
+}
+
+// ---- volume-send (openspec add-movable-storage-class) ----
+
+mod volume_send_tests {
+    use super::volume_send::{RelaySigner, TargetConnector};
+    use super::*;
+    use crate::gateway_session::ExecTransport;
+    use crate::skatelet::protocol::{SendTarget, SendVolume, SignReply};
+    use crate::test_helpers::ssh_mocks::MockTransport;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use russh::keys::PublicKey;
+    use russh::{CryptoVec, Signer};
+    use std::sync::{Arc, Mutex};
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy";
+    const TO_SIGN: &[u8] = b"session id and userauth request";
+
+    /// Stands in for SSH to the target: logs what it was asked, asks `signer` for
+    /// `signs` signatures, and hands out `transport` as the logged-in connection.
+    #[derive(Clone, Default)]
+    struct MockConnector {
+        transport: MockTransport,
+        probe_error: Option<String>,
+        signs: usize,
+        log: Arc<Mutex<Vec<String>>>,
+        signed: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TargetConnector for MockConnector {
+        async fn probe(&self, target: &SendTarget) -> Result<(), String> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("probe {}:{}", target.host, target.port));
+            match &self.probe_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+        async fn connect(
+            &self,
+            target: &SendTarget,
+            keys: &[PublicKey],
+            mut signer: RelaySigner,
+        ) -> Result<Box<dyn ExecTransport>, String> {
+            self.log.lock().unwrap().push(format!(
+                "connect {}@{}:{} with {} key(s)",
+                target.user,
+                target.host,
+                target.port,
+                keys.len()
+            ));
+            for _ in 0..self.signs {
+                let signed = signer
+                    .auth_publickey_sign(&keys[0], None, CryptoVec::from_slice(TO_SIGN))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                self.signed.lock().unwrap().push(signed.to_vec());
+            }
+            Ok(Box::new(self.transport.clone()))
+        }
+    }
+
+    struct SendHarness {
+        h: Harness,
+        dir: TempDir,
+        connector: MockConnector,
+    }
+
+    impl SendHarness {
+        /// Node `slop` holding PVC `web/data` whose home node is `home`. `podman volume
+        /// export` writes `TAR-DATA` (or fails, if the `export-fails` file exists) and
+        /// `zstd --compress` prefixes the zstd magic.
+        async fn new(home: &str, connector: MockConnector) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let mut h = Harness::new().await;
+            let dir = TempDir::new();
+            let podman = dir.path().join("podman");
+            std::fs::write(
+                &podman,
+                format!(
+                    "#!/bin/sh\nif [ \"$1 $2\" = \"volume exists\" ]; then exit 0; fi\nif [ \"$1 $2\" = \"volume export\" ]; then if [ -e {dir}/export-fails ]; then echo 'no such volume' >&2; exit 125; fi; printf TAR-DATA; fi\n",
+                    dir = dir.path().display()
+                ),
+            )
+            .unwrap();
+            let zstd = dir.path().join("zstd");
+            std::fs::write(&zstd, "#!/bin/sh\nprintf '\\050\\265\\057\\375'\ncat\n").unwrap();
+            for f in [&podman, &zstd] {
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            h.config.podman = podman.display().to_string();
+            h.config.zstd = zstd.display().to_string();
+            h.config.connector = Arc::new(connector.clone());
+            std::fs::write(h.config.var_path.join(NODE_NAME_FILE), "slop\n").unwrap();
+            let SupportedResources::PersistentVolumeClaim(p) = fixed_up(&format!(
+                "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\n  namespace: web\n  annotations: {{skate.io/uid-base: \"102400000\", skate.io/home-node: {home}}}\nspec: {{storageClassName: skate-movable}}\n"
+            )) else {
+                unreachable!()
+            };
+            upsert_resource(
+                &h.deps.get_db(),
+                &Resource {
+                    name: "data".to_string(),
+                    namespace: "web".to_string(),
+                    resource_type: ResourceType::PersistentVolumeClaim,
+                    manifest: serde_json::to_value(&p).unwrap(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            SendHarness { h, dir, connector }
+        }
+
+        /// Sends `web/data` to `slim`, with `reply` as the client's answer to a sign
+        /// request.
+        async fn send(&self, check_only: bool, reply: Option<SignReply>) -> Session {
+            let mut bytes = session_bytes("ci", &send_request(check_only, "10.0.0.2", KEY));
+            if let Some(r) = reply {
+                protocol::write_frame(&mut bytes, &r).unwrap();
+            }
+            self.h.run_raw(&bytes).await
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.connector.log.lock().unwrap().clone()
+        }
+    }
+
+    fn send_request(check_only: bool, host: &str, key: &str) -> Request {
+        Request::VolumeSend {
+            namespace: "web".into(),
+            volumes: vec![SendVolume {
+                claim: "data".into(),
+                volume: "skate-web_data".into(),
+            }],
+            compression: "zstd".into(),
+            target: SendTarget {
+                node: "slim".into(),
+                host: host.into(),
+                port: 22,
+                user: "skate-deploy".into(),
+            },
+            keys: vec![key.into()],
+            check_only,
+        }
+    }
+
+    fn signature(sig: &[u8]) -> Option<SignReply> {
+        Some(SignReply {
+            signature: Some(BASE64.encode(sig)),
+            error: None,
+        })
+    }
+
+    fn imported_ok() -> MockTransport {
+        MockTransport::with_responses(&[
+            Response::Stdout {
+                data: "imported 12 bytes into volume skate-web_data\n".into(),
+            },
+            Response::Status {
+                success: true,
+                error: None,
+            },
+        ])
+    }
+
+    fn events(s: &Session) -> Vec<serde_json::Value> {
+        s.frames
+            .iter()
+            .filter_map(|f| match f {
+                Response::Event { data } => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The chunks after the hello and request on a volume-import channel, and whether
+    /// the stream ended with the empty chunk.
+    fn import_stream(stdin: &[u8]) -> (Request, Vec<u8>, bool) {
+        let mut r = stdin;
+        let _: Hello = protocol::read_frame(&mut r).unwrap();
+        let request: Request = protocol::read_frame(&mut r).unwrap();
+        let mut data = vec![];
+        let mut buf = vec![];
+        loop {
+            match protocol::read_chunk(&mut r, &mut buf) {
+                Ok(true) => data.extend_from_slice(&buf),
+                Ok(false) => return (request, data, true),
+                Err(_) => return (request, data, false),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_the_volume_to_the_target_after_one_relayed_signature() {
+        let t = SendHarness::new(
+            "slop",
+            MockConnector {
+                transport: imported_ok(),
+                signs: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let s = t.send(false, signature(b"SIG")).await;
+        s.assert_ok();
+        assert_eq!(t.log(), ["connect skate-deploy@10.0.0.2:22 with 1 key(s)"]);
+
+        // the sign request went to the client, naming the target
+        let ev = events(&s);
+        let req = &ev[0][protocol::SIGN_REQUEST_EVENT];
+        assert_eq!(req["target"], "slim");
+        assert_eq!(req["data"], BASE64.encode(TO_SIGN));
+        assert!(req["key"].as_str().unwrap().starts_with("ssh-ed25519 "));
+        // and its answer was appended as russh expects: length, then the blob
+        assert_eq!(
+            t.connector.signed.lock().unwrap()[0],
+            [TO_SIGN, &3u32.to_be_bytes(), b"SIG"].concat()
+        );
+
+        let calls = t.connector.transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].command,
+            "skatelet gateway-client --id skate-deploy"
+        );
+        assert!(calls[0].stdin_closed);
+        let (request, data, complete) = import_stream(&calls[0].stdin);
+        assert_eq!(
+            request,
+            Request::VolumeImport {
+                namespace: "web".into(),
+                claim: "data".into(),
+                volume: "skate-web_data".into(),
+                compression: "zstd".into(),
+            }
+        );
+        assert_eq!(data, [&ZSTD_MAGIC[..], b"TAR-DATA"].concat());
+        assert!(complete);
+        assert_eq!(ev[1][protocol::VOLUME_SENT_EVENT], 12);
+        assert!(
+            s.stdout().contains("slim: imported 12 bytes"),
+            "{}",
+            s.stdout()
+        );
+        assert_eq!(s.audit().operation, "volume-send");
+        assert_eq!(
+            s.audit().targets,
+            [
+                "persistentvolumeclaim/web/data",
+                "volume/skate-web_data",
+                "node/slim"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_volume_that_doesnt_live_here() {
+        let t = SendHarness::new("slim", MockConnector::default()).await;
+        let s = t.send(false, signature(b"SIG")).await;
+        assert!(!s.success);
+        assert!(
+            s.status_error()
+                .contains("PersistentVolumeClaim web/data lives on node slim, not on node slop"),
+            "{}",
+            s.status_error()
+        );
+        assert!(t.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_only_probes_the_target_without_a_login() {
+        let t = SendHarness::new("slop", MockConnector::default()).await;
+        t.send(true, None).await.assert_ok();
+        assert_eq!(t.log(), ["probe 10.0.0.2:22"]);
+
+        let t = SendHarness::new(
+            "slop",
+            MockConnector {
+                probe_error: Some("Connection refused".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let s = t.send(true, None).await;
+        assert!(
+            s.status_error()
+                .contains("node slop can't reach node slim at 10.0.0.2:22: Connection refused"),
+            "{}",
+            s.status_error()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_signature_fails_the_login_and_sends_nothing() {
+        let t = SendHarness::new(
+            "slop",
+            MockConnector {
+                transport: imported_ok(),
+                signs: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        let s = t
+            .send(
+                false,
+                Some(SignReply {
+                    signature: None,
+                    error: Some("a move gets one signature".into()),
+                }),
+            )
+            .await;
+        assert!(!s.success);
+        let e = s.status_error();
+        assert!(
+            e.contains("node slop can't log in to node slim")
+                && e.contains("the client refused to sign: a move gets one signature"),
+            "{e}"
+        );
+        assert!(t.connector.transport.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_request_is_refused_without_asking_the_client() {
+        let t = SendHarness::new(
+            "slop",
+            MockConnector {
+                transport: imported_ok(),
+                signs: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        let s = t.send(false, signature(b"SIG")).await;
+        assert!(!s.success);
+        assert!(
+            s.status_error().contains("second signature"),
+            "{}",
+            s.status_error()
+        );
+        let asked = events(&s)
+            .iter()
+            .filter(|e| e.get(protocol::SIGN_REQUEST_EVENT).is_some())
+            .count();
+        assert_eq!(asked, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_export_never_sends_the_end_chunk() {
+        let t = SendHarness::new(
+            "slop",
+            MockConnector {
+                transport: imported_ok(),
+                signs: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        std::fs::write(t.dir.path().join("export-fails"), "").unwrap();
+        let s = t.send(false, signature(b"SIG")).await;
+        assert!(!s.success);
+        let e = s.status_error();
+        assert!(
+            e.contains("sending volume skate-web_data to node slim failed")
+                && e.contains("no such volume"),
+            "{e}"
+        );
+        let calls = t.connector.transport.calls();
+        let (_, _, complete) = import_stream(&calls[0].stdin);
+        assert!(!complete, "the target must see a truncated stream");
+    }
+
+    #[tokio::test]
+    async fn rejects_unsafe_targets_and_bad_keys() {
+        let t = SendHarness::new("slop", MockConnector::default()).await;
+        for (host, key, needle) in [
+            ("-oProxyCommand=sh", KEY, "invalid target host"),
+            ("a b", KEY, "invalid target host"),
+            ("10.0.0.2", "not a key", "invalid public key"),
+        ] {
+            let bytes = session_bytes("ci", &send_request(false, host, key));
+            t.h.run_raw(&bytes).await.assert_rejected(needle);
+        }
+        let mut req = send_request(false, "10.0.0.2", KEY);
+        if let Request::VolumeSend { keys, volumes, .. } = &mut req {
+            keys.clear();
+            volumes[0].volume = "skate-web_other".into();
+        }
+        t.h.run_raw(&session_bytes("ci", &req))
+            .await
+            .assert_rejected("is not a volume of PersistentVolumeClaim web/data");
+        assert!(t.log().is_empty());
+    }
 }

@@ -59,6 +59,14 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     )? {
         h.needs_restart("skate-routes.service", Restart::Required);
     }
+    // the gateway's volume import accepts only moves planned to this node by name
+    h.ensure_file(
+        "node name",
+        &format!("{VAR_PATH}/{}", crate::skatelet::gateway::NODE_NAME_FILE),
+        spec.node_name.as_bytes(),
+        0o644,
+        ROOT,
+    )?;
     containers(h, spec)?;
     peers(h, spec, opts).await?;
     images(h, spec)?;

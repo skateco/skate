@@ -41,6 +41,29 @@ impl PodScheduler {
         }
     }
     pub fn choose_node(&self, nodes: &[NodeState], pod: &Pod) -> NodeSelection {
+        self.choose_node_scored(nodes, pod, &[]).0
+    }
+
+    /// Like [`choose_node`](Self::choose_node), with `extra` scorers added to the
+    /// default ones. Also returns every feasible node's total score.
+    pub(crate) fn choose_node_scored(
+        &self,
+        nodes: &[NodeState],
+        pod: &Pod,
+        extra: &[&dyn Score],
+    ) -> (NodeSelection, BTreeMap<String, u64>) {
+        let mut totals = BTreeMap::new();
+        let selection = self.choose_node_into(nodes, pod, extra, &mut totals);
+        (selection, totals)
+    }
+
+    fn choose_node_into(
+        &self,
+        nodes: &[NodeState],
+        pod: &Pod,
+        extra: &[&dyn Score],
+        node_score_total: &mut BTreeMap<String, u64>,
+    ) -> NodeSelection {
         for pre_filter in &self.pre_filters {
             if let Err(e) = pre_filter.pre_filter(pod, nodes) {
                 return NodeSelection {
@@ -83,9 +106,12 @@ impl PodScheduler {
             };
         }
 
-        let mut node_score_total = BTreeMap::<String, u64>::new();
-
-        for scorer in &self.scorers {
+        let scorers = self
+            .scorers
+            .iter()
+            .map(|s| s.as_ref())
+            .chain(extra.iter().copied());
+        for scorer in scorers {
             let mut scored_nodes = BTreeMap::<String, u64>::new();
             for node in &filtered_nodes {
                 match scorer.score(pod, node) {
@@ -143,7 +169,7 @@ impl PodScheduler {
 
         let mut winners = vec![];
         let mut max_score = 0;
-        for (node_name, score) in &node_score_total {
+        for (node_name, score) in node_score_total.iter() {
             if *score > max_score {
                 winners.clear();
                 max_score = *score;

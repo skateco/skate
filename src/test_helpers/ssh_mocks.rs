@@ -158,6 +158,21 @@ mod mock_transport {
         /// `apply_resource` fails, as a node's admission check would, for manifests
         /// containing this text.
         reject_apply: Option<String>,
+        /// `remove_resource_by_manifest` fails for manifests containing this text.
+        reject_remove: Option<String>,
+        endpoint: Option<crate::node_client::DeployEndpoint>,
+        /// `volume_send` asks the answerer to sign this, then reports this many bytes,
+        /// or fails with this error.
+        volume_send: VolumeSendScript,
+        /// Replies `volume_send` got to its sign request.
+        pub sign_replies: Arc<Mutex<Vec<protocol::SignReply>>>,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct VolumeSendScript {
+        pub sign: Option<protocol::SignRequest>,
+        pub bytes: u64,
+        pub error: Option<String>,
     }
 
     impl MockNodeClient {
@@ -176,6 +191,22 @@ mod mock_transport {
         /// Rejects `apply_resource` for manifests containing `needle`.
         pub fn rejecting_apply(mut self, needle: &str) -> Self {
             self.reject_apply = Some(needle.to_string());
+            self
+        }
+
+        /// Fails `remove_resource_by_manifest` for manifests containing `needle`.
+        pub fn rejecting_remove(mut self, needle: &str) -> Self {
+            self.reject_remove = Some(needle.to_string());
+            self
+        }
+
+        pub fn with_deploy_endpoint(mut self, e: crate::node_client::DeployEndpoint) -> Self {
+            self.endpoint = Some(e);
+            self
+        }
+
+        pub fn with_volume_send(mut self, script: VolumeSendScript) -> Self {
+            self.volume_send = script;
             self
         }
 
@@ -294,6 +325,11 @@ mod mock_transport {
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("remove_resource_by_manifest", manifest);
+            if let Some(needle) = &self.reject_remove
+                && manifest.contains(needle.as_str())
+            {
+                return Err(format!("failed to remove {}", needle).into());
+            }
             Ok(Default::default())
         }
         async fn remove_resource_by_manifest_admin(
@@ -328,6 +364,28 @@ mod mock_transport {
         }
         fn node_name(&self) -> String {
             self.name.clone()
+        }
+        fn deploy_endpoint(&self) -> Option<crate::node_client::DeployEndpoint> {
+            self.endpoint.clone()
+        }
+        async fn volume_send(
+            &self,
+            request: Request,
+            answer: &mut dyn crate::gateway_session::SignAnswer,
+        ) -> Result<crate::gateway_session::Collected, Box<dyn Error>> {
+            self.record("volume_send", &serde_json::to_string(&request).unwrap());
+            let script = self.volume_send.clone();
+            if let Some(req) = script.sign {
+                let reply = answer.answer(req).await;
+                self.sign_replies.lock().unwrap().push(reply);
+            }
+            if let Some(e) = script.error {
+                return Err(e.into());
+            }
+            Ok(crate::gateway_session::Collected {
+                events: vec![serde_json::json!({ protocol::VOLUME_SENT_EVENT: script.bytes })],
+                ..Default::default()
+            })
         }
         async fn connect(_: &crate::config::Node) -> Result<Self, NodeClientError> {
             unimplemented!("MockNodeClient is constructed directly")

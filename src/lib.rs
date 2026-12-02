@@ -33,6 +33,7 @@ pub mod errors;
 mod exec;
 mod gateway_session;
 mod github;
+mod move_signer;
 mod node_shell;
 mod rollout;
 pub mod sind;
@@ -40,6 +41,7 @@ pub(crate) mod supported_resources;
 mod test_helpers;
 mod upgrade;
 mod validation;
+mod volume_move;
 
 pub use skate::AllDeps;
 pub use skate::skate;

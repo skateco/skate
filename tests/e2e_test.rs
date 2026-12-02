@@ -253,6 +253,9 @@ async fn e2e_test() {
     test_pvc_cordoned_home_node()
         .await
         .expect("failed to test a PVC whose home node is cordoned");
+    test_movable_pvc_moves_off_a_cordoned_node()
+        .await
+        .expect("failed to move a skate-movable PVC off a cordoned node");
     test_delete_deployment_without_service()
         .await
         .expect("failed to delete a deployment without a service");
@@ -721,6 +724,8 @@ async fn test_create_node_propagates_secrets() -> Result<(), anyhow::Error> {
         &peer_host,
         "--port",
         "2222",
+        "--peer-port",
+        "22",
         "--subnet-cidr",
         "20.2.0.0/16",
     ];
@@ -991,6 +996,108 @@ async fn test_pvc_cordoned_home_node() -> Result<(), anyhow::Error> {
     let (stdout, _) = skate("get", &["pvc", "-n", "test-pvc"]).await?;
     assert!(stdout.contains("No resources found"), "{stdout}");
     skate_stdout("delete", &["namespace", "test-pvc"]).await?;
+    Ok(())
+}
+
+/// `test-move/data` as `skate get pvc -o json` shows it: its annotations.
+async fn movable_pvc_annotations() -> Result<Value, anyhow::Error> {
+    let (stdout, _) = skate("get", &["pvc", "data", "-n", "test-move", "-o", "json"]).await?;
+    let pvc: Value = serde_json::from_str(&stdout)?;
+    Ok(pvc["metadata"]["annotations"].clone())
+}
+
+/// Logs of the test-move replica once they hold `lines` lines of its log file.
+async fn movable_pod_logs(lines: usize) -> Result<String, anyhow::Error> {
+    retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-move", "deployment/db"]).await?;
+        // lines come back as "<pod>-<container> <timestamp> line=..."
+        if stdout.lines().filter(|l| l.contains(" line=")).count() >= lines {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("fewer than {} log lines yet: {}", lines, stdout))
+        }
+    })
+    .await
+}
+
+/// A pod with a `skate-movable` PVC moves, with its data, off its cordoned home node on
+/// reschedule; the old node keeps a stale copy until it's removed (openspec
+/// add-movable-storage-class, task 5.1).
+async fn test_movable_pvc_moves_off_a_cordoned_node() -> Result<(), anyhow::Error> {
+    let v1 = templated_manifest("test-pvc-movable.yaml", &[("%VERSION%", "v1")])?;
+    let (ok, out) = skate_status("apply", &["-f", &v1]).await?;
+    assert!(ok, "{out}");
+    let home = created_on(&out, "dpl-db-0.test-move").ok_or_else(|| anyhow!("{out}"))?;
+    let logs = movable_pod_logs(1).await?;
+    assert!(logs.contains("appended=v1"), "{logs}");
+    let target = e2e_nodes()
+        .into_iter()
+        .find(|n| *n != home)
+        .ok_or_else(|| anyhow!("no node other than {home}"))?;
+
+    skate_stdout("cordon", &[&home]).await?;
+    let dry_run = skate_admin("cluster", &["reschedule", "--dry-run"]).await;
+    let moved = match &dry_run {
+        Ok(_) => skate_admin("cluster", &["reschedule"]).await,
+        Err(_) => Ok(Default::default()),
+    };
+    // uncordon before asserting, so a failure doesn't leave the node cordoned
+    skate_stdout("uncordon", &[&home]).await?;
+
+    // the dry run lists the move and changes nothing
+    let (stdout, stderr) = dry_run?;
+    let plan = format!("{stdout}{stderr}");
+    assert!(
+        plan.contains("PersistentVolumeClaim test-move/data")
+            && plan.contains(&format!("from {home} to {target}")),
+        "{plan}"
+    );
+
+    let (stdout, stderr) = moved?;
+    let out = format!("{stdout}{stderr}");
+    println!("{out}");
+    assert!(out.contains(&format!("moved to {target}")), "{out}");
+    let annotations = movable_pvc_annotations().await?;
+    assert_eq!(
+        annotations["skate.io/home-node"],
+        target.as_str(),
+        "{annotations}"
+    );
+    let stale = annotations["skate.io/stale-copies"]
+        .as_str()
+        .ok_or_else(|| anyhow!("no stale copies: {annotations}"))?;
+    assert!(stale.contains(&home), "{stale}");
+    let (stdout, _) = skate("get", &["pvc", "-n", "test-move"]).await?;
+    assert!(stdout.contains(&home), "stale copy not listed: {stdout}");
+
+    // the moved pod reads the old data and appends to it
+    let logs = movable_pod_logs(2).await?;
+    assert!(
+        logs.contains("appended=v1") && !logs.contains("append-failed"),
+        "{logs}"
+    );
+    assert_eq!(
+        logs.lines().filter(|l| l.ends_with(" line=v1")).count(),
+        2,
+        "{logs}"
+    );
+
+    skate_stdout(
+        "delete",
+        &["stale-copy", "-n", "test-move", "data", "--node", &home],
+    )
+    .await?;
+    let annotations = movable_pvc_annotations().await?;
+    assert!(
+        !annotations["skate.io/stale-copies"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&home),
+        "{annotations}"
+    );
+    skate_stdout("delete", &["deployment", "db", "-n", "test-move"]).await?;
+    skate_stdout("delete", &["pvc", "data", "-n", "test-move"]).await?;
+    skate_stdout("delete", &["namespace", "test-move"]).await?;
     Ok(())
 }
 

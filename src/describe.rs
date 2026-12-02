@@ -6,7 +6,9 @@ use crate::refresh::Refresh;
 use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
 use crate::state::state::{ClusterState, NodeState};
-use crate::storage::{pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base};
+use crate::storage::{
+    describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
+};
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use k8s_openapi::api::core::v1::Node as K8sNode;
@@ -108,6 +110,13 @@ fn describe_pvc(item: &PvcDescription) -> String {
             out.push_str(&format!("  {} on {}\n", pod, node));
         }
     }
+    let stale = describe_stale_copies(pvc);
+    if !stale.is_empty() {
+        out.push_str("Stale copies:\n");
+        for copy in stale {
+            out.push_str(&format!("  {}\n", copy));
+        }
+    }
     out
 }
 
@@ -190,7 +199,28 @@ mod tests {
             text,
             "Name:        db-data\nNamespace:   web\nClass:       skate-local\nHome node:   slop\nUID base:    102400000\nSize:        1Gi\nImplicit:    false\nMounted by:\n  db.web on slop\n"
         );
-        let text = describe_pvc(&PvcDescription { pvc, pods: vec![] });
+        let text = describe_pvc(&PvcDescription {
+            pvc: pvc.clone(),
+            pods: vec![],
+        });
         assert!(text.ends_with("Mounted by: <none>\n"), "{text}");
+
+        let mut moved = pvc;
+        crate::storage::set_stale_copies(
+            &mut moved,
+            &std::collections::BTreeMap::from([(
+                "flim".to_string(),
+                (chrono::Utc::now() - chrono::Duration::days(2))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            )]),
+        );
+        let text = describe_pvc(&PvcDescription {
+            pvc: moved,
+            pods: vec![],
+        });
+        assert!(
+            text.ends_with("Mounted by: <none>\nStale copies:\n  flim (2d)\n"),
+            "{text}"
+        );
     }
 }

@@ -1,6 +1,8 @@
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
-use crate::storage::{pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base};
+use crate::storage::{
+    describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
+};
 use crate::util::age;
 use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use serde::Serialize;
@@ -26,6 +28,11 @@ pub struct PvcListItem {
     pub size: String,
     #[serde(skip)]
     pub implicit: bool,
+    /// Copies a move left on other nodes, with their age (openspec
+    /// `add-movable-storage-class`).
+    #[serde(skip)]
+    #[tabled(rename = "STALE COPIES")]
+    pub stale_copies: String,
     #[serde(skip)]
     pub age: String,
     #[tabled(skip)]
@@ -49,6 +56,10 @@ impl From<ObjectListItem> for PvcListItem {
             uid_base: or_dash(pvc_uid_base(&pvc).map(|b| b.to_string())),
             size: or_dash(pvc_size(&pvc)),
             implicit: pvc_implicit(&pvc),
+            stale_copies: match describe_stale_copies(&pvc) {
+                c if c.is_empty() => "-".to_string(),
+                c => c.join(", "),
+            },
             age: age(item.created_at),
             manifest: item.manifest.unwrap_or(serde_yaml::Value::Null),
         }
@@ -119,6 +130,7 @@ mod tests {
                 false
             )
         );
+        assert_eq!(row.stale_copies, "-");
         let row = PvcListItem::from(record("data", None, true));
         assert_eq!(row.home_node, "-");
         assert!(row.implicit);
@@ -127,6 +139,24 @@ mod tests {
             table.contains("HOME NODE") && table.contains("UID BASE"),
             "{table}"
         );
+    }
+
+    #[test]
+    fn row_shows_stale_copies_with_node_and_age() {
+        let mut item = record("db-data", Some("slim"), false);
+        let mut pvc: PersistentVolumeClaim =
+            serde_yaml::from_value(item.manifest.clone().unwrap()).unwrap();
+        let since = (chrono::Utc::now() - chrono::Duration::hours(3))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        crate::storage::set_stale_copies(
+            &mut pvc,
+            &std::collections::BTreeMap::from([("slop".to_string(), since)]),
+        );
+        item.manifest = Some(serde_yaml::to_value(&pvc).unwrap());
+        let row = PvcListItem::from(item);
+        assert_eq!(row.stale_copies, "slop (3h)");
+        let table = tabled::Table::new(vec![row]).to_string();
+        assert!(table.contains("STALE COPIES"), "{table}");
     }
 
     #[test]

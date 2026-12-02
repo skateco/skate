@@ -7,21 +7,26 @@ mod pod_scheduler;
 mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
+mod volume_locality;
 
 use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
+use crate::scheduler::volume_locality::{DEFAULT_VOLUME_SIZE, VolumeLocality};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
 use crate::spec::cert::ClusterIssuer;
 use crate::state::state::{CatalogueItem, ClusterState, NodeState};
 use crate::storage::{
-    HOME_NODE_ANNOTATION, IMPLICIT_LABEL, SKATE_LOCAL_CLASS, UID_BASE_ANNOTATION, UID_BASE_LABEL,
-    UID_OWNER_ANNOTATION, allocate_uid_base, claim_key, claim_names, pvc_class, pvc_home_node,
-    pvc_uid_base, pvc_uid_owner, resolve_class, set_annotation, uid_base_clash, volume_name,
+    HOME_NODE_ANNOTATION, IMPLICIT_LABEL, MOVABLE_PROVISIONER, MoveParams, SKATE_LOCAL_CLASS,
+    SKATE_MOVABLE_CLASS, UID_BASE_ANNOTATION, UID_BASE_LABEL, UID_OWNER_ANNOTATION,
+    allocate_uid_base, claim_key, claim_names, class_move_params, parse_volume_name, pvc_class,
+    pvc_home_node, pvc_move_rate, pvc_size_bytes, pvc_uid_base, pvc_uid_owner, resolve_class,
+    set_annotation, uid_base_clash, volume_name,
 };
 use crate::supported_resources::SupportedResources;
 use crate::util::{CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name};
+use crate::volume_move::{NodeTransfer, VolumeMove, VolumeTransfer, run_move};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
@@ -94,6 +99,8 @@ pub struct DefaultScheduler {
     /// Credentials for admin-path operations (`needs_admin_path`). The password is only
     /// prompted when one is first needed.
     admin: Arc<AdminSession>,
+    /// Copies volumes between nodes for planned moves.
+    transfer: Arc<dyn VolumeTransfer>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +110,9 @@ pub enum OpType {
     Clobber,
     Delete,
     Unchanged,
+    /// Move a pod and its `skate-movable` volumes to another node. The operation's
+    /// resource is the pod, its node the target, and `volume_move` the details.
+    Move,
 }
 
 impl OpType {
@@ -113,6 +123,7 @@ impl OpType {
             OpType::Create => "+".green().bold(),
             OpType::Delete => "-".red().bold(),
             OpType::Unchanged => "".blue().bold(),
+            OpType::Move => "⇄".yellow().bold(),
         }
         .to_string()
     }
@@ -122,6 +133,7 @@ impl OpType {
     pub fn applied(&self) -> &'static str {
         match self {
             OpType::Clobber => "updated",
+            OpType::Move => "moved",
             _ => "created",
         }
     }
@@ -134,6 +146,8 @@ pub struct ScheduledOperation {
     pub operation: OpType,
     pub error: Option<String>,
     pub silent: bool,
+    /// Set on `OpType::Move` operations.
+    pub volume_move: Option<Box<VolumeMove>>,
 }
 
 impl ScheduledOperation {
@@ -144,6 +158,7 @@ impl ScheduledOperation {
             operation: op,
             error: None,
             silent: false,
+            volume_move: None,
         }
     }
     pub fn silent(mut self) -> Self {
@@ -169,6 +184,15 @@ pub struct ApplyPlan {
 pub struct RejectedNode {
     pub node_name: String,
     pub reason: String,
+}
+
+/// Where [`DefaultScheduler::pvc_placement`] puts a pod.
+#[derive(Debug)]
+enum Placement {
+    /// No PVC of the pod has a home node: score every node.
+    Free,
+    Home(NodeState),
+    Move(Box<VolumeMove>, NodeState),
 }
 
 pub struct NodeSelection {
@@ -257,7 +281,15 @@ impl DefaultScheduler {
         DefaultScheduler {
             pod_scheduler: PodScheduler::new(),
             admin,
+            transfer: Arc::new(NodeTransfer),
         }
+    }
+
+    /// Uses `transfer` to copy volumes for planned moves.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_volume_transfer(mut self, transfer: Arc<dyn VolumeTransfer>) -> Self {
+        self.transfer = transfer;
+        self
     }
     fn next_generation(existing: Option<&CatalogueItem>) -> i64 {
         if let Some(existing_gen) = existing.and_then(|m| Some(m.object.generation.clone())) {
@@ -631,10 +663,12 @@ impl DefaultScheduler {
 
         let existing_pod = &existing_pods.first();
 
-        // A pod mounting a PVC with a home node runs there or nowhere (design D4). When it
-        // can't, the existing pod is left running and nothing is created elsewhere.
-        let home = match Self::pvc_home(state, &new_pod) {
-            Ok(home) => home,
+        // A pod mounting a `skate-local` PVC with a home node runs there or nowhere
+        // (local design D4); one mounting `skate-movable` PVCs may move with its volumes
+        // (movable design D1). When it can't be placed, the existing pod is left running
+        // and nothing is created elsewhere.
+        let placement = match Self::pvc_placement(state, &new_pod) {
+            Ok(p) => p,
             Err(e) => {
                 let op = ScheduledOperation::new(OpType::Info, SupportedResources::Pod(new_pod))
                     .error(e);
@@ -642,37 +676,54 @@ impl DefaultScheduler {
             }
         };
 
-        let op_types = match existing_pod {
-            Some((pod_info, node)) => {
-                let previous_hash = pod_info
-                    .labels
-                    .get(&SkateLabels::Hash.to_string())
-                    .unwrap_or(&"".to_string())
-                    .clone();
-                let state_running = pod_info.status == PodmanPodStatus::Running;
+        let unchanged = existing_pod.is_some_and(|(pod_info, node)| {
+            let previous_hash = pod_info
+                .labels
+                .get(&SkateLabels::Hash.to_string())
+                .cloned()
+                .unwrap_or_default();
+            previous_hash == new_hash
+                && pod_info.status == PodmanPodStatus::Running
+                && node.schedulable()
+        });
 
-                let hash_matches = previous_hash.clone() == new_hash;
-                match hash_matches && state_running && node.schedulable() {
-                    true => vec![(OpType::Unchanged, Some((**node).clone()))],
-                    false => vec![
-                        (OpType::Delete, Some((**node).clone())),
-                        (OpType::Create, home),
-                    ],
+        let op = |operation: OpType, node: Option<NodeState>| ScheduledOperation {
+            resource: SupportedResources::Pod(new_pod.clone()),
+            node,
+            operation,
+            error: None,
+            silent: false,
+            volume_move: None,
+        };
+        let existing_node = existing_pod.map(|(_, node)| (**node).clone());
+        let actions = match (unchanged, placement) {
+            (true, _) => vec![op(OpType::Unchanged, existing_node)],
+            (false, Placement::Move(mut mv, target)) => {
+                // the move stops a pod running on the source itself; one elsewhere goes now
+                let mut ops = vec![];
+                match existing_pod {
+                    Some((pod_info, node)) if node.node_name == mv.source => {
+                        mv.stop = Some(pod_info.into());
+                    }
+                    Some(_) => ops.push(op(OpType::Delete, existing_node)),
+                    None => {}
+                }
+                let mut m = op(OpType::Move, Some(target));
+                m.volume_move = Some(mv);
+                ops.push(m);
+                ops
+            }
+            (false, placement) => {
+                let home = match placement {
+                    Placement::Home(n) => Some(n),
+                    _ => None,
+                };
+                match existing_node {
+                    Some(n) => vec![op(OpType::Delete, Some(n)), op(OpType::Create, home)],
+                    None => vec![op(OpType::Create, home)],
                 }
             }
-            None => vec![(OpType::Create, home)],
         };
-
-        let actions = op_types
-            .into_iter()
-            .map(|(op, node)| ScheduledOperation {
-                resource: SupportedResources::Pod(new_pod.clone()),
-                node,
-                operation: op,
-                error: None,
-                silent: false,
-            })
-            .collect();
 
         Ok([cull_actions, actions].concat())
     }
@@ -719,6 +770,7 @@ impl DefaultScheduler {
                 node: node.cloned().cloned(),
                 error: None,
                 silent: false,
+                volume_move: None,
             })
         });
 
@@ -1066,8 +1118,11 @@ impl DefaultScheduler {
         class: &StorageClass,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
         let ns_name = metadata_name(class);
-        if ns_name.name == SKATE_LOCAL_CLASS {
-            return Err(anyhow!("StorageClass {} is built in", SKATE_LOCAL_CLASS).into());
+        if ns_name.name == SKATE_LOCAL_CLASS || ns_name.name == SKATE_MOVABLE_CLASS {
+            return Err(anyhow!("StorageClass {} is built in", ns_name.name).into());
+        }
+        if class.provisioner == MOVABLE_PROVISIONER {
+            MoveParams::from_class(class).map_err(|e| anyhow!(e))?;
         }
         let mut class = class.clone();
         let existing = state.catalogue(
@@ -1473,6 +1528,197 @@ impl DefaultScheduler {
         }
     }
 
+    /// Where a pod that mounts PVCs goes (local design D4, movable design D1, D4):
+    /// anywhere if none has a home node yet; the home node for `skate-local` PVCs, or for
+    /// `skate-movable` ones unless another node beats it by more than the class's
+    /// `moveMargin` or it can't take the pod; a move to the best node otherwise. Fails,
+    /// naming the PVC and node, when the home node is unreachable or not in the cluster,
+    /// or when a `skate-local` home node can't take the pod.
+    fn pvc_placement(state: &ClusterState, pod: &Pod) -> Result<Placement, String> {
+        let ns = metadata_name(pod).namespace;
+        let homed: Vec<(String, PersistentVolumeClaim)> = pod_claims(pod)
+            .into_iter()
+            .filter_map(|c| Some(c.clone()).zip(Self::pvc_record(state, &ns, &c)))
+            .filter(|(_, r)| pvc_home_node(r).is_some())
+            .collect();
+        let params = Self::move_params(state, &homed)?;
+        let Some(params) = params.filter(|p| p.allow_move) else {
+            return Ok(match Self::pvc_home(state, pod)? {
+                Some(n) => Placement::Home(n),
+                None => Placement::Free,
+            });
+        };
+        // every claim is movable and they share one home (pvc_home checks the latter)
+        let home = pvc_home_node(&homed[0].1).unwrap_or_default().to_string();
+        let claims: Vec<String> = homed.iter().map(|(c, _)| c.clone()).collect();
+        let why = |problem: &str| {
+            format!(
+                "can't place pod {}: its PersistentVolumeClaim {}/{} lives on node {}, which {}",
+                metadata_name(pod),
+                ns,
+                claims.join(", "),
+                home,
+                problem
+            )
+        };
+        if let Some(e) = homed
+            .iter()
+            .filter_map(|(_, r)| pvc_home_node(r))
+            .find(|h| *h != home)
+        {
+            return Err(format!(
+                "can't place pod {}: its PersistentVolumeClaims live on different nodes ({} and {})",
+                metadata_name(pod),
+                home,
+                e
+            ));
+        }
+        let home_node = match state.nodes.iter().find(|n| n.node_name == home) {
+            None => return Err(why("is not in the cluster")),
+            Some(n) if n.host_info.is_none() => return Err(why("is unreachable")),
+            Some(n) => n.clone(),
+        };
+
+        let size_known = homed.iter().all(|(_, r)| pvc_size_bytes(r).is_some());
+        let size = homed
+            .iter()
+            .map(|(_, r)| pvc_size_bytes(r).unwrap_or(DEFAULT_VOLUME_SIZE))
+            .sum();
+        // the slowest measured rate among the claims, per target
+        let rates = state
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let rate = homed
+                    .iter()
+                    .map(|(_, r)| pvc_move_rate(r, &home, &n.node_name))
+                    .collect::<Option<Vec<u64>>>()?
+                    .into_iter()
+                    .min()?;
+                Some((n.node_name.clone(), rate))
+            })
+            .collect();
+        let locality = VolumeLocality {
+            home: home.clone(),
+            size,
+            rates,
+        };
+
+        // the pod being replaced doesn't count against the node it runs on
+        let pod_name = format!("{}.{}", metadata_name(pod).name, ns);
+        let nodes: Vec<NodeState> = state
+            .nodes
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                if let Some(pods) = n
+                    .host_info
+                    .as_mut()
+                    .and_then(|h| h.system_info.as_mut())
+                    .and_then(|si| si.pods.as_mut())
+                {
+                    pods.retain(|p| p.name != pod_name);
+                }
+                n
+            })
+            .collect();
+        let (selection, totals) = PodScheduler::new().choose_node_scored(&nodes, pod, &[&locality]);
+        let home_total = totals.get(&home).copied();
+        let Some(best) = selection.selected else {
+            let reasons = selection
+                .rejected
+                .iter()
+                .map(|r| format!("{} - {}", r.node_name, r.reason))
+                .join(", ");
+            return Err(why(&format!(
+                "can't take it, and no other node can either: {}",
+                reasons
+            )));
+        };
+        let best_total = totals.get(&best.node_name).copied().unwrap_or_default();
+        if let Some(home_total) = home_total
+            && (best.node_name == home || best_total <= home_total + params.move_margin)
+        {
+            return Ok(Placement::Home(home_node));
+        }
+
+        // A PVC's volumes all live on its home node, so a pod can move only if no other
+        // pod mounts its PVCs (eg the other replicas of a Deployment).
+        let shared: Vec<String> = state
+            .nodes
+            .iter()
+            .flat_map(|n| n.filter_pods(&|p| p.namespace() == ns && p.name != pod_name))
+            .filter(|p| {
+                labels_claims(p.labels.keys().map(String::as_str))
+                    .iter()
+                    .any(|c| claims.contains(c))
+            })
+            .map(|p| p.name)
+            .collect();
+        if !shared.is_empty() {
+            return match home_total {
+                Some(_) => Ok(Placement::Home(home_node)),
+                None => Err(why(&format!(
+                    "can't take it, and its volumes can't move because pods {} also mount them",
+                    shared.join(", ")
+                ))),
+            };
+        }
+
+        let volumes = pod
+            .spec
+            .as_ref()
+            .map(claim_names)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|v| parse_volume_name(v).is_some_and(|(_, c, _)| claims.contains(&c)))
+            .collect();
+        Ok(Placement::Move(
+            Box::new(VolumeMove {
+                namespace: ns.clone(),
+                claims: claims.clone(),
+                volumes,
+                source: home.clone(),
+                target: best.node_name.clone(),
+                size,
+                size_known,
+                estimate_secs: locality.estimate_to(&best.node_name),
+                compression: params.compression,
+                stop: None,
+            }),
+            best,
+        ))
+    }
+
+    /// The move parameters shared by `claims`: `Some` only if every one of them is in a
+    /// `skate-movable` class, with the largest margin among them. A pod with any
+    /// `skate-local` PVC stays with it.
+    fn move_params(
+        state: &ClusterState,
+        claims: &[(String, PersistentVolumeClaim)],
+    ) -> Result<Option<MoveParams>, String> {
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let classes = Self::storage_classes(state);
+        let mut out: Option<MoveParams> = None;
+        for (_, record) in claims {
+            let class = pvc_class(record).unwrap_or(SKATE_LOCAL_CLASS);
+            let Some(p) = class_move_params(class, &classes)? else {
+                return Ok(None);
+            };
+            out = Some(match out {
+                None => p,
+                Some(o) => MoveParams {
+                    move_margin: o.move_margin.max(p.move_margin),
+                    allow_move: o.allow_move && p.allow_move,
+                    compression: o.compression,
+                },
+            });
+        }
+        Ok(out)
+    }
+
     async fn remove_existing(
         conns: &NodeClients,
         admin: ClusterAdmin<'_>,
@@ -1751,6 +1997,30 @@ impl DefaultScheduler {
                             }
                         }
                     }
+                    OpType::Move => {
+                        let Some(mv) = op.volume_move.clone() else {
+                            return Err(
+                                anyhow!("internal scheduler error: move without details").into()
+                            );
+                        };
+                        if dry_run {
+                            if let Some(stop) = &mv.stop {
+                                let _ = state.reconcile_object_deletion(
+                                    &SupportedResources::Pod(stop.clone()),
+                                    &mv.source,
+                                );
+                            }
+                            let _ = state.reconcile_object_creation(&op.resource, &mv.target)?;
+                            println!(
+                                "{} pod {} would move: {}",
+                                op.operation.symbol(),
+                                op.resource.name(),
+                                mv.describe()
+                            );
+                        }
+                        // otherwise run by `schedule` after every other operation (design D3)
+                        result.push(op.clone());
+                    }
                     OpType::Info => {
                         let node_name = op.node.clone().map(|n| n.node_name).unwrap_or_default();
 
@@ -1785,7 +2055,7 @@ impl DefaultScheduler {
 
     /// Gives every PVC `pod` mounts that has no home node yet `node_name` as its home,
     /// on every reachable node (design D4). Returns the record updates that failed.
-    async fn record_home_node(
+    pub(crate) async fn record_home_node(
         conns: &NodeClients,
         admin: ClusterAdmin<'_>,
         state: &mut ClusterState,
@@ -1975,7 +2245,39 @@ impl Scheduler for DefaultScheduler {
                 }
             }
         }
+        if !dry_run {
+            self.run_moves(conns, state, &mut results).await;
+        }
         Ok(results)
+    }
+}
+
+impl DefaultScheduler {
+    /// Runs the planned moves in `results` one after another, after every other
+    /// operation, replacing each with its outcome. A failed move doesn't stop the others
+    /// (design D3).
+    async fn run_moves(
+        &self,
+        conns: &NodeClients,
+        state: &mut ClusterState,
+        results: &mut ScheduleResult,
+    ) {
+        let (moves, mut rest): (Vec<_>, Vec<_>) = std::mem::take(&mut results.placements)
+            .into_iter()
+            .partition(|op| op.operation == OpType::Move && op.error.is_none());
+        if !moves.is_empty() {
+            println!(
+                "{} running {} planned volume move(s), one at a time",
+                OpType::Info.symbol(),
+                moves.len()
+            );
+        }
+        let cluster_name = state.cluster_name.clone();
+        let admin = self.admin.cluster(&cluster_name);
+        for op in moves {
+            rest.push(run_move(self.transfer.as_ref(), conns, admin, state, op).await);
+        }
+        results.placements = rest;
     }
 }
 
@@ -3385,5 +3687,704 @@ volumes:
         );
         assert!(needs_admin_path(&in_skate[0]));
         assert!(!needs_admin_path(&in_default[0]));
+    }
+
+    // --- movable volumes (openspec add-movable-storage-class) ----------------------
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A `skate-movable`-class PVC record (or one of `class`) of 1 MiB living on `home`.
+    fn movable_item(
+        name: &str,
+        class: &str,
+        base: u64,
+        home: &str,
+    ) -> crate::object_list_item::ObjectListItem {
+        let mut r = fixed_up(&format!(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {{name: {name}, namespace: web}}\nspec:\n  storageClassName: {class}\n  resources: {{requests: {{storage: 1Mi}}}}\n"
+        ))
+        .remove(0);
+        let SupportedResources::PersistentVolumeClaim(p) = &mut r else {
+            unreachable!()
+        };
+        set_annotation(p, UID_BASE_ANNOTATION, base.to_string());
+        set_annotation(p, HOME_NODE_ANNOTATION, home.to_string());
+        p.metadata.generation = Some(1);
+        hash_k8s_resource(p);
+        crate::object_list_item::ObjectListItem::try_from(&r).unwrap()
+    }
+
+    fn movable_class_item(name: &str, params: &str) -> crate::object_list_item::ObjectListItem {
+        let mut r = fixed_up(&format!(
+            "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata: {{name: {name}}}\nprovisioner: skate-movable\nparameters: {{{params}}}\n"
+        ))
+        .remove(0);
+        let SupportedResources::StorageClass(c) = &mut r else {
+            unreachable!()
+        };
+        c.metadata.generation = Some(1);
+        hash_k8s_resource(c);
+        crate::object_list_item::ObjectListItem::try_from(&r).unwrap()
+    }
+
+    /// Nodes `slop` and `slim`, PVCs `claims` of `class` living on `slop`, and the class
+    /// record `class_params` if given.
+    fn movable_state(claims: &[&str], class: &str, class_params: Option<&str>) -> ClusterState {
+        let mut state = pvc_state(&["slop", "slim"]);
+        for n in ["slop", "slim"] {
+            for (i, c) in claims.iter().enumerate() {
+                with_record(
+                    &mut state,
+                    n,
+                    movable_item(
+                        c,
+                        class,
+                        BASE + i as u64 * crate::storage::UID_BLOCK,
+                        "slop",
+                    ),
+                );
+            }
+            if let Some(params) = class_params {
+                with_record(&mut state, n, movable_class_item(class, params));
+            }
+        }
+        state
+    }
+
+    /// Adds `n` unrelated running pods to `node`, so it scores lower.
+    fn busy(state: &mut ClusterState, node: &str, n: usize) {
+        for i in 0..n {
+            let SupportedResources::Pod(p) =
+                fixed_up(&pod_yaml(&format!("other-{i}"), "busybox", &[])).remove(0)
+            else {
+                unreachable!()
+            };
+            state
+                .reconcile_object_creation(&SupportedResources::Pod(p), node)
+                .unwrap();
+        }
+        mark_running(state);
+    }
+
+    fn moves(result: &ScheduleResult) -> Vec<&ScheduledOperation> {
+        result
+            .placements
+            .iter()
+            .filter(|o| o.operation == OpType::Move)
+            .collect()
+    }
+
+    /// Applies pod `name` mounting `claims` in a dry run, and marks it running.
+    async fn running_pod(state: &mut ClusterState, name: &str, claims: &[&str]) {
+        let r = dry_apply(state, &pod_yaml(name, "busybox", claims)).await;
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
+        mark_running(state);
+    }
+
+    #[tokio::test]
+    async fn movable_pod_within_the_margin_stays_on_its_home_node() {
+        let mut state = movable_state(&["db-data"], "patient", Some("moveMargin: \"250\""));
+        running_pod(&mut state, "db", &["db-data"]).await;
+        busy(&mut state, "slop", 3);
+        let result = dry_apply(&mut state, &pod_yaml("db", "alpine", &["db-data"])).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert!(moves(&result).is_empty(), "{:?}", result.placements);
+        assert_eq!(created_pods(&result)[0].1, "slop");
+    }
+
+    #[tokio::test]
+    async fn movable_pod_beyond_the_margin_moves_with_its_volume() {
+        let mut state = movable_state(&["db-data"], "eager", Some("moveMargin: \"10\""));
+        running_pod(&mut state, "db", &["db-data"]).await;
+        // equal scores: the first placement stayed home
+        assert_eq!(state.locate_pods("db", "web")[0].1.node_name, "slop");
+        busy(&mut state, "slop", 3);
+        let result = dry_apply(&mut state, &pod_yaml("db", "alpine", &["db-data"])).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let m = moves(&result);
+        assert_eq!(m.len(), 1, "{:?}", result.placements);
+        assert_eq!(m[0].node.as_ref().unwrap().node_name, "slim");
+        let mv = m[0].volume_move.as_ref().unwrap();
+        assert_eq!((mv.source.as_str(), mv.target.as_str()), ("slop", "slim"));
+        assert_eq!(mv.volumes, ["skate-web_db-data"]);
+        assert_eq!(mv.size, MIB);
+        assert!(mv.stop.is_some(), "the running pod is stopped by the move");
+        // the move stops the pod itself: no separate delete or create
+        assert!(
+            result.placements.iter().all(|o| !matches!(
+                o.operation,
+                OpType::Delete | OpType::Create
+            ) || !matches!(
+                o.resource,
+                SupportedResources::Pod(_)
+            )),
+            "{:?}",
+            result.placements
+        );
+    }
+
+    #[tokio::test]
+    async fn movable_pod_moves_off_a_cordoned_home_node() {
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        running_pod(&mut state, "db", &["db-data"]).await;
+        cordon(&mut state, "slop");
+        // unchanged, but its node is cordoned: recreated, and moved
+        let result = dry_apply(&mut state, &pod_yaml("db", "busybox", &["db-data"])).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let m = moves(&result);
+        assert_eq!(m.len(), 1, "{:?}", result.placements);
+        let mv = m[0].volume_move.as_ref().unwrap();
+        assert_eq!(mv.target, "slim");
+        assert_eq!(
+            mv.describe(),
+            "PersistentVolumeClaim web/db-data (1.0 MiB) from slop to slim, about 1s"
+        );
+    }
+
+    #[tokio::test]
+    async fn movable_pod_moves_when_its_node_selector_excludes_the_home_node() {
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        running_pod(&mut state, "db", &["db-data"]).await;
+        let yaml = pod_yaml("db", "busybox", &["db-data"]).replace(
+            "spec:\n",
+            &format!(
+                "spec:\n  nodeSelector: {{{}: slim}}\n",
+                SkateLabels::Nodename
+            ),
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let m = moves(&result);
+        assert_eq!(m.len(), 1, "{:?}", result.placements);
+        assert_eq!(m[0].volume_move.as_ref().unwrap().target, "slim");
+    }
+
+    #[tokio::test]
+    async fn movable_class_with_moves_disabled_behaves_like_skate_local() {
+        let mut state = movable_state(&["db-data"], "pinned", Some("allowMove: \"false\""));
+        running_pod(&mut state, "db", &["db-data"]).await;
+        cordon(&mut state, "slop");
+        let ops = home_node_error(&state);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert_eq!(
+            ops[0].error.as_deref(),
+            Some(
+                "can't place pod db.web: its PersistentVolumeClaim web/db-data lives on node slop, which is cordoned"
+            )
+        );
+    }
+
+    #[test]
+    fn movable_pod_with_a_missing_or_unreachable_home_node_fails() {
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        state.nodes[0].host_info = None;
+        let ops = home_node_error(&state);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert_eq!(ops[0].operation, OpType::Info);
+        let err = ops[0].error.clone().unwrap();
+        assert!(
+            err.contains("db-data") && err.contains("slop") && err.contains("unreachable"),
+            "{err}"
+        );
+        state.nodes.remove(0);
+        let ops = home_node_error(&state);
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        let err = ops[0].error.clone().unwrap();
+        assert!(
+            err.contains("db-data") && err.contains("slop") && err.contains("not in the cluster"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_movable_volumes_stay_with_their_other_pods() {
+        // replicas share the PVC's home node, so one replica can't take the volumes away
+        let mut state = movable_state(&["data"], SKATE_MOVABLE_CLASS, None);
+        let r = dry_apply(&mut state, &deployment_yaml(2, "data")).await;
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
+        mark_running(&mut state);
+        cordon(&mut state, "slop");
+        let result = dry_apply(&mut state, &deployment_yaml(2, "data")).await;
+        assert!(moves(&result).is_empty(), "{:?}", result.placements);
+        let failures = result.failures();
+        assert!(!failures.is_empty());
+        assert!(
+            failures[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("can't move because pods"),
+            "{:?}",
+            failures
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_lists_moves_and_changes_nothing() {
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        running_pod(&mut state, "db", &["db-data"]).await;
+        cordon(&mut state, "slop");
+        let clients = [MockNodeClient::new("slop"), MockNodeClient::new("slim")];
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let transfer = Arc::new(MockTransfer::default());
+        let result = dry_run_scheduler()
+            .with_volume_transfer(transfer.clone())
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&pod_yaml("db", "busybox", &["db-data"])),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moves(&result).len(), 1);
+        assert!(result.failures().is_empty());
+        assert!(transfer.sent().is_empty());
+        for c in &clients {
+            assert!(c.calls().is_empty(), "{:?}", c.calls());
+        }
+        // the PVC's home node is unchanged
+        assert_eq!(pvc_home_node(&records(&state, "slim")[0]), Some("slop"));
+    }
+
+    /// Records the moves it sends; fails `check` or `send` for moves of the given claims.
+    #[derive(Default)]
+    struct MockTransfer {
+        fail_check: Vec<String>,
+        fail_send: Vec<String>,
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MockTransfer {
+        fn sent(&self) -> Vec<String> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl VolumeTransfer for MockTransfer {
+        async fn check(&self, _: &NodeClients, mv: &VolumeMove) -> Result<(), String> {
+            if self.fail_check.contains(&mv.claims[0]) {
+                return Err(format!("{} can't reach {}", mv.source, mv.target));
+            }
+            Ok(())
+        }
+        async fn send(&self, _: &NodeClients, mv: &VolumeMove) -> Result<u64, String> {
+            if self.fail_send.contains(&mv.claims[0]) {
+                return Err("connection reset".into());
+            }
+            self.sent.lock().unwrap().push(mv.volumes.join(","));
+            Ok(mv.size)
+        }
+    }
+
+    struct MoveRun {
+        result: ScheduleResult,
+        state: ClusterState,
+        slop: crate::test_helpers::ssh_mocks::MockNodeClient,
+        slim: crate::test_helpers::ssh_mocks::MockNodeClient,
+        transfer: Arc<MockTransfer>,
+    }
+
+    /// Pods `db-<claim>` mounting each of `claims` run on `slop`, which is then cordoned,
+    /// and the pods are applied again for real with `slop`/`slim` mock clients.
+    async fn run_moves_with(
+        claims: &[&str],
+        slop: crate::test_helpers::ssh_mocks::MockNodeClient,
+        slim: crate::test_helpers::ssh_mocks::MockNodeClient,
+        transfer: MockTransfer,
+    ) -> MoveRun {
+        let mut state = movable_state(claims, SKATE_MOVABLE_CLASS, None);
+        let yaml = claims
+            .iter()
+            .map(|c| pod_yaml(&format!("db-{c}"), "busybox", &[c]))
+            .join("---\n");
+        let r = dry_apply(&mut state, &yaml).await;
+        assert!(r.failures().is_empty(), "{:?}", r.failures());
+        mark_running(&mut state);
+        cordon(&mut state, "slop");
+        let conns = NodeClients {
+            clients: vec![Box::new(slop.clone()), Box::new(slim.clone())],
+        };
+        let transfer = Arc::new(transfer);
+        let result = dry_run_scheduler()
+            .with_volume_transfer(transfer.clone())
+            .schedule(&conns, &mut state, fixed_up(&yaml), false)
+            .await
+            .unwrap();
+        MoveRun {
+            result,
+            state,
+            slop,
+            slim,
+            transfer,
+        }
+    }
+
+    fn mock(name: &str) -> crate::test_helpers::ssh_mocks::MockNodeClient {
+        crate::test_helpers::ssh_mocks::MockNodeClient::new(name)
+    }
+
+    fn ops_of(c: &crate::test_helpers::ssh_mocks::MockNodeClient) -> Vec<String> {
+        c.calls()
+            .into_iter()
+            .map(|(op, m)| {
+                let what = if m.contains("kind: Pod") {
+                    "pod"
+                } else if m.contains(crate::storage::MOVE_TARGET_ANNOTATION) {
+                    "move-target"
+                } else if m.contains("kind: PersistentVolumeClaim") {
+                    "pvc"
+                } else {
+                    "other"
+                };
+                format!("{op} {what}")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn move_stops_copies_starts_and_switches_the_home_node() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim"),
+            MockTransfer::default(),
+        )
+        .await;
+        assert!(
+            run.result.failures().is_empty(),
+            "{:?}",
+            run.result.failures()
+        );
+        assert_eq!(moves(&run.result).len(), 1);
+        assert_eq!(run.transfer.sent(), ["skate-web_db-data"]);
+        assert_eq!(
+            ops_of(&run.slop),
+            ["remove_resource_by_manifest pod", "apply_resource pvc"]
+        );
+        assert_eq!(
+            ops_of(&run.slim),
+            [
+                "apply_resource move-target",
+                "apply_resource pod",
+                "apply_resource pvc"
+            ]
+        );
+        for node in ["slop", "slim"] {
+            let r = &records(&run.state, node)[0];
+            assert_eq!(pvc_home_node(r), Some("slim"), "{node}");
+            assert!(crate::storage::pvc_move_target(r).is_none());
+            assert!(crate::storage::pvc_stale_copies(r).contains_key("slop"));
+            assert!(crate::storage::pvc_move_rate(r, "slop", "slim").is_some());
+            assert_eq!(r.metadata.generation, Some(2));
+        }
+        assert_eq!(
+            run.state.locate_pods("db-db-data", "web")[0].1.node_name,
+            "slim"
+        );
+    }
+
+    /// The PVC keeps home node `slop`, and the pod runs there again.
+    fn assert_stayed(run: &MoveRun) {
+        let failures = run.result.failures();
+        assert_eq!(failures.len(), 1, "{:?}", run.result.placements);
+        let err = failures[0].error.clone().unwrap();
+        assert!(err.contains("slop") && err.contains("slim"), "{err}");
+        for node in ["slop", "slim"] {
+            assert_eq!(pvc_home_node(&records(&run.state, node)[0]), Some("slop"));
+        }
+        let pods = run.state.locate_pods("db-db-data", "web");
+        assert_eq!(pods.len(), 1, "{pods:?}");
+        assert_eq!(pods[0].1.node_name, "slop");
+    }
+
+    #[tokio::test]
+    async fn move_to_an_unreachable_target_fails_up_front_and_touches_nothing() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim"),
+            MockTransfer {
+                fail_check: vec!["db-data".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_stayed(&run);
+        assert!(run.slop.calls().is_empty(), "{:?}", run.slop.calls());
+        assert!(run.slim.calls().is_empty(), "{:?}", run.slim.calls());
+        assert!(run.transfer.sent().is_empty());
+        let err = run.result.failures()[0].error.clone().unwrap();
+        assert!(err.contains("slop can't reach slim"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn move_whose_pod_cant_be_stopped_restarts_it_on_the_source() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop").rejecting_remove("kind: Pod"),
+            mock("slim"),
+            MockTransfer::default(),
+        )
+        .await;
+        assert_stayed(&run);
+        assert!(run.transfer.sent().is_empty());
+        assert_eq!(
+            ops_of(&run.slop),
+            ["remove_resource_by_manifest pod", "apply_resource pod"]
+        );
+        assert!(run.slim.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn move_whose_target_cant_be_marked_restarts_on_the_source() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim").rejecting_apply(crate::storage::MOVE_TARGET_ANNOTATION),
+            MockTransfer::default(),
+        )
+        .await;
+        assert_stayed(&run);
+        assert!(run.transfer.sent().is_empty());
+        assert_eq!(
+            ops_of(&run.slop),
+            ["remove_resource_by_manifest pod", "apply_resource pod"]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_whose_transfer_fails_restarts_on_the_source() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim"),
+            MockTransfer {
+                fail_send: vec!["db-data".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_stayed(&run);
+        let err = run.result.failures()[0].error.clone().unwrap();
+        assert!(
+            err.contains("connection reset") && err.contains("runs on slop again"),
+            "{err}"
+        );
+        assert_eq!(
+            ops_of(&run.slop),
+            ["remove_resource_by_manifest pod", "apply_resource pod"]
+        );
+        // only the move-target mark reached the target; no pod
+        assert_eq!(ops_of(&run.slim), ["apply_resource move-target"]);
+    }
+
+    #[tokio::test]
+    async fn move_whose_pod_cant_start_on_the_target_restarts_on_the_source() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim").rejecting_apply("kind: Pod"),
+            MockTransfer::default(),
+        )
+        .await;
+        assert_stayed(&run);
+        assert_eq!(run.transfer.sent(), ["skate-web_db-data"]);
+        assert_eq!(
+            ops_of(&run.slop),
+            ["remove_resource_by_manifest pod", "apply_resource pod"]
+        );
+    }
+
+    #[tokio::test]
+    async fn move_whose_home_switch_fails_everywhere_is_reported() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop").rejecting_apply("skate.io/stale-copies"),
+            mock("slim").rejecting_apply("skate.io/stale-copies"),
+            MockTransfer::default(),
+        )
+        .await;
+        let failures = run.result.failures();
+        assert_eq!(failures.len(), 1, "{:?}", run.result.placements);
+        let err = failures[0].error.clone().unwrap();
+        assert!(err.contains("recording its new home node failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn moves_run_one_by_one_past_failures_and_a_rerun_plans_only_the_failed_one() {
+        let claims = ["d1", "d2", "d3"];
+        let mut run = run_moves_with(
+            &claims,
+            mock("slop"),
+            mock("slim"),
+            MockTransfer {
+                fail_send: vec!["d2".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        let m = moves(&run.result);
+        assert_eq!(m.len(), 3, "{:?}", run.result.placements);
+        let failed: Vec<_> = m
+            .iter()
+            .filter(|o| o.error.is_some())
+            .map(|o| o.volume_move.as_ref().unwrap().claims[0].clone())
+            .collect();
+        assert_eq!(failed, ["d2"]);
+        // the transfers ran in order, after every other operation
+        assert_eq!(run.transfer.sent(), ["skate-web_d1", "skate-web_d3"]);
+        let slim = ops_of(&run.slim);
+        let first_move = slim
+            .iter()
+            .position(|o| o == "apply_resource move-target")
+            .unwrap();
+        assert!(
+            slim[..first_move].iter().all(|o| o == "apply_resource pvc"),
+            "{slim:?}"
+        );
+
+        mark_running(&mut run.state);
+        let yaml = claims
+            .iter()
+            .map(|c| pod_yaml(&format!("db-{c}"), "busybox", &[c]))
+            .join("---\n");
+        let again = dry_apply(&mut run.state, &yaml).await;
+        let m = moves(&again);
+        assert_eq!(m.len(), 1, "{:?}", again.placements);
+        assert_eq!(m[0].volume_move.as_ref().unwrap().claims, ["d2"]);
+    }
+
+    #[test]
+    fn measured_rate_is_bytes_per_second() {
+        use crate::volume_move::measured_rate;
+        use std::time::Duration;
+        assert_eq!(measured_rate(10 * MIB, Duration::from_secs(4)), 2_621_440);
+        assert_eq!(measured_rate(1000, Duration::from_millis(500)), 2000);
+        // never divides by zero
+        assert_eq!(measured_rate(5, Duration::ZERO), 5000);
+    }
+
+    #[tokio::test]
+    async fn a_measured_rate_feeds_the_next_estimate() {
+        let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+        for n in ["slop", "slim"] {
+            let node = state.nodes.iter_mut().find(|x| x.node_name == n).unwrap();
+            let resources = &mut node
+                .host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources;
+            resources.clear();
+        }
+        // 1 MiB recorded as moving at 512 KiB/s from slop to slim: 2s
+        let mut r = fixed_up(
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  storageClassName: skate-movable\n  resources: {requests: {storage: 1Mi}}\n",
+        )
+        .remove(0);
+        let SupportedResources::PersistentVolumeClaim(p) = &mut r else {
+            unreachable!()
+        };
+        set_annotation(p, UID_BASE_ANNOTATION, BASE.to_string());
+        set_annotation(p, HOME_NODE_ANNOTATION, "slop".into());
+        crate::storage::set_move_rate(p, "slop", "slim", 512 * 1024);
+        p.metadata.generation = Some(1);
+        hash_k8s_resource(p);
+        for n in ["slop", "slim"] {
+            with_record(
+                &mut state,
+                n,
+                crate::object_list_item::ObjectListItem::try_from(&r).unwrap(),
+            );
+        }
+        running_pod(&mut state, "db", &["db-data"]).await;
+        cordon(&mut state, "slop");
+        let result = dry_apply(&mut state, &pod_yaml("db", "busybox", &["db-data"])).await;
+        let m = moves(&result);
+        assert_eq!(m.len(), 1, "{:?}", result.placements);
+        assert_eq!(m[0].volume_move.as_ref().unwrap().estimate_secs, 2);
+    }
+
+    #[tokio::test]
+    async fn stale_copy_is_removed_from_its_node_and_the_record() {
+        let mut run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim"),
+            MockTransfer::default(),
+        )
+        .await;
+        assert!(run.result.failures().is_empty());
+        let (slop, slim) = (mock("slop"), mock("slim"));
+        let conns = NodeClients {
+            clients: vec![Box::new(slop.clone()), Box::new(slim.clone())],
+        };
+        let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
+        let admin = session.cluster("test");
+
+        // the home node's copy isn't stale, and slim has none
+        let err = crate::volume_move::remove_stale_copy(
+            &conns,
+            admin,
+            &mut run.state,
+            "web",
+            "db-data",
+            "slim",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no stale copy on node slim"),
+            "{err}"
+        );
+
+        crate::volume_move::remove_stale_copy(
+            &conns,
+            admin,
+            &mut run.state,
+            "web",
+            "db-data",
+            "slop",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            slop.calls()[0],
+            (
+                "remove_resource".to_string(),
+                "persistentvolumeclaim db-data web".to_string()
+            )
+        );
+        assert_eq!(ops_of(&slop)[1..], ["apply_resource pvc"]);
+        assert_eq!(ops_of(&slim), ["apply_resource pvc"]);
+        for node in ["slop", "slim"] {
+            let r = &records(&run.state, node)[0];
+            assert!(crate::storage::pvc_stale_copies(r).is_empty(), "{node}");
+            assert_eq!(pvc_home_node(r), Some("slim"));
+        }
+        let err = crate::volume_move::remove_stale_copy(
+            &conns,
+            admin,
+            &mut run.state,
+            "web",
+            "db-data",
+            "slop",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("no stale copy on node slop"),
+            "{err}"
+        );
     }
 }

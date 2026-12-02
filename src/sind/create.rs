@@ -98,6 +98,10 @@ fn create_node_args(
         peer_host,
         "--port",
         &ssh_port.to_string(),
+        // Nodes reach each other on the Docker network at sshd's own port, not the
+        // host port map the cli uses.
+        "--peer-port",
+        "22",
         "--subnet-cidr",
         &format!("20.{index}.0.0/16"),
         "--sudo-password-stdin",
@@ -387,7 +391,7 @@ mod tests {
         let args = create_node_args("sind-node-1", "172.17.0.2", 2221, 1, Some("/b/skatelet"));
         assert_eq!(
             args.join(" "),
-            "create node --name sind-node-1 --host 127.0.0.1 --peer-host 172.17.0.2 --port 2221 --subnet-cidr 20.1.0.0/16 --sudo-password-stdin --skatelet-binary /b/skatelet"
+            "create node --name sind-node-1 --host 127.0.0.1 --peer-host 172.17.0.2 --port 2221 --peer-port 22 --subnet-cidr 20.1.0.0/16 --sudo-password-stdin --skatelet-binary /b/skatelet"
         );
         assert!(!args.iter().any(|a| a == "--user" || a == "--key"));
         let args = create_node_args("n", "1.2.3.4", 2222, 2, None);

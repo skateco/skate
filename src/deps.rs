@@ -75,6 +75,9 @@ impl RealSshManager {
         let deploy_node = node.with_cluster_defaults(cluster);
         match RealSsh::connect(&deploy_node).await {
             Ok(mut c) => {
+                c.endpoint = Some(crate::node_client::DeployEndpoint::from_deploy_node(
+                    &deploy_node,
+                ));
                 let (admin_node, configured) = node.with_cluster_admin_defaults(cluster);
                 if configured {
                     c.admin_client = Some(RealSsh::connect(&admin_node).await?.client);
