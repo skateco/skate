@@ -199,6 +199,13 @@ pub enum ResourceType {
     CronJob,
     #[strum(serialize = "secrets", serialize = "secret", to_string = "secret")]
     Secret,
+    #[strum(
+        serialize = "configmaps",
+        serialize = "configmap",
+        serialize = "cm",
+        to_string = "configmap"
+    )]
+    ConfigMap,
     #[strum(serialize = "services", serialize = "service", to_string = "service")]
     Service,
     #[strum(
@@ -265,6 +272,9 @@ mod tests {
             ("StorageClass", ResourceType::StorageClass),
             ("storageclasses", ResourceType::StorageClass),
             ("sc", ResourceType::StorageClass),
+            ("ConfigMap", ResourceType::ConfigMap),
+            ("configmaps", ResourceType::ConfigMap),
+            ("cm", ResourceType::ConfigMap),
         ];
 
         for (input, expect) in table {
@@ -279,6 +289,7 @@ mod tests {
         }
         // the kind name round-trips, so records list under their own type
         for t in [
+            ResourceType::ConfigMap,
             ResourceType::PersistentVolumeClaim,
             ResourceType::StorageClass,
         ] {

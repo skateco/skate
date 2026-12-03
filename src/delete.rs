@@ -27,6 +27,8 @@ pub enum DeleteCommands {
     Ingress(DeleteResourceArgs),
     Cronjob(DeleteResourceArgs),
     Secret(DeleteResourceArgs),
+    #[command(aliases(["configmaps", "cm"]))]
+    Configmap(DeleteResourceArgs),
     Deployment(DeleteResourceArgs),
     Daemonset(DeleteResourceArgs),
     Service(DeleteResourceArgs),
@@ -101,6 +103,9 @@ impl<D: DeleteDeps> Delete<D> {
             }
             DeleteCommands::Secret(args) => {
                 self.delete_resource(ResourceType::Secret, args).await?
+            }
+            DeleteCommands::Configmap(args) => {
+                self.delete_resource(ResourceType::ConfigMap, args).await?
             }
             DeleteCommands::Service(args) => {
                 self.delete_resource(ResourceType::Service, args).await?

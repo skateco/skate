@@ -1,4 +1,5 @@
 mod all;
+mod configmap;
 mod cronjob;
 mod daemonset;
 mod deployment;
@@ -28,6 +29,7 @@ use crate::skate::ConfigFileArgs;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 pub use crate::get::all::GetAllArgs;
+use crate::get::configmap::ConfigMapListItem;
 use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetLister;
 use crate::get::deployment::DeploymentLister;
@@ -170,12 +172,15 @@ pub enum GetCommands {
     Cronjob(GetObjectArgs),
     #[command(alias("secrets"))]
     Secret(GetSecretArgs),
+    #[command(aliases(["configmaps", "cm"]))]
+    Configmap(GetObjectArgs),
     #[command(alias("services"))]
     Service(GetObjectArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(GetObjectArgs),
     /// Every resource kind `skate apply` takes, except Pods: Deployments, DaemonSets,
-    /// CronJobs, Services, Ingresses, Secrets, PVCs, StorageClasses and ClusterIssuers.
+    /// CronJobs, Services, Ingresses, Secrets, ConfigMaps, PVCs, StorageClasses and
+    /// ClusterIssuers.
     /// With `-o yaml --neat`, the output can be applied again.
     #[command()]
     All(GetAllArgs),
@@ -198,6 +203,11 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             GetCommands::Ingress(args) => self.get_ingress(global_args, args).await,
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,
+            GetCommands::Configmap(args) => {
+                let lister = ResourceLister::<ConfigMapListItem>::new();
+                self.get_resource_objects(ResourceType::ConfigMap, global_args, args, lister)
+                    .await
+            }
             GetCommands::Service(args) => self.get_services(global_args, args).await,
             GetCommands::All(args) => self.get_all(args).await,
             GetCommands::Pvc(args) => {

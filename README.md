@@ -46,6 +46,7 @@ You can deploy:
 - CronJobs
 - Ingress
 - Secrets
+- ConfigMaps
 - Services
 
 An nginx ingress runs on port 80 and 443 on all nodes.
@@ -95,6 +96,24 @@ skate upgrade node node-1 --skatelet-binary ./target/x86_64-unknown-linux-gnu/re
 - LVS
 - Keepalived
 - Systemd
+
+### ConfigMaps
+
+ConfigMaps are copied to every node. A pod can use the ConfigMaps of its own namespace
+through `envFrom.configMapRef`, `env.valueFrom.configMapKeyRef` and `configMap` volumes.
+A pod that references a ConfigMap that doesn't exist fails to start, unless the reference
+is `optional: true`.
+
+As in Kubernetes, changing a ConfigMap doesn't restart the pods that use it, and they keep
+the values they started with. Re-applying the Deployment doesn't pick up the change
+either, since the Deployment itself hasn't changed. To roll out new values, run:
+
+```shell
+skate rollout restart deployment/<name> -n <namespace>
+```
+
+`binaryData` isn't supported, and a ConfigMap's data is limited to 1 MiB. See
+[hack/test-configmap.yaml](./hack/test-configmap.yaml) for an example.
 
 ### Supported manifest attributes
 

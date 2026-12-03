@@ -288,6 +288,7 @@ pub fn admit_resource(
         }
         SupportedResources::Ingress(_)
         | SupportedResources::Secret(_)
+        | SupportedResources::ConfigMap(_)
         | SupportedResources::Service(_)
         | SupportedResources::ClusterIssuer(_)
         | SupportedResources::Namespace(_)

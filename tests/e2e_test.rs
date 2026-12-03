@@ -242,6 +242,7 @@ async fn e2e_test() {
     test_service().await.expect("failed to test service");
     test_cronjob().await.expect("failed to test cronjob");
     test_secret().await.expect("failed to test secret");
+    test_configmap().await.expect("failed to test configmap");
     test_create_node_propagates_secrets()
         .await
         .expect("failed to test create node propagation");
@@ -629,6 +630,100 @@ async fn test_secret() -> Result<(), anyhow::Error> {
     skate_admin("cluster", &["reschedule"]).await?;
     assert_secret_values_stored().await?;
 
+    Ok(())
+}
+
+/// Logs of the test-configmap reader once it has logged `env=hello-<version>`.
+async fn configmap_reader_logs(version: &str) -> Result<String, anyhow::Error> {
+    retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-configmap", "deployment/reader"]).await?;
+        if stdout.contains(&format!("env=hello-{version}")) {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("version {} not logged yet: {}", version, stdout))
+        }
+    })
+    .await
+}
+
+/// A Deployment reads a ConfigMap through envFrom and a volume, keeps its values when the
+/// ConfigMap changes, and gets the new ones after a rollout restart (openspec
+/// add-configmap). A pod referencing a missing ConfigMap fails to start.
+async fn test_configmap() -> Result<(), anyhow::Error> {
+    let v1 = templated_manifest("test-configmap.yaml", &[("%VERSION%", "v1")])?;
+    skate_stdout("apply", &["-f", &v1]).await?;
+
+    let (stdout, _) = skate("get", &["cm", "-n", "test-configmap"]).await?;
+    assert!(stdout.contains("app-config"), "{stdout}");
+
+    let logs = configmap_reader_logs("v1").await?;
+    assert!(logs.contains("file=v1"), "{logs}");
+
+    // the ConfigMap is now on both nodes; an unchanged re-apply changes nothing
+    let (ok, out) = skate_status("apply", &["-f", &v1]).await?;
+    assert!(ok, "{out}");
+
+    // changing the ConfigMap leaves the running pod alone
+    let v2 = templated_manifest("test-configmap.yaml", &[("%VERSION%", "v2")])?;
+    skate_stdout("apply", &["-f", &v2]).await?;
+    let (logs, _) = skate("logs", &["-n", "test-configmap", "deployment/reader"]).await?;
+    assert!(
+        logs.contains("env=hello-v1") && !logs.contains("v2"),
+        "{logs}"
+    );
+
+    // a restarted pod reads the new values, as env and as a file
+    skate_stdout(
+        "rollout",
+        &[
+            "restart",
+            "deployment/reader",
+            "-n",
+            "test-configmap",
+            "--yes",
+        ],
+    )
+    .await?;
+    let logs = configmap_reader_logs("v2").await?;
+    assert!(logs.contains("file=v2"), "{logs}");
+
+    // the export re-applies unchanged
+    let (export, _) = skate(
+        "get",
+        &["cm", "-n", "test-configmap", "-o", "yaml", "--neat"],
+    )
+    .await?;
+    assert!(
+        export.contains("hello-v2") && !export.contains("skate.io/"),
+        "{export}"
+    );
+
+    // a pod whose ConfigMap doesn't exist in its namespace fails, naming it
+    let missing = templated_manifest(
+        "test-configmap.yaml",
+        &[
+            ("%VERSION%", "v3"),
+            ("name: app-config", "name: no-such-config"),
+        ],
+    )?;
+    let missing_pod = std::fs::read_to_string(&missing)?
+        .split("---")
+        .nth(1)
+        .unwrap()
+        .replace("name: reader", "name: broken")
+        .replace("app: reader", "app: broken");
+    let missing_path = env::temp_dir().join("skate-e2e-configmap-missing.yaml");
+    std::fs::write(&missing_path, missing_pod)?;
+    let (ok, out) = skate_status("apply", &["-f", &missing_path.to_string_lossy()]).await?;
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("\"no-such-config\" not found in namespace \"test-configmap\""),
+        "{out}"
+    );
+
+    skate_stdout("delete", &["namespace", "test-configmap"]).await?;
+    let (stdout, _) = skate("get", &["cm", "-n", "test-configmap"]).await?;
+    assert!(!stdout.contains("app-config"), "{stdout}");
     Ok(())
 }
 

@@ -38,8 +38,8 @@ use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, RollingUpdateDeployment};
 use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::{
-    PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, PodTemplateSpec, Secret,
-    Service,
+    ConfigMap, PersistentVolumeClaim, PersistentVolumeClaimSpec, Pod, PodSpec, PodTemplateSpec,
+    Secret, Service,
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
@@ -840,61 +840,81 @@ impl DefaultScheduler {
             .into());
         }
         let mut new_secret = secret.clone();
-
-        let mut actions = vec![];
         let ns_name = metadata_name(&new_secret);
-
-        let existing_secret = state.catalogue(
-            None,
-            &[ResourceType::Secret],
-            Some(&ns_name.namespace),
-            Some(&ns_name.name),
-        );
-        new_secret.metadata.generation = Some(Self::next_generation(existing_secret.first()));
-
+        new_secret.metadata.generation = Some(Self::next_generation(
+            state
+                .catalogue(
+                    None,
+                    &[ResourceType::Secret],
+                    Some(&ns_name.namespace),
+                    Some(&ns_name.name),
+                )
+                .first(),
+        ));
         let new_hash = hash_k8s_resource(&mut new_secret);
+        Ok(Self::plan_on_every_node(
+            state,
+            ResourceType::Secret,
+            ns_name,
+            &new_hash,
+            SupportedResources::Secret(new_secret),
+        ))
+    }
 
-        let mut op_types: Vec<_> = vec![];
+    /// ConfigMaps are on every schedulable node, like Secrets (openspec add-configmap D3).
+    fn plan_configmap(state: &ClusterState, configmap: &ConfigMap) -> ApplyPlan {
+        let mut new_configmap = configmap.clone();
+        let ns_name = metadata_name(&new_configmap);
+        new_configmap.metadata.generation = Some(Self::next_generation(
+            state
+                .catalogue(
+                    None,
+                    &[ResourceType::ConfigMap],
+                    Some(&ns_name.namespace),
+                    Some(&ns_name.name),
+                )
+                .first(),
+        ));
+        let new_hash = hash_k8s_resource(&mut new_configmap);
+        Self::plan_on_every_node(
+            state,
+            ResourceType::ConfigMap,
+            ns_name,
+            &new_hash,
+            SupportedResources::ConfigMap(new_configmap),
+        )
+    }
 
+    /// Plans `object` (already hashed as `new_hash`) onto every schedulable node: created
+    /// where missing, unchanged where the hash matches, clobbered where it differs, and
+    /// deleted from unschedulable nodes.
+    fn plan_on_every_node(
+        state: &ClusterState,
+        resource_type: ResourceType,
+        ns_name: NamespacedName,
+        new_hash: &str,
+        object: SupportedResources,
+    ) -> ApplyPlan {
+        let mut actions = vec![];
         for node in state.nodes.iter() {
-            let existing_secrets = state.catalogue(
+            let existing = state.catalogue(
                 Some(&node.node_name),
-                &[ResourceType::Secret],
+                std::slice::from_ref(&resource_type),
                 Some(&ns_name.namespace),
                 Some(&ns_name.name),
             );
-            let existing_secret = existing_secrets.first();
-
-            op_types.extend(match existing_secret {
-                Some(existing_secret) => {
-                    if !node.schedulable() {
-                        vec![(OpType::Delete, node)]
-                    } else if existing_secret.object.manifest_hash == new_hash {
-                        vec![(OpType::Unchanged, node)]
-                    } else {
-                        vec![(OpType::Clobber, node)]
-                    }
-                }
-                None => {
-                    if node.schedulable() {
-                        vec![(OpType::Create, node)]
-                    } else {
-                        vec![]
-                    }
-                }
-            });
+            let op = match existing.first() {
+                Some(_) if !node.schedulable() => OpType::Delete,
+                Some(e) if e.object.manifest_hash == new_hash => OpType::Unchanged,
+                Some(_) => OpType::Clobber,
+                None if node.schedulable() => OpType::Create,
+                None => continue,
+            };
+            actions.push(ScheduledOperation::new(op, object.clone()).node(node.clone()));
         }
-
-        for (op, node) in op_types {
-            actions.push(
-                ScheduledOperation::new(op, SupportedResources::Secret(new_secret.clone()))
-                    .node(node.clone()),
-            );
-        }
-
-        Ok(ApplyPlan {
+        ApplyPlan {
             actions: HashMap::from([(ns_name, actions)]),
-        })
+        }
     }
     fn plan_service(state: &ClusterState, service: &Service) -> Result<ApplyPlan, Box<dyn Error>> {
         let name = metadata_name(service);
@@ -1113,6 +1133,7 @@ impl DefaultScheduler {
             SupportedResources::Ingress(ingress) => Self::plan_ingress(state, ingress),
             SupportedResources::CronJob(cron) => Self::plan_cronjob(state, cron),
             SupportedResources::Secret(secret) => Self::plan_secret(state, secret),
+            SupportedResources::ConfigMap(configmap) => Ok(Self::plan_configmap(state, configmap)),
             SupportedResources::Service(service) => Self::plan_service(state, service),
             SupportedResources::ClusterIssuer(issuer) => Self::plan_cluster_issuer(state, issuer),
             SupportedResources::Namespace(_ns) => todo!(),
@@ -4725,6 +4746,123 @@ volumes:
         let ordered = kinds_and_names(&apply_order(objects));
         assert_eq!(ordered[0].0, "Secret");
         assert_eq!(ordered[1].0, "Deployment");
+    }
+
+    const CONFIGMAP: &str =
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: conf\n  namespace: ns\ndata: {A: b}\n";
+
+    #[test]
+    fn apply_order_puts_configmaps_before_workloads() {
+        let objects = fixed_up(&[DEPLOYMENT_A, CONFIGMAP].join("---\n"));
+        let ordered = kinds_and_names(&apply_order(objects));
+        assert_eq!(ordered[0].0, "ConfigMap");
+        assert_eq!(ordered[1].0, "Deployment");
+    }
+
+    /// The operation planned for `configmap` on each node, by node name.
+    fn configmap_ops(
+        nodes: Vec<NodeState>,
+        configmap: &SupportedResources,
+    ) -> BTreeMap<String, OpType> {
+        let SupportedResources::ConfigMap(c) = configmap else {
+            panic!("expected a configmap")
+        };
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes,
+        };
+        DefaultScheduler::plan_configmap(&state, c)
+            .actions
+            .into_values()
+            .flatten()
+            .map(|a| (a.node.unwrap().node_name, a.operation))
+            .collect()
+    }
+
+    /// `name` holding `configmap` as the scheduler stored it (hashed).
+    fn node_with_configmap(name: &str, configmap: &SupportedResources) -> NodeState {
+        let SupportedResources::ConfigMap(c) = configmap else {
+            panic!("expected a configmap")
+        };
+        let mut c = c.clone();
+        c.metadata.generation = Some(1);
+        let hash = hash_k8s_resource(&mut c);
+        let mut node = test_helpers::objects::node_state(name);
+        let si = node
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        si.resources = vec![crate::object_list_item::ObjectListItem {
+            resource_type: ResourceType::ConfigMap,
+            name: "conf.ns".into(),
+            manifest_hash: hash,
+            manifest: Some(serde_yaml::to_value(&c).unwrap()),
+            ..Default::default()
+        }];
+        node
+    }
+
+    #[test]
+    fn configmap_goes_to_every_schedulable_node() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let ops = configmap_ops(
+            vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+            &cm,
+        );
+        assert_eq!(
+            ops,
+            BTreeMap::from([
+                ("node-1".to_string(), OpType::Create),
+                ("node-2".to_string(), OpType::Create),
+            ])
+        );
+    }
+
+    #[test]
+    fn configmap_unchanged_clobbered_or_removed_from_cordoned_nodes() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let changed = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+
+        let mut cordoned = node_with_configmap("node-3", &cm);
+        cordoned
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .cordoned = true;
+        let mut cordoned_empty = test_helpers::objects::node_state("node-4");
+        cordoned_empty
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .cordoned = true;
+        let nodes = vec![
+            node_with_configmap("node-1", &cm),
+            node_with_configmap("node-2", &changed),
+            cordoned,
+            cordoned_empty,
+        ];
+        assert_eq!(
+            configmap_ops(nodes, &cm),
+            BTreeMap::from([
+                ("node-1".to_string(), OpType::Unchanged),
+                ("node-2".to_string(), OpType::Clobber),
+                ("node-3".to_string(), OpType::Delete),
+            ])
+        );
     }
 
     #[test]

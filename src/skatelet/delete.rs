@@ -3,12 +3,13 @@ use crate::supported_resources::SupportedResources;
 use crate::supported_resources::SupportedResources::{ClusterIssuer, CronJob, Ingress, Service};
 use clap::{Args, Subcommand};
 use k8s_openapi::api::batch::v1::CronJob as K8sCronJob;
-use k8s_openapi::api::core::v1::{Namespace, Secret};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret};
 use std::collections::BTreeMap;
 use std::io;
 use std::io::Read;
 
 use crate::controllers::clusterissuer::ClusterIssuerController;
+use crate::controllers::configmap::ConfigMapController;
 use crate::controllers::cronjob::CronjobController;
 use crate::controllers::daemonset::DaemonSetController;
 use crate::controllers::deployment::DeploymentController;
@@ -44,6 +45,7 @@ pub enum DeleteResourceCommands {
     Ingress(DeleteResourceArgs),
     Cronjob(DeleteResourceArgs),
     Secret(DeleteResourceArgs),
+    Configmap(DeleteResourceArgs),
     Deployment(DeleteResourceArgs),
     Daemonset(DeleteResourceArgs),
     Service(DeleteResourceArgs),
@@ -76,6 +78,7 @@ impl DeleteArgs {
             "ingress" => DeleteResourceCommands::Ingress(resource_args),
             "cronjob" => DeleteResourceCommands::Cronjob(resource_args),
             "secret" => DeleteResourceCommands::Secret(resource_args),
+            "configmap" => DeleteResourceCommands::Configmap(resource_args),
             "deployment" => DeleteResourceCommands::Deployment(resource_args),
             "daemonset" => DeleteResourceCommands::Daemonset(resource_args),
             "service" => DeleteResourceCommands::Service(resource_args),
@@ -107,6 +110,7 @@ impl<D: DeleteDeps> Deleter<D> {
             DeleteResourceCommands::Ingress(resource_args)
             | DeleteResourceCommands::Cronjob(resource_args)
             | DeleteResourceCommands::Secret(resource_args)
+            | DeleteResourceCommands::Configmap(resource_args)
             | DeleteResourceCommands::Deployment(resource_args)
             | DeleteResourceCommands::Daemonset(resource_args)
             | DeleteResourceCommands::Service(resource_args)
@@ -130,6 +134,16 @@ impl<D: DeleteDeps> Deleter<D> {
             DeleteResourceCommands::Secret(resource_args) => {
                 self.delete_secret(args.clone(), resource_args.clone())
                     .await
+            }
+            DeleteResourceCommands::Configmap(resource_args) => {
+                self.manifest_delete(
+                    &SupportedResources::ConfigMap(ConfigMap {
+                        metadata: Self::deletion_metadata(resource_args.clone()),
+                        ..Default::default()
+                    }),
+                    args.termination_grace_period,
+                )
+                .await
             }
             DeleteResourceCommands::Daemonset(resource_args) => {
                 self.delete_daemonset(args.clone(), resource_args.clone())
@@ -360,6 +374,11 @@ impl<D: DeleteDeps> Deleter<D> {
             SupportedResources::Secret(secret) => {
                 let ctrl = SecretController::new(self.execer());
                 ctrl.delete(secret)?;
+            }
+            SupportedResources::ConfigMap(configmap) => {
+                ConfigMapController::new(self.deps.get_db())
+                    .delete(configmap)
+                    .await?;
             }
             SupportedResources::Service(service) => {
                 let ctrl = ServiceController::new(

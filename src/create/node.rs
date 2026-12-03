@@ -217,7 +217,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     Ok(())
 }
 
-/// Copies the cluster's Ingresses, Services and Secrets to the new `node`. Connects
+/// Copies the cluster's Ingresses, Services, Secrets and ConfigMaps to the new `node`. Connects
 /// over the deploy path, since resources outside the `skate` namespace are applied
 /// through the gateway, which admin-only connections can't reach. Secrets are read with
 /// their values through each deploy connection's admin side; otherwise the new node
@@ -349,6 +349,7 @@ async fn propagate_static_resources(
             ResourceType::Ingress,
             ResourceType::Service,
             ResourceType::Secret,
+            ResourceType::ConfigMap,
         ],
         None,
         None,
@@ -655,6 +656,59 @@ mod propagation_tests {
         let calls = client.calls();
         assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
         assert!(calls[0].1.starts_with("Include"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn configmaps_are_copied_to_the_new_node() {
+        let mut donor = crate::test_helpers::objects::node_state("node-1");
+        donor
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![crate::test_helpers::objects::stored_record(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web}\ndata: {A: b}\n",
+            |_| {},
+        )];
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![donor, crate::test_helpers::objects::node_state("node-2")],
+        };
+        let new_node = MockNodeClient::new("node-2");
+        let conns = NodeClients {
+            clients: vec![
+                Box::new(MockNodeClient::new("node-1")),
+                Box::new(new_node.clone()),
+            ],
+        };
+        let node = Node {
+            name: "node-2".to_string(),
+            ..Default::default()
+        };
+        propagate_static_resources(
+            &DefaultScheduler::with_admin_session(Arc::new(AdminSession::with_password(None))),
+            &conns,
+            &node,
+            &state,
+        )
+        .await
+        .unwrap();
+        let applied: Vec<_> = new_node
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "apply_resource")
+            .collect();
+        assert_eq!(applied.len(), 1, "{applied:?}");
+        assert!(applied[0].1.contains("kind: ConfigMap"), "{}", applied[0].1);
+        assert!(
+            applied[0].1.contains("name: app-config"),
+            "{}",
+            applied[0].1
+        );
     }
 }
 

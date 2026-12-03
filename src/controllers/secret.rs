@@ -19,6 +19,7 @@ impl SecretController {
             &self.execer,
             policy,
             &SupportedResources::Secret(secret.clone()),
+            &[],
         )
     }
 

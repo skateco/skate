@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: foo
+data:
+  LOG_LEVEL: debug
+  app.conf: |
+    greeting=hello
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: configmap-test
+  namespace: foo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: configmap-test
+  template:
+    metadata:
+      labels:
+        app: configmap-test
+    spec:
+      containers:
+      - name: app
+        image: busybox
+        command: ["sh", "-c", "echo LOG_LEVEL=$LOG_LEVEL; cat /etc/app/app.conf; sleep 3600"]
+        envFrom:
+        - configMapRef:
+            name: app-config
+        volumeMounts:
+        - name: conf
+          mountPath: /etc/app
+      volumes:
+      - name: conf
+        configMap:
+          name: app-config
