@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
+use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::DefaultScheduler;
 use crate::skate::ConfigFileArgs;
@@ -68,33 +69,8 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         v
     }
 
-    fn taint_pods(
-        state: &mut ClusterState,
-        name_selector: impl Fn(&PodmanPodInfo) -> NamespacedName,
-        names: Vec<NamespacedName>,
-    ) {
-        state.nodes.iter_mut().for_each(|n| {
-            if let Some(hi) = n.host_info.as_mut() {
-                if let Some(si) = hi.system_info.as_mut() {
-                    if let Some(v) = &mut si.pods {
-                        v.iter_mut().for_each(|item| {
-                            for name in &names {
-                                if &name_selector(item) != name {
-                                    return;
-                                }
-                                let mut labels = item.labels.clone();
-                                labels.insert(SkateLabels::Hash.to_string(), "".to_string());
-                                item.labels = labels;
-                            }
-                        });
-                    }
-                };
-            }
-        })
-    }
-
     pub async fn restart(&self, args: RestartArgs) -> Result<(), SkateError> {
-        let (resource_type, _) = args.resource.parse()?;
+        let (resource_type, name) = args.resource.parse()?;
 
         match resource_type {
             ResourceType::Deployment => {}
@@ -118,7 +94,12 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         let resources = catalogue
             .iter_mut()
             .filter_map(|item| {
-                if item.object.resource_type == resource_type && item.object.manifest.is_some() {
+                if selected(
+                    &*item.object,
+                    &resource_type,
+                    &args.namespace,
+                    name.as_deref(),
+                ) {
                     let deserialized = SupportedResources::try_from(item.object.deref()).ok();
                     // invalidate current state hash
                     item.object.manifest_hash = "".to_string();
@@ -133,7 +114,7 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
 
         let names = resources.iter().map(|s| s.name().clone()).collect_vec();
 
-        Self::taint_pods(
+        taint_pods(
             state,
             |o| NamespacedName {
                 name: o
@@ -187,6 +168,41 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         Ok(())
     }
 }
+fn taint_pods(
+    state: &mut ClusterState,
+    name_selector: impl Fn(&PodmanPodInfo) -> NamespacedName,
+    names: Vec<NamespacedName>,
+) {
+    state.nodes.iter_mut().for_each(|n| {
+        if let Some(hi) = n.host_info.as_mut() {
+            if let Some(si) = hi.system_info.as_mut() {
+                if let Some(v) = &mut si.pods {
+                    v.iter_mut()
+                        .filter(|item| names.contains(&name_selector(item)))
+                        .for_each(|item| {
+                            item.labels
+                                .insert(SkateLabels::Hash.to_string(), "".to_string());
+                        });
+                }
+            };
+        }
+    })
+}
+
+/// Whether `restart` targets `object`: the right type, in `namespace`, and named `name`
+/// when one was given.
+fn selected(
+    object: &ObjectListItem,
+    resource_type: &ResourceType,
+    namespace: &str,
+    name: Option<&str>,
+) -> bool {
+    &object.resource_type == resource_type
+        && object.manifest.is_some()
+        && object.name.namespace == namespace
+        && name.is_none_or(|n| object.name.name == n)
+}
+
 #[derive(Clone, Debug)]
 pub struct ResourceArg(String);
 
@@ -214,5 +230,114 @@ impl ResourceArg {
         let resource = ResourceType::from_str(resource)?;
 
         Ok((resource, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::objects::{WithPod, node_state};
+    use k8s_openapi::api::core::v1::Pod;
+    use std::collections::BTreeMap;
+
+    fn ns_name(name: &str, namespace: &str) -> NamespacedName {
+        NamespacedName {
+            name: name.to_string(),
+            namespace: namespace.to_string(),
+        }
+    }
+
+    fn deployment(name: &str, namespace: &str) -> ObjectListItem {
+        ObjectListItem {
+            resource_type: ResourceType::Deployment,
+            name: ns_name(name, namespace),
+            manifest: Some(Value::Null),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn selected_filters_by_type_namespace_and_name() {
+        let reader = deployment("reader", "test-configmap");
+        let dt = ResourceType::Deployment;
+        assert!(selected(&reader, &dt, "test-configmap", Some("reader")));
+        assert!(selected(&reader, &dt, "test-configmap", None));
+        assert!(!selected(&reader, &dt, "test-configmap", Some("nginx")));
+        assert!(!selected(&reader, &dt, "default", None));
+        assert!(!selected(
+            &reader,
+            &ResourceType::DaemonSet,
+            "test-configmap",
+            None
+        ));
+        let no_manifest = ObjectListItem {
+            manifest: None,
+            ..reader
+        };
+        assert!(!selected(&no_manifest, &dt, "test-configmap", None));
+    }
+
+    fn pod(deployment: &str, namespace: &str) -> Pod {
+        Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some(format!("dpl-{deployment}-0")),
+                labels: Some(BTreeMap::from([
+                    ("skate.io/deployment".to_string(), deployment.to_string()),
+                    (SkateLabels::Namespace.to_string(), namespace.to_string()),
+                    (SkateLabels::Hash.to_string(), "abc".to_string()),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn taint_pods_taints_every_named_resource_and_nothing_else() {
+        let mut state = ClusterState {
+            nodes: vec![
+                node_state("n1")
+                    .with_pod(&pod("a", "x"))
+                    .with_pod(&pod("b", "x"))
+                    .with_pod(&pod("c", "x")),
+            ],
+            ..Default::default()
+        };
+        taint_pods(
+            &mut state,
+            |p| {
+                ns_name(
+                    &p.labels["skate.io/deployment"],
+                    &p.labels["skate.io/namespace"],
+                )
+            },
+            vec![ns_name("a", "x"), ns_name("b", "x")],
+        );
+        let hashes: BTreeMap<_, _> = state.nodes[0]
+            .host_info
+            .as_ref()
+            .unwrap()
+            .system_info
+            .as_ref()
+            .unwrap()
+            .pods
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.labels[&SkateLabels::Hash.to_string()].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            BTreeMap::from([
+                ("dpl-a-0".to_string(), "".to_string()),
+                ("dpl-b-0".to_string(), "".to_string()),
+                ("dpl-c-0".to_string(), "abc".to_string()),
+            ])
+        );
     }
 }
