@@ -1199,13 +1199,16 @@ mod volume_send_tests {
             std::fs::write(
                 &podman,
                 format!(
-                    "#!/bin/sh\nif [ \"$1 $2\" = \"volume exists\" ]; then exit 0; fi\nif [ \"$1 $2\" = \"volume export\" ]; then if [ -e {dir}/export-fails ]; then echo 'no such volume' >&2; exit 125; fi; printf TAR-DATA; fi\n",
+                    "#!/bin/sh\nif [ \"$1 $2\" = \"volume exists\" ]; then exit 0; fi\nif [ \"$1 $2\" = \"volume inspect\" ]; then echo {dir}/mnt; exit 0; fi\nif [ \"$1 $2\" = \"volume export\" ]; then if [ -e {dir}/export-fails ]; then echo 'no such volume' >&2; exit 125; fi; printf TAR-DATA; fi\n",
                     dir = dir.path().display()
                 ),
             )
             .unwrap();
             let zstd = dir.path().join("zstd");
             std::fs::write(&zstd, "#!/bin/sh\nprintf '\\050\\265\\057\\375'\ncat\n").unwrap();
+            // the volume's mountpoint holds 64 KiB
+            std::fs::create_dir(dir.path().join("mnt")).unwrap();
+            std::fs::write(dir.path().join("mnt/data"), vec![1u8; 64 * 1024]).unwrap();
             for f in [&podman, &zstd] {
                 std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
@@ -1393,8 +1396,15 @@ mod volume_send_tests {
     #[tokio::test]
     async fn check_only_probes_the_target_without_a_login() {
         let t = SendHarness::new("slop", MockConnector::default()).await;
-        t.send(true, None).await.assert_ok();
+        let s = t.send(true, None).await;
+        s.assert_ok();
         assert_eq!(t.log(), ["probe 10.0.0.2:22"]);
+        // and measures the volume at its mountpoint
+        let size = events(&s)
+            .iter()
+            .find_map(|e| e.get(protocol::VOLUME_SIZE_EVENT)?.as_u64())
+            .unwrap();
+        assert!((64 * 1024..1024 * 1024).contains(&size), "{size}");
 
         let t = SendHarness::new(
             "slop",
@@ -1513,5 +1523,12 @@ mod volume_send_tests {
             .await
             .assert_rejected("is not a volume of PersistentVolumeClaim web/data");
         assert!(t.log().is_empty());
+    }
+
+    #[test]
+    fn du_output_sums_every_path() {
+        assert_eq!(volume_send::parse_du_kib("12\t/a\n30\t/b\n"), Ok(42));
+        assert_eq!(volume_send::parse_du_kib(""), Ok(0));
+        assert!(volume_send::parse_du_kib("du: /c: No such file\n").is_err());
     }
 }

@@ -4,9 +4,10 @@ use crate::admin_session::ClusterAdmin;
 use crate::gateway_session::SignAnswer;
 use crate::move_signer::{DeployKeySource, MoveSigner};
 use crate::node_client::{DeployEndpoint, NodeClient, NodeClients};
+use crate::scheduler::volume_locality::estimate_secs;
 use crate::scheduler::{DefaultScheduler, ScheduledOperation, apply_on_node, remove_on_node};
 use crate::skatelet::protocol::{
-    Request, SendTarget, SendVolume, SignReply, SignRequest, VOLUME_SENT_EVENT,
+    Request, SendTarget, SendVolume, SignReply, SignRequest, VOLUME_SENT_EVENT, VOLUME_SIZE_EVENT,
 };
 use crate::state::state::ClusterState;
 use crate::storage::{
@@ -33,17 +34,37 @@ pub struct VolumeMove {
     pub volumes: Vec<String>,
     pub source: String,
     pub target: String,
-    /// Total size in bytes: the PVCs' requested sizes.
+    /// Total size in bytes: the PVCs' requested sizes until the source measures the
+    /// volumes (see [`VolumeMove::measured`]).
     pub size: u64,
-    /// Whether every PVC requests a size; otherwise `size` counts a default for some.
-    pub size_known: bool,
+    pub size_source: SizeSource,
+    /// The expected transfer rate in bytes per second.
+    pub rate: u64,
     pub estimate_secs: u64,
     pub compression: Compression,
     /// The pod running on the source, stopped before the copy.
     pub stop: Option<Pod>,
 }
 
+/// Where a [`VolumeMove`]'s size comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeSource {
+    /// Every PVC requests a size.
+    Requested,
+    /// Some PVC requests no size, so a default is counted for it.
+    Assumed,
+    /// The source node measured the volumes on disk.
+    Measured,
+}
+
 impl VolumeMove {
+    /// Takes `size` as measured on the source, and redoes the estimate from it.
+    pub fn set_measured(&mut self, size: u64) {
+        self.size = size;
+        self.size_source = SizeSource::Measured;
+        self.estimate_secs = estimate_secs(size, self.rate);
+    }
+
     /// `web/db-data (1.0 GiB) from slop to slim, about 8m32s`
     pub fn describe(&self) -> String {
         let claims = self
@@ -52,10 +73,10 @@ impl VolumeMove {
             .map(|c| format!("{}/{}", self.namespace, c))
             .collect::<Vec<_>>()
             .join(", ");
-        let size = if self.size_known {
-            human_bytes(self.size)
-        } else {
-            format!("size unknown, assuming {}", human_bytes(self.size))
+        let size = match self.size_source {
+            SizeSource::Requested => human_bytes(self.size),
+            SizeSource::Assumed => format!("size unknown, assuming {}", human_bytes(self.size)),
+            SizeSource::Measured => format!("{} used", human_bytes(self.size)),
         };
         format!(
             "PersistentVolumeClaim {} ({}) from {} to {}, about {}",
@@ -73,8 +94,9 @@ impl VolumeMove {
 #[async_trait]
 pub trait VolumeTransfer: Send + Sync {
     /// Checks that the move can run, eg that the source can reach the target, before
-    /// the pod is stopped. A failure here leaves everything as it was.
-    async fn check(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<(), String>;
+    /// the pod is stopped. A failure here leaves everything as it was. Returns the
+    /// volumes' total size on disk, if the source could measure it.
+    async fn check(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<Option<u64>, String>;
     /// Copies the volumes into new volumes on the target. Returns the bytes sent.
     async fn send(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<u64, String>;
 }
@@ -148,7 +170,7 @@ impl SignAnswer for NoSigning {
 
 #[async_trait]
 impl VolumeTransfer for NodeTransfer {
-    async fn check(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<(), String> {
+    async fn check(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<Option<u64>, String> {
         let (source, endpoint) = Self::ends(conns, mv)?;
         // a missing key file or ssh-agent fails here, before the pod stops
         DeployKeySource::for_key(endpoint.key.as_deref())
@@ -156,11 +178,14 @@ impl VolumeTransfer for NodeTransfer {
             .await
             .map_err(|e| format!("the deploy key for node {}: {}", mv.target, e))?;
         let request = Self::request(mv, &endpoint, vec![], true)?;
-        source
+        let out = source
             .volume_send(request, &mut NoSigning)
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok(out
+            .events
+            .iter()
+            .find_map(|e| e.get(VOLUME_SIZE_EVENT)?.as_u64()))
     }
 
     async fn send(&self, conns: &NodeClients, mv: &VolumeMove) -> Result<u64, String> {
@@ -197,7 +222,7 @@ fn now_rfc3339() -> String {
 type MoveResult = Result<(), Box<dyn Error>>;
 
 /// Runs one planned move (design D2):
-/// 1. check the transfer can run, 2. stop the pod on the source, 3. mark the target as
+/// 1. check the transfer can run and measure the volumes, redoing the estimate, 2. stop the pod on the source, 3. mark the target as
 ///    the PVCs' move target on its own record, so its gateway accepts the import,
 /// 4. copy the volumes, 5. start the pod on the target, 6. switch the PVCs' home node
 ///    on every reachable node, recording the measured rate and the source's stale copy.
@@ -212,29 +237,25 @@ pub(crate) async fn run_move(
     state: &mut ClusterState,
     mut op: ScheduledOperation,
 ) -> ScheduledOperation {
-    let Some(mv) = op.volume_move.clone() else {
+    let Some(mut mv) = op.volume_move.clone() else {
         op.error = Some("internal error: move operation without details".into());
         return op;
     };
-    println!(
-        "{} moving pod {}: {}",
-        op.operation.symbol(),
-        op.resource.name(),
-        mv.describe()
-    );
+    let (source, target) = (mv.source.clone(), mv.target.clone());
     let fail = |op: &mut ScheduledOperation, e: String| {
         let e = format!(
             "move of pod {} from {} to {} failed: {}",
             op.resource.name(),
-            mv.source,
-            mv.target,
+            source,
+            target,
             e
         );
         println!("{} {}", crate::util::CROSS_EMOJI, e);
         op.error = Some(e);
     };
 
-    if let Err(e) = transfer.check(conns, &mv).await {
+    let checked = transfer.check(conns, &mv).await;
+    if let Err(e) = &checked {
         // nothing was stopped; a pod that wasn't running is started on the source
         if mv.stop.is_none()
             && let Err(r) = start_on(conns, admin, state, &op.resource, &mv.source).await
@@ -248,6 +269,17 @@ pub(crate) async fn run_move(
         fail(&mut op, format!("{}; the pod stays on {}", e, mv.source));
         return op;
     }
+    // the plan assumed the requested size; the source measured what is really there
+    if let Ok(Some(size)) = &checked {
+        mv.set_measured(*size);
+        op.volume_move = Some(mv.clone());
+    }
+    println!(
+        "{} moving pod {}: {}",
+        op.operation.symbol(),
+        op.resource.name(),
+        mv.describe()
+    );
 
     let started = Instant::now();
     match copy_and_start(transfer, conns, admin, state, &op, &mv).await {
@@ -545,7 +577,8 @@ mod tests {
             source: "slop".into(),
             target: "slim".into(),
             size: 1 << 30,
-            size_known: true,
+            size_source: SizeSource::Requested,
+            rate: (1 << 30) / 60,
             estimate_secs: 60,
             compression: Compression::Zstd,
             stop: None,
@@ -587,6 +620,7 @@ mod tests {
             error: None,
             probe: None,
             hang: false,
+            size: None,
         });
         let target = MockNodeClient::new("slim").with_deploy_endpoint(endpoint(Some(&path)));
         let conns = conns(source.clone(), target);
@@ -643,12 +677,16 @@ mod tests {
         let crate::move_signer::DeployKeySource::File(path) = key_file(&dir, &key) else {
             unreachable!()
         };
-        let source = MockNodeClient::new("slop");
+        let source = MockNodeClient::new("slop").with_volume_send(VolumeSendScript {
+            size: Some(12 << 20),
+            ..Default::default()
+        });
         let target = MockNodeClient::new("slim").with_deploy_endpoint(endpoint(Some(&path)));
-        NodeTransfer
+        let size = NodeTransfer
             .check(&conns(source.clone(), target.clone()), &a_move())
             .await
             .unwrap();
+        assert_eq!(size, Some(12 << 20));
         let Request::VolumeSend {
             check_only, keys, ..
         } = sent_request(&source)
@@ -723,6 +761,26 @@ mod tests {
             .unwrap_err();
         assert!(e.contains("the deploy key for node slim"), "{e}");
         assert!(source.calls().is_empty());
+    }
+
+    #[test]
+    fn a_measured_size_redoes_the_estimate() {
+        let planned = a_move();
+        assert!(
+            planned
+                .describe()
+                .contains("(1.0 GiB) from slop to slim, about 1m00s")
+        );
+        let mut mv = planned;
+        mv.set_measured(3 << 20);
+        assert_eq!((mv.size, mv.size_source), (3 << 20, SizeSource::Measured));
+        assert_eq!(mv.estimate_secs, 1);
+        assert!(
+            mv.describe()
+                .contains("(3.0 MiB used) from slop to slim, about 1s"),
+            "{}",
+            mv.describe()
+        );
     }
 
     #[test]
