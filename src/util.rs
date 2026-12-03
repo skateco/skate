@@ -1,6 +1,7 @@
 pub(crate) mod linux;
 
 use crate::admission::{Policy, UsernsMode, admit_resource};
+use crate::controllers::configmap::ConfigMapFiles;
 use crate::exec::ShellExec;
 use crate::storage::{
     CLAIM_LABEL, PINNED_REGION_USER, UID_BASE_LABEL, parse_volume_name, pinned_region_from_subid,
@@ -13,6 +14,7 @@ use deunicode::deunicode_char;
 use fs2::FileExt;
 use itertools::Itertools;
 use k8s_openapi::Metadata;
+use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use log::info;
 use once_cell::sync::Lazy;
@@ -360,13 +362,20 @@ fn write_manifest_to_file(manifest: &str) -> Result<String, Box<dyn Error>> {
 /// A pod mounting PVC volumes gets them created first, labelled with their PVC and UID
 /// base, and runs in its PVC's pinned UID block unless it needs host identity
 /// (openspec add-local-storage-class D1).
+///
+/// `configmaps` are the ConfigMaps the pod references, already resolved from its own
+/// namespace; each is handed to podman with `--configmap` (openspec add-configmap D2).
 pub fn apply_play(
     execer: &Box<dyn ShellExec>,
     policy: &Policy,
     object: &SupportedResources,
+    configmaps: &[ConfigMap],
 ) -> Result<(), Box<dyn Error>> {
-    apply_play_with_subuid(execer.as_ref(), policy, object, SUBUID_PATH)
+    apply_play_with_subuid(execer.as_ref(), policy, object, SUBUID_PATH, configmaps)
 }
+
+/// Where the ConfigMap files for a play are written, like the played manifest.
+const CONFIGMAP_FILES_BASE: &str = "/tmp";
 
 const SUBUID_PATH: &str = "/etc/subuid";
 
@@ -446,6 +455,7 @@ pub(crate) fn apply_play_with_subuid(
     policy: &Policy,
     object: &SupportedResources,
     subuid_path: &str,
+    configmaps: &[ConfigMap],
 ) -> Result<(), Box<dyn Error>> {
     let userns = admit_resource(policy, object)?;
 
@@ -480,6 +490,9 @@ pub(crate) fn apply_play_with_subuid(
     }
 
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
+    // removed when dropped, after the play, whether it succeeded or not
+    let configmap_files = ConfigMapFiles::write(Path::new(CONFIGMAP_FILES_BASE), configmaps)?;
+    let configmap_args = configmap_files.args();
 
     let mut args = vec!["play", "kube", &file_path, "--start"];
     if let Some(userns) = userns_arg.as_deref() {
@@ -488,6 +501,7 @@ pub(crate) fn apply_play_with_subuid(
     if !object.host_network() {
         args.push("--network=skate")
     }
+    args.extend(configmap_args.iter().map(String::as_str));
 
     let (program, args) = play_command(&args, execer.under_systemd());
     let result = execer.exec(program, &args, None)?;
@@ -775,7 +789,7 @@ spec:
         fn play(policy: &Policy, object: &SupportedResources) -> Vec<String> {
             let exec = RecordingExec::default();
             let execer: Box<dyn ShellExec> = Box::new(exec.clone());
-            apply_play(&execer, policy, object).unwrap();
+            apply_play(&execer, policy, object, &[]).unwrap();
             let calls = exec.podman_calls();
             assert_eq!(calls.len(), 1, "{:?}", calls);
             calls[0]
@@ -838,6 +852,7 @@ spec:
                 &execer,
                 &Policy::defaults_only(POLICY),
                 &pod("  hostNetwork: true"),
+                &[],
             );
             assert!(r.is_err());
             assert!(exec.podman_calls().is_empty());
@@ -872,7 +887,7 @@ spec:
             let path = dir.path().join("subuid");
             std::fs::write(&path, subuid).unwrap();
             let execer: Box<dyn ShellExec> = Box::new(exec.clone());
-            apply_play_with_subuid(execer.as_ref(), policy, object, path.to_str().unwrap())
+            apply_play_with_subuid(execer.as_ref(), policy, object, path.to_str().unwrap(), &[])
                 .map_err(|e| e.to_string())?;
             Ok(exec
                 .podman_calls()

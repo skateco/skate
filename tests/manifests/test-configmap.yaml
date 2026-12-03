@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: test-configmap
+data:
+  GREETING: hello-%VERSION%
+  app.conf: |
+    file=%VERSION%
+---
+# listed after the ConfigMap's user on purpose: apply must still create the ConfigMap first
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reader
+  namespace: test-configmap
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: reader
+  template:
+    metadata:
+      labels:
+        app: reader
+    spec:
+      containers:
+      - name: reader
+        image: busybox
+        command: ["sh", "-c", "echo env=$GREETING; cat /etc/app/app.conf; sleep 3600"]
+        envFrom:
+        - configMapRef:
+            name: app-config
+        volumeMounts:
+        - name: conf
+          mountPath: /etc/app
+      volumes:
+      - name: conf
+        configMap:
+          name: app-config

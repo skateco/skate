@@ -5,7 +5,7 @@ use crate::supported_resources::SupportedResources;
 use crate::util::apply_play;
 use crate::util::{SkateLabels, get_skate_label_value};
 use anyhow::anyhow;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use sqlx::SqlitePool;
 use std::error::Error;
 
@@ -78,8 +78,20 @@ impl PodController {
         PodController { execer }
     }
 
-    pub fn apply(&self, pod: &Pod, policy: &Policy) -> Result<(), Box<dyn Error>> {
-        apply_play(&self.execer, policy, &SupportedResources::Pod(pod.clone()))
+    /// Plays the pod, handing podman the `configmaps` it references (resolved from its
+    /// namespace by the caller).
+    pub fn apply(
+        &self,
+        pod: &Pod,
+        policy: &Policy,
+        configmaps: &[ConfigMap],
+    ) -> Result<(), Box<dyn Error>> {
+        apply_play(
+            &self.execer,
+            policy,
+            &SupportedResources::Pod(pod.clone()),
+            configmaps,
+        )
     }
 
     pub fn delete(&self, pod: &Pod, grace_period: Option<usize>) -> Result<(), Box<dyn Error>> {

@@ -263,4 +263,55 @@ mod tests {
         assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
         assert!(calls[0].1.starts_with("Include"), "{calls:?}");
     }
+
+    #[tokio::test]
+    async fn reschedule_reapplies_configmaps_to_nodes_missing_them() {
+        let mut holder = crate::test_helpers::objects::node_state("node-1");
+        holder
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![crate::test_helpers::objects::stored_record(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web}\ndata: {A: b}\n",
+            |_| {},
+        )];
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![holder, crate::test_helpers::objects::node_state("node-2")],
+        };
+        let node1 = MockNodeClient::new("node-1");
+        let node2 = MockNodeClient::new("node-2");
+        let conns = NodeClients {
+            clients: vec![Box::new(node1.clone()), Box::new(node2.clone())],
+        };
+        let cluster = Cluster {
+            deps: TestDeps {
+                client: node1.clone(),
+            },
+        };
+        cluster
+            .propagate_existing_resources(
+                &conns,
+                None,
+                &state,
+                false,
+                Arc::new(AdminSession::with_password(None)),
+            )
+            .await
+            .unwrap();
+        let applied = |c: &MockNodeClient| {
+            c.calls()
+                .into_iter()
+                .filter(|(op, m)| op == "apply_resource" && m.contains("kind: ConfigMap"))
+                .count()
+        };
+        // node-1 already holds it unchanged; node-2 gets it
+        assert_eq!(applied(&node1), 0);
+        assert_eq!(applied(&node2), 1);
+    }
 }

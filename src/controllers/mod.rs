@@ -1,4 +1,5 @@
 pub(crate) mod clusterissuer;
+pub(crate) mod configmap;
 pub(crate) mod cronjob;
 pub(crate) mod daemonset;
 pub(crate) mod deployment;

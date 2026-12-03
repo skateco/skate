@@ -201,6 +201,7 @@ fn resource_metadata(r: &SupportedResources) -> &ObjectMeta {
         SupportedResources::Ingress(r) => &r.metadata,
         SupportedResources::CronJob(r) => &r.metadata,
         SupportedResources::Secret(r) => &r.metadata,
+        SupportedResources::ConfigMap(r) => &r.metadata,
         SupportedResources::Service(r) => &r.metadata,
         SupportedResources::ClusterIssuer(r) => &r.metadata,
         SupportedResources::Namespace(r) => &r.metadata,

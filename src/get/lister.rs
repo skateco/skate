@@ -110,6 +110,7 @@ pub(crate) fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, s
         SupportedResources::Ingress(x) => serde_yaml::to_value(x),
         SupportedResources::CronJob(x) => serde_yaml::to_value(x),
         SupportedResources::Secret(x) => serde_yaml::to_value(x),
+        SupportedResources::ConfigMap(x) => serde_yaml::to_value(x),
         SupportedResources::Service(x) => serde_yaml::to_value(x),
         SupportedResources::ClusterIssuer(x) => serde_yaml::to_value(x),
         SupportedResources::Namespace(x) => serde_yaml::to_value(x),

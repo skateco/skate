@@ -5,6 +5,7 @@ use crate::refresh;
 use crate::refresh::Refresh;
 use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::{ClusterState, NodeState};
 use crate::storage::{
     describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
@@ -12,7 +13,7 @@ use crate::storage::{
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use k8s_openapi::api::core::v1::Node as K8sNode;
-use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim};
 
 #[derive(Debug, Clone, Args)]
 pub struct DescribeArgs {
@@ -39,6 +40,8 @@ pub enum DescribeCommands {
     Node(DescribeObjectArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(DescribeObjectArgs),
+    #[command(aliases(["configmaps", "cm"]))]
+    Configmap(DescribeObjectArgs),
 }
 
 pub trait Describer<T> {
@@ -120,6 +123,44 @@ fn describe_pvc(item: &PvcDescription) -> String {
     out
 }
 
+struct ConfigMapDescriber {}
+
+impl Describer<ConfigMap> for ConfigMapDescriber {
+    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<ConfigMap> {
+        let ns = filters.namespace.clone().unwrap_or("default".to_string());
+        state
+            .catalogue(
+                None,
+                &[ResourceType::ConfigMap],
+                Some(&ns),
+                Some(&filters.id),
+            )
+            .first()
+            .and_then(|i| i.object.manifest.clone())
+            .and_then(|m| serde_yaml::from_value(m).ok())
+    }
+
+    fn print(&self, item: ConfigMap) {
+        print!("{}", describe_configmap(&item));
+    }
+}
+
+fn describe_configmap(cm: &ConfigMap) -> String {
+    let mut out = format!(
+        "Name:        {}\nNamespace:   {}\nData\n====\n",
+        cm.metadata.name.clone().unwrap_or_default(),
+        cm.metadata.namespace.clone().unwrap_or_default(),
+    );
+    for (key, value) in cm.data.iter().flatten() {
+        out.push_str(&format!(
+            "{}:\n----\n{}\n",
+            key,
+            value.trim_end_matches('\n')
+        ));
+    }
+    out
+}
+
 pub trait DescribeDeps: With<dyn SshManager> {}
 
 pub struct Describe<D: DescribeDeps> {
@@ -135,6 +176,10 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
             DescribeCommands::Node(n_args) => self.describe_node(global_args, n_args).await,
             DescribeCommands::Pvc(p_args) => {
                 self.describe_object(global_args, p_args, &PvcDescriber {})
+                    .await
+            }
+            DescribeCommands::Configmap(c_args) => {
+                self.describe_object(global_args, c_args, &ConfigMapDescriber {})
                     .await
             }
         }
@@ -184,6 +229,48 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configmap_description_shows_each_key() {
+        let cm: ConfigMap = serde_yaml::from_str(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: conf, namespace: web}\ndata: {A: one, b.conf: \"x=1\\n\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            describe_configmap(&cm),
+            "Name:        conf\nNamespace:   web\nData\n====\nA:\n----\none\nb.conf:\n----\nx=1\n"
+        );
+    }
+
+    #[test]
+    fn configmap_commands_parse() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            describe: DescribeCommands,
+        }
+        let cli = Cli::try_parse_from(["skate", "cm", "conf", "-n", "web"]).unwrap();
+        let DescribeCommands::Configmap(args) = cli.describe else {
+            panic!("expected configmap")
+        };
+        assert_eq!(
+            (args.id.as_str(), args.namespace.as_deref()),
+            ("conf", Some("web"))
+        );
+
+        #[derive(Parser)]
+        struct DeleteCli {
+            #[command(subcommand)]
+            delete: crate::delete::DeleteCommands,
+        }
+        assert!(matches!(
+            DeleteCli::try_parse_from(["skate", "configmap", "conf", "-n", "web"])
+                .unwrap()
+                .delete,
+            crate::delete::DeleteCommands::Configmap(_)
+        ));
+    }
 
     #[test]
     fn pvc_description_shows_its_fields_and_pods() {

@@ -1,4 +1,5 @@
 use crate::admission::{Policy, admit_pod, admit_resource, cronjob_pod};
+use crate::controllers::configmap::{ConfigMapFiles, resolve_configmaps};
 use crate::cron::cron_to_systemd;
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
@@ -14,6 +15,10 @@ use sqlx::SqlitePool;
 use std::error::Error;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
+
+/// Where a run's ConfigMap files are written (openspec add-configmap D2).
+const CONFIGMAP_FILES_BASE: &str = "/tmp";
 
 pub struct CronjobController {
     // TODO - get the pod spec from the db
@@ -174,25 +179,29 @@ impl CronjobController {
         }
         let userns = admit_pod(policy, ns, &pod).map_err(|e| anyhow!(e))?;
 
+        let configmaps = resolve_configmaps(&self.db, pod.spec.as_ref(), ns).await?;
+        // removed when dropped, after the play
+        let configmap_files = ConfigMapFiles::write(Path::new(CONFIGMAP_FILES_BASE), &configmaps)?;
+        let configmap_args = configmap_files.args();
+
         let pod_string = serde_yaml::to_string(&pod)
             .map_err(|e| anyhow!(e).context("failed to serialize manifest to string"))?;
 
         // pod spec should be in VAR_PATH/cronjob/foo.bar/pod.yaml
 
-        let args = &[
+        let mut args = vec![
             "kube",
             "play",
             "--replace",
             userns.podman_arg(),
             "--network",
             "skate",
-            "-",
         ];
-        let args = if wait {
-            [args.to_vec(), vec!["-w"]].concat()
-        } else {
-            args.to_vec()
-        };
+        args.extend(configmap_args.iter().map(String::as_str));
+        args.push("-");
+        if wait {
+            args.push("-w");
+        }
 
         self.execer.exec_stdout("podman", &args, Some(pod_string))?;
         Ok(())
@@ -297,6 +306,15 @@ mod tests {
     /// Stores cronjob `backup` in namespace `web` with `spec` (YAML) appended to its pod
     /// spec, runs it and returns the podman call.
     async fn run_job(policy: &Policy, spec: &str) -> Result<String, SkateError> {
+        run_job_with(policy, spec, &[]).await
+    }
+
+    /// `run_job` on a node that also holds `configmaps`.
+    async fn run_job_with(
+        policy: &Policy,
+        spec: &str,
+        configmaps: &[&str],
+    ) -> Result<String, SkateError> {
         let cronjob: CronJob = serde_yaml::from_str(&format!(
             r#"
 apiVersion: batch/v1
@@ -331,6 +349,18 @@ spec:
         )
         .await
         .unwrap();
+        for yaml in configmaps {
+            let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+            let SupportedResources::ConfigMap(cm) =
+                SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+            else {
+                unreachable!()
+            };
+            crate::controllers::configmap::ConfigMapController::new(db.clone())
+                .apply(&cm)
+                .await
+                .unwrap();
+        }
 
         let exec = RecordingExec::default();
         let controller = CronjobController::new(db, Box::new(exec.clone()));
@@ -346,6 +376,43 @@ spec:
         assert_eq!(
             call,
             "podman kube play --replace --userns=auto --network skate - -w"
+        );
+    }
+
+    const ENV_FROM_CONFIG: &str =
+        "            envFrom:\n            - configMapRef: {name: config}";
+
+    #[tokio::test]
+    async fn cronjob_run_plays_with_its_configmaps() {
+        let call = run_job_with(
+            &Policy::defaults_only(POLICY),
+            ENV_FROM_CONFIG,
+            &["apiVersion: v1\nkind: ConfigMap\nmetadata: {name: config, namespace: web}\ndata: {A: b}\n"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            call.starts_with("podman kube play --replace --userns=auto --network skate --configmap /tmp/skate-cm-"),
+            "{}",
+            call
+        );
+        assert!(call.ends_with(".yaml - -w"), "{}", call);
+    }
+
+    #[tokio::test]
+    async fn cronjob_run_fails_on_a_missing_configmap() {
+        // only another namespace has it
+        let err = run_job_with(
+            &Policy::defaults_only(POLICY),
+            ENV_FROM_CONFIG,
+            &["apiVersion: v1\nkind: ConfigMap\nmetadata: {name: config, namespace: other}\n"],
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("\"config\" not found in namespace \"web\""),
+            "{err}"
         );
     }
 

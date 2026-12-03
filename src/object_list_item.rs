@@ -151,6 +151,7 @@ impl TryFrom<&SupportedResources> for ObjectListItem {
             SupportedResources::Ingress(i) => &i.metadata,
             SupportedResources::CronJob(c) => &c.metadata,
             SupportedResources::Secret(s) => &s.metadata,
+            SupportedResources::ConfigMap(c) => &c.metadata,
             SupportedResources::Service(s) => &s.metadata,
             SupportedResources::ClusterIssuer(i) => &i.metadata,
             SupportedResources::Namespace(ns) => &ns.metadata,

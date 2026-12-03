@@ -5,6 +5,7 @@
 use crate::admin_session::AdminSession;
 use crate::config::Config;
 use crate::errors::SkateError;
+use crate::get::configmap::ConfigMapListItem;
 use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetLister;
 use crate::get::deployment::DeploymentLister;
@@ -133,6 +134,7 @@ fn apply_rank(t: &ResourceType) -> u8 {
             SupportedResources::PersistentVolumeClaim(Default::default())
         }
         ResourceType::Secret => SupportedResources::Secret(Default::default()),
+        ResourceType::ConfigMap => SupportedResources::ConfigMap(Default::default()),
         ResourceType::ClusterIssuer => SupportedResources::ClusterIssuer(Default::default()),
         ResourceType::Service => SupportedResources::Service(Default::default()),
         ResourceType::Deployment => SupportedResources::Deployment(Default::default()),
@@ -192,6 +194,12 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             "secrets",
             ResourceType::Secret,
             ResourceLister::<SecretListItem>::new().list(ResourceType::Secret, args, state),
+            args.neat,
+        ),
+        Section::new(
+            "configmaps",
+            ResourceType::ConfigMap,
+            ResourceLister::<ConfigMapListItem>::new().list(ResourceType::ConfigMap, args, state),
             args.neat,
         ),
         Section::new(
@@ -410,6 +418,10 @@ mod tests {
                 |_| {},
             ),
             stored_record(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web}\ndata: {LOG_LEVEL: debug, app.conf: \"a=1\\n\"}\n",
+                |_| {},
+            ),
+            stored_record(
                 "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  storageClassName: fast\n  resources: {requests: {storage: 1Gi}}\n",
                 pvc_state,
             ),
@@ -482,6 +494,7 @@ mod tests {
                 "storageclasses",
                 "persistentvolumeclaims",
                 "secrets",
+                "configmaps",
                 "clusterissuers",
                 "services",
                 "deployments",
@@ -501,6 +514,7 @@ mod tests {
         assert_eq!(names("persistentvolumeclaims"), ["db-data"]);
         // sorted by namespace, then name
         assert_eq!(names("secrets"), ["app-env", "db"]);
+        assert_eq!(names("configmaps"), ["app-config"]);
 
         // a namespace leaves out the kinds recorded under `skate`
         let web = collect_sections(&state(), &args(Some("web")));
@@ -523,7 +537,7 @@ mod tests {
         assert!(!yaml.contains("kind: List"), "{yaml}");
         assert!(!yaml.contains("skate.io/"), "{yaml}");
         let docs: Vec<&str> = yaml.split("---\n").collect();
-        assert_eq!(docs.len(), 10, "{yaml}");
+        assert_eq!(docs.len(), 11, "{yaml}");
         let secret = docs
             .iter()
             .rposition(|d| d.contains("kind: Secret"))
@@ -537,7 +551,7 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(&render(&sections, Some(OutputFormat::Json), None)).unwrap();
         assert_eq!(json["kind"], "List");
-        assert_eq!(json["items"].as_array().unwrap().len(), 10);
+        assert_eq!(json["items"].as_array().unwrap().len(), 11);
         assert_eq!(json["items"][0]["kind"], "StorageClass");
 
         assert_eq!(
@@ -588,7 +602,7 @@ mod tests {
         std::fs::write(&file, &yaml).unwrap();
 
         let reapplied = read_manifests(vec![file.to_string_lossy().to_string()]).unwrap();
-        assert_eq!(reapplied.len(), 10, "{yaml}");
+        assert_eq!(reapplied.len(), 11, "{yaml}");
         let stored = records();
         for r in reapplied {
             let mut fixed = r.fixup().unwrap();

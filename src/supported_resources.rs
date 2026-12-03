@@ -9,7 +9,7 @@ use k8s_openapi::Resource;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::{
-    Namespace, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Secret, Service,
+    ConfigMap, Namespace, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Secret, Service,
 };
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
@@ -37,6 +37,8 @@ pub enum SupportedResources {
     CronJob(CronJob),
     #[strum(serialize = "Secret")]
     Secret(Secret),
+    #[strum(serialize = "ConfigMap")]
+    ConfigMap(ConfigMap),
     #[strum(serialize = "Service")]
     Service(Service),
     #[strum(serialize = "ClusterIssuer")]
@@ -58,6 +60,7 @@ impl Into<ResourceType> for &SupportedResources {
             SupportedResources::Ingress(_) => ResourceType::Ingress,
             SupportedResources::CronJob(_) => ResourceType::CronJob,
             SupportedResources::Secret(_) => ResourceType::Secret,
+            SupportedResources::ConfigMap(_) => ResourceType::ConfigMap,
             SupportedResources::Service(_) => ResourceType::Service,
             SupportedResources::ClusterIssuer(_) => ResourceType::ClusterIssuer,
             SupportedResources::Namespace(_) => ResourceType::Namespace,
@@ -107,6 +110,9 @@ impl TryFrom<&Value> for SupportedResources {
                 } else if api_version == Secret::API_VERSION && kind == Secret::KIND {
                     let secret: Secret = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::Secret(secret))
+                } else if api_version == ConfigMap::API_VERSION && kind == ConfigMap::KIND {
+                    let configmap: ConfigMap = serde::Deserialize::deserialize(value)?;
+                    Ok(SupportedResources::ConfigMap(configmap))
                 } else if api_version == Service::API_VERSION && kind == Service::KIND {
                     let service: Service = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::Service(service))
@@ -143,6 +149,7 @@ impl SupportedResources {
             SupportedResources::Ingress(r) => metadata_name(r),
             SupportedResources::CronJob(r) => metadata_name(r),
             SupportedResources::Secret(s) => metadata_name(s),
+            SupportedResources::ConfigMap(c) => metadata_name(c),
             SupportedResources::Service(s) => metadata_name(s),
             SupportedResources::ClusterIssuer(c) => metadata_name(c),
             SupportedResources::Namespace(n) => metadata_name(n),
@@ -207,6 +214,7 @@ impl SupportedResources {
                 .host_network
                 .unwrap_or_default(),
             SupportedResources::Secret(_) => false,
+            SupportedResources::ConfigMap(_) => false,
             SupportedResources::Service(_) => false,
             SupportedResources::ClusterIssuer(_) => false,
             SupportedResources::Namespace(_) => false,
@@ -305,6 +313,17 @@ impl SupportedResources {
                     original_name,
                     s.metadata.namespace.clone().unwrap()
                 ));
+                resource
+            }
+            SupportedResources::ConfigMap(ref mut c) => {
+                if c.metadata.name.clone().unwrap_or_default().is_empty() {
+                    return Err(anyhow!("metadata.name is empty").into());
+                }
+                if c.metadata.namespace.is_none() {
+                    return Err(anyhow!("metadata.namespace is empty").into());
+                }
+                Self::check_configmap_data(c)?;
+                c.metadata = Self::fixup_metadata(c.metadata.clone(), None)?;
                 resource
             }
             SupportedResources::CronJob(ref mut c) => {
@@ -493,6 +512,43 @@ impl SupportedResources {
         Ok(resource)
     }
 
+    /// The most data a ConfigMap may hold, as in Kubernetes.
+    pub const CONFIGMAP_MAX_BYTES: usize = 1024 * 1024;
+
+    /// Rejects what skate can't hand to podman: `binaryData` (design D5) and data over
+    /// [`Self::CONFIGMAP_MAX_BYTES`].
+    fn check_configmap_data(c: &ConfigMap) -> Result<(), Box<dyn Error>> {
+        // before fixup, so no skate labels yet
+        let name = format!(
+            "{}.{}",
+            c.metadata.name.as_deref().unwrap_or_default(),
+            c.metadata.namespace.as_deref().unwrap_or_default()
+        );
+        if c.binary_data.as_ref().is_some_and(|b| !b.is_empty()) {
+            return Err(anyhow!(
+                "ConfigMap {}: binaryData isn't supported, use data instead",
+                name
+            )
+            .into());
+        }
+        let size: usize = c
+            .data
+            .iter()
+            .flatten()
+            .map(|(k, v)| k.len() + v.len())
+            .sum();
+        if size > Self::CONFIGMAP_MAX_BYTES {
+            return Err(anyhow!(
+                "ConfigMap {}: data is {} bytes, more than the {} byte limit",
+                name,
+                size,
+                Self::CONFIGMAP_MAX_BYTES
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     /// Removes the `.<ns>` suffix `fixup` appends, only when the name ends with it, so an
     /// unqualified name (an old record) is left as is.
     fn unqualify(name: &mut String, ns: &str) {
@@ -655,6 +711,9 @@ impl SupportedResources {
             SupportedResources::Service(ref mut s) => {
                 s.metadata = Self::unfixup_metadata(s.metadata.clone());
             }
+            SupportedResources::ConfigMap(ref mut c) => {
+                c.metadata = Self::unfixup_metadata(c.metadata.clone());
+            }
             SupportedResources::Namespace(ref mut n) => {
                 n.metadata = Self::unfixup_metadata(n.metadata.clone());
             }
@@ -674,7 +733,7 @@ impl SupportedResources {
         match self {
             SupportedResources::StorageClass(_) => 0,
             SupportedResources::PersistentVolumeClaim(_) => 1,
-            SupportedResources::Secret(_) => 2,
+            SupportedResources::Secret(_) | SupportedResources::ConfigMap(_) => 2,
             SupportedResources::ClusterIssuer(_) => 3,
             SupportedResources::Service(_) => 4,
             SupportedResources::Pod(_)
@@ -882,6 +941,7 @@ volumes:
             SupportedResources::Ingress(x) => &mut x.metadata,
             SupportedResources::CronJob(x) => &mut x.metadata,
             SupportedResources::Secret(x) => &mut x.metadata,
+            SupportedResources::ConfigMap(x) => &mut x.metadata,
             SupportedResources::Service(x) => &mut x.metadata,
             SupportedResources::ClusterIssuer(x) => &mut x.metadata,
             SupportedResources::Namespace(x) => &mut x.metadata,
@@ -899,6 +959,7 @@ volumes:
             SupportedResources::Ingress(x) => h(x),
             SupportedResources::CronJob(x) => h(x),
             SupportedResources::Secret(x) => h(x),
+            SupportedResources::ConfigMap(x) => h(x),
             SupportedResources::Service(x) => h(x),
             SupportedResources::ClusterIssuer(x) => h(x),
             SupportedResources::Namespace(x) => h(x),
@@ -977,6 +1038,48 @@ volumes:
             panic!("expected a secret")
         };
         assert_eq!(s.metadata.name.as_deref(), Some("db"));
+    }
+
+    #[test]
+    fn configmap_parses_and_round_trips() {
+        let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web, labels: {app: api}}\ndata: {LOG_LEVEL: debug, app.conf: \"a=1\\n\"}\n";
+        assert!(matches!(parsed(yaml), SupportedResources::ConfigMap(_)));
+        assert_round_trips(yaml);
+        // the name stays unqualified: refs resolve per namespace on the node (design D2)
+        let SupportedResources::ConfigMap(c) = fixed_up(yaml) else {
+            panic!("expected a configmap")
+        };
+        assert_eq!(c.metadata.name.as_deref(), Some("app-config"));
+        assert_eq!(
+            SupportedResources::ConfigMap(c).apply_rank(),
+            parsed("apiVersion: v1\nkind: Secret\nmetadata: {name: s, namespace: web}\n")
+                .apply_rank()
+        );
+    }
+
+    #[test]
+    fn configmap_fixup_errors() {
+        let fixup = |yaml: &str| parsed(yaml).fixup().unwrap_err().to_string();
+        assert!(
+            fixup("apiVersion: v1\nkind: ConfigMap\nmetadata: {namespace: web}\n")
+                .contains("metadata.name")
+        );
+        assert!(
+            fixup("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c}\n")
+                .contains("metadata.namespace")
+        );
+        assert!(
+            fixup("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: web}\nbinaryData: {k: aGk=}\n")
+                .contains("binaryData")
+        );
+        let big = "x".repeat(SupportedResources::CONFIGMAP_MAX_BYTES);
+        assert!(
+            fixup(&format!(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: c, namespace: web}}\ndata: {{k: {}}}\n",
+                big
+            ))
+            .contains("byte limit")
+        );
     }
 
     #[test]

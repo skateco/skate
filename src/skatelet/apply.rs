@@ -3,6 +3,7 @@ use clap::{Args, Subcommand};
 use std::io;
 
 use crate::controllers::clusterissuer::ClusterIssuerController;
+use crate::controllers::configmap::{ConfigMapController, resolve_configmaps};
 use crate::controllers::cronjob::CronjobController;
 use crate::controllers::daemonset::DaemonSetController;
 use crate::controllers::deployment::DeploymentController;
@@ -101,13 +102,23 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
             ctrl.apply(daemonset, &policy()?).await?;
         }
         SupportedResources::Pod(pod) => {
+            let policy = policy()?;
+            // admit before looking anything up, so a rejected pod fails on admission
+            crate::admission::admit_resource(&policy, object).map_err(|e| anyhow::anyhow!(e))?;
+            let ns = pod.metadata.namespace.clone().unwrap_or_default();
+            let configmaps = resolve_configmaps(&deps.get_db(), pod.spec.as_ref(), &ns).await?;
             let ctrl = PodController::new(execer(&deps));
-            ctrl.apply(pod, &policy()?)?;
+            ctrl.apply(pod, &policy, &configmaps)?;
             crate::controllers::pod::store_standalone_pod(&deps.get_db(), pod).await?;
         }
         SupportedResources::Secret(secret) => {
             let ctrl = SecretController::new(execer(&deps));
             ctrl.apply(secret, &policy()?)?;
+        }
+        SupportedResources::ConfigMap(configmap) => {
+            ConfigMapController::new(deps.get_db())
+                .apply(configmap)
+                .await?;
         }
         SupportedResources::Ingress(ingress) => {
             let ctrl = IngressController::new(deps.get_db(), execer(&deps));
@@ -273,6 +284,78 @@ spec:
             .await
             .unwrap();
         assert!(stored.is_none());
+    }
+
+    const CONFIGMAP: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web}\ndata: {LOG_LEVEL: debug}\n";
+
+    /// A deployment pod in `web` using ConfigMap `app-config` through envFrom and a volume.
+    const CONFIGMAP_POD: &str = r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dpl-app-1
+  namespace: web
+  labels: {skate.io/deployment: app}
+spec:
+  containers:
+  - name: app
+    image: busybox
+    envFrom:
+    - configMapRef: {name: app-config}
+    volumeMounts:
+    - {name: conf, mountPath: /etc/app}
+  volumes:
+  - name: conf
+    configMap: {name: app-config}
+"#;
+
+    #[tokio::test]
+    async fn configmap_is_stored_without_podman() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        apply_supported_resource(deps.clone(), &resource(CONFIGMAP))
+            .await
+            .unwrap();
+        assert!(deps.exec.calls().is_empty(), "{:?}", deps.exec.calls());
+        assert!(
+            get_resource(&deps.db, &ResourceType::ConfigMap, "app-config", "web")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_plays_with_its_configmaps() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        apply_supported_resource(deps.clone(), &resource(CONFIGMAP))
+            .await
+            .unwrap();
+        apply_supported_resource(deps.clone(), &resource(CONFIGMAP_POD))
+            .await
+            .unwrap();
+        let calls = deps.exec.podman_calls();
+        assert_eq!(calls.len(), 1, "{:?}", calls);
+        // referenced twice, handed over once
+        assert_eq!(
+            calls[0].matches("--configmap /tmp/skate-cm-").count(),
+            1,
+            "{}",
+            calls[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn pod_with_missing_configmap_never_reaches_podman() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        let err = apply_supported_resource(deps.clone(), &resource(CONFIGMAP_POD))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("\"app-config\" not found in namespace \"web\""),
+            "{err}"
+        );
+        assert!(deps.exec.calls().is_empty(), "{:?}", deps.exec.calls());
     }
 
     #[tokio::test]
