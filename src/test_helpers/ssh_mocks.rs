@@ -177,6 +177,8 @@ mod mock_transport {
         pub probe: Option<protocol::ProbeResult>,
         /// Never finishes, after signing, like a send stalled on a dead link.
         pub hang: bool,
+        /// Reported for a `check_only` `VolumeSend` as the volumes' measured size.
+        pub size: Option<u64>,
     }
 
     impl MockNodeClient {
@@ -392,6 +394,19 @@ mod mock_transport {
             if let Some(probe) = script.probe {
                 return Ok(crate::gateway_session::Collected {
                     events: vec![serde_json::json!({ protocol::TRANSFER_PROBE_EVENT: probe })],
+                    ..Default::default()
+                });
+            }
+            if let Request::VolumeSend {
+                check_only: true, ..
+            } = request
+            {
+                return Ok(crate::gateway_session::Collected {
+                    events: script
+                        .size
+                        .map(|s| serde_json::json!({ protocol::VOLUME_SIZE_EVENT: s }))
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 });
             }

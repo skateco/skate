@@ -7,7 +7,7 @@ mod pod_scheduler;
 mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
-mod volume_locality;
+pub(crate) mod volume_locality;
 
 use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::node_client::{NodeClient, NodeClients};
@@ -29,7 +29,7 @@ use crate::util::{
     CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name, pod_template_hash,
     set_template_hash_label,
 };
-use crate::volume_move::{NodeTransfer, VolumeMove, VolumeTransfer, run_move};
+use crate::volume_move::{NodeTransfer, SizeSource, VolumeMove, VolumeTransfer, run_move};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
@@ -1746,7 +1746,12 @@ impl DefaultScheduler {
                 source: home.clone(),
                 target: best.node_name.clone(),
                 size,
-                size_known,
+                size_source: if size_known {
+                    SizeSource::Requested
+                } else {
+                    SizeSource::Assumed
+                },
+                rate: locality.rate_to(&best.node_name),
                 estimate_secs: locality.estimate_to(&best.node_name),
                 compression: params.compression,
                 stop: None,
@@ -4249,6 +4254,8 @@ volumes:
     struct MockTransfer {
         fail_check: Vec<String>,
         fail_send: Vec<String>,
+        /// The size `check` reports the source measured.
+        measured: Option<u64>,
         sent: std::sync::Mutex<Vec<String>>,
     }
 
@@ -4260,11 +4267,11 @@ volumes:
 
     #[async_trait]
     impl VolumeTransfer for MockTransfer {
-        async fn check(&self, _: &NodeClients, mv: &VolumeMove) -> Result<(), String> {
+        async fn check(&self, _: &NodeClients, mv: &VolumeMove) -> Result<Option<u64>, String> {
             if self.fail_check.contains(&mv.claims[0]) {
                 return Err(format!("{} can't reach {}", mv.source, mv.target));
             }
-            Ok(())
+            Ok(self.measured)
         }
         async fn send(&self, _: &NodeClients, mv: &VolumeMove) -> Result<u64, String> {
             if self.fail_send.contains(&mv.claims[0]) {
@@ -4379,6 +4386,34 @@ volumes:
         assert_eq!(
             run.state.locate_pods("db-db-data", "web")[0].1.node_name,
             "slim"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_is_estimated_from_the_size_the_source_measured() {
+        let run = run_moves_with(
+            &["db-data"],
+            mock("slop"),
+            mock("slim"),
+            MockTransfer {
+                measured: Some(4 << 20),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            run.result.failures().is_empty(),
+            "{:?}",
+            run.result.failures()
+        );
+        let mv = moves(&run.result)[0].volume_move.as_ref().unwrap();
+        assert_eq!(mv.size, 4 << 20);
+        assert_eq!(mv.size_source, SizeSource::Measured);
+        assert_eq!(mv.estimate_secs, (4u64 << 20).div_ceil(mv.rate));
+        assert!(
+            mv.describe().contains("(4.0 MiB used)"),
+            "{}",
+            mv.describe()
         );
     }
 

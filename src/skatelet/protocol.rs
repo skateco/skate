@@ -109,6 +109,9 @@ pub struct SendTarget {
 pub const SIGN_REQUEST_EVENT: &str = "sign-request";
 /// Key of the `Event` frame a `VolumeSend` reports the bytes it sent under, as a number.
 pub const VOLUME_SENT_EVENT: &str = "volume-sent";
+/// Key of the `Event` frame a `VolumeSend` with `check_only` reports the volumes' total
+/// size on disk under, in bytes, as a number. Missing if the size couldn't be measured.
+pub const VOLUME_SIZE_EVENT: &str = "volume-size";
 /// Key of the `Event` frame a `TransferProbe` reports under, as [`ProbeResult`].
 pub const TRANSFER_PROBE_EVENT: &str = "transfer-probe";
 /// Most bytes one `TransferProbe` sends.

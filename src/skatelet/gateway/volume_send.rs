@@ -14,7 +14,7 @@ use crate::skatelet::database::resource::{ResourceType, get_resource};
 use crate::skatelet::gateway_io::{FrameSink, Stream};
 use crate::skatelet::protocol::{
     self, Request, Response, SIGN_REQUEST_EVENT, SendTarget, SendVolume, SignReply, SignRequest,
-    VOLUME_SENT_EVENT,
+    VOLUME_SENT_EVENT, VOLUME_SIZE_EVENT,
 };
 use crate::storage::{Compression, parse_volume_name, pvc_home_node};
 use crate::validation::{dns1123_label, dns1123_subdomain};
@@ -148,11 +148,26 @@ impl VolumeSend {
             self.target.node, self.target.host, self.target.port
         );
         if self.check_only {
-            return config
+            config
                 .connector
                 .probe(&self.target)
                 .await
-                .map_err(|e| format!("node {} can't reach {}: {}", node, place, e));
+                .map_err(|e| format!("node {} can't reach {}: {}", node, place, e))?;
+            let volumes: Vec<&str> = self.volumes.iter().map(|v| v.volume.as_str()).collect();
+            match volumes_size(&config.podman, &volumes) {
+                Ok(size) => {
+                    let _ = sink.send(&Response::Event {
+                        data: serde_json::json!({ VOLUME_SIZE_EVENT: size }),
+                    });
+                }
+                Err(e) => {
+                    let _ = sink.output(
+                        Stream::Stderr,
+                        format!("couldn't measure the volumes' size: {}\n", e),
+                    );
+                }
+            }
+            return Ok(());
         }
         for v in &self.volumes {
             podman_volume_exists(&config.podman, &v.volume)?;
@@ -329,6 +344,63 @@ fn podman_volume_exists(podman: &str, volume: &str) -> Result<(), String> {
     } else {
         Err(format!("volume {} doesn't exist on this node", volume))
     }
+}
+
+/// The total size on disk, in bytes, of `volumes`: `du` of each volume's mountpoint
+/// from `podman volume inspect`.
+fn volumes_size(podman: &str, volumes: &[&str]) -> Result<u64, String> {
+    let run = |program: &str, args: &[&str]| -> Result<String, String> {
+        let out = crate::exec::command(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to run {}: {}", program, e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} {} exited with {}: {}",
+                program,
+                args.first().copied().unwrap_or_default(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let inspect_args: Vec<&str> = ["volume", "inspect", "--format", "{{.Mountpoint}}"]
+        .into_iter()
+        .chain(volumes.iter().copied())
+        .collect();
+    let inspected = run(podman, &inspect_args)?;
+    let mountpoints: Vec<&str> = inspected
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if mountpoints.len() != volumes.len() {
+        return Err(format!(
+            "podman reported {} mountpoint(s) for {} volume(s)",
+            mountpoints.len(),
+            volumes.len()
+        ));
+    }
+    let du_args: Vec<&str> = ["-sk", "--"]
+        .into_iter()
+        .chain(mountpoints.iter().copied())
+        .collect();
+    parse_du_kib(&run("du", &du_args)?).map(|kib| kib.saturating_mul(1024))
+}
+
+/// Sums the sizes in `du -sk` output: one `<KiB>\t<path>` line per path.
+pub(super) fn parse_du_kib(out: &str) -> Result<u64, String> {
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            l.split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .ok_or_else(|| format!("unexpected du output: {:?}", l))
+        })
+        .sum()
 }
 
 /// One sign request waiting for the client's answer.
