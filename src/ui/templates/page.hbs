@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false}'>
+<title>skate · {{cluster}}</title>
+<link rel="stylesheet" href="/static/skate.css">
+<script src="/static/htmx.min.js"></script>
+</head>
+<body>
+<header>
+<span class="brand">skate</span>
+<span class="cluster" title="Cluster">{{cluster}}</span>
+</header>
+<main>
+<section>
+<h1>Nodes</h1>
+<div id="nodes" hx-get="/fragments/nodes" hx-trigger="every 5s">
+{{> nodes}}
+</div>
+</section>
+</main>
+</body>
+</html>

@@ -268,27 +268,9 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         args: GetObjectArgs,
         lister: impl Lister<T>,
     ) -> Result<(), SkateError> {
-        let config = Config::load(Some(args.config.skateconfig.clone()))?;
-        let mgr = self.deps.get();
-        let (conns, errors) = mgr
-            .cluster_connect(config.active_cluster(args.config.context.clone())?)
-            .await;
-        if errors.is_some() {
-            eprintln!("{}", errors.unwrap())
-        }
-
-        if conns.is_none() {
+        let Some(state) = self.refreshed_state(&args).await? else {
             return Ok(());
-        }
-
-        let conns = conns.unwrap();
-
-        let state = Refresh::<D>::refreshed_state(
-            &config.current_context.clone().unwrap_or("".to_string()),
-            &conns,
-            &config,
-        )
-        .await?;
+        };
 
         let objects = lister.list(resource_type, &args, &state);
 
@@ -303,23 +285,12 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         args: &GetObjectArgs,
     ) -> Result<Option<crate::state::state::ClusterState>, SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
-        let mgr = self.deps.get();
-        let (conns, errors) = mgr
-            .cluster_connect(config.active_cluster(args.config.context.clone())?)
-            .await;
-        if let Some(errors) = errors {
+        let refreshed =
+            crate::api::refreshed_state(&self.deps, &config, args.config.context.clone()).await?;
+        if let Some(errors) = refreshed.connect_errors {
             eprintln!("{}", errors)
         }
-        let Some(conns) = conns else {
-            return Ok(None);
-        };
-        let state = Refresh::<D>::refreshed_state(
-            &config.current_context.clone().unwrap_or("".to_string()),
-            &conns,
-            &config,
-        )
-        .await?;
-        Ok(Some(state))
+        Ok(refreshed.state)
     }
 
     // TODO - move everything in as a resource and remove this
