@@ -17,10 +17,10 @@
 
 ## 4. TypeScript
 
-- [ ] 4.1 Add `typescript`, `src/ui/ts/` and the `npm run build` script; make `build.rs` compile only when sources are newer than `ui.js`; serve `/static/ui.js`; update the sind and Lima build scripts (D4). Verify that a clean build produces `ui.js`, a second build compiles nothing, and a router test of its content type
+- [x] 4.1 Add `typescript`, `src/ui/ts/` and the `npm run build` script; make `build.rs` compile only when sources are newer than `ui.js`; serve `/static/ui.js`; update the sind and Lima build scripts (D4). Verify that a clean build produces `ui.js`, a second build compiles nothing, and a router test of its content type
 - [ ] 4.2 Write the connection indicator and the log view (D5), with the log view's markup on the pod and workload detail pages. Verify that `tsc` passes with `strict`, with router tests of the markup, and in a browser in 5.2
 
 ## 5. Interval, docs and checks
 
-- [ ] 5.1 Default `--refresh-interval` to 5 (D6) and update the README for detail pages, logs and the interval. Verify with the CLI flag test and by reading the README against the spec
+- [x] 5.1 Default `--refresh-interval` to 5 (D6) and update the README for detail pages, logs and the interval. Verify with the CLI flag test and by reading the README against the spec
 - [ ] 5.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), then check in a browser against the `home` cluster, read-only: detail pages, following, pausing, downloading and leaving a pod's logs, with read-only `ps` on the node showing no `podman logs` left behind, and the indicator when `skate ui` stops. Verify they pass and note what the check found

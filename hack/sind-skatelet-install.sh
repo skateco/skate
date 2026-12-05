@@ -13,8 +13,9 @@ else
   binary=target/$target/debug/skatelet
   if [ ! -f $binary ]; then
     set -x
-    # build.rs runs in the cross container, which has no npm
+    # build.rs runs in the cross container, which has no npm: install and compile here
     [ -d node_modules ] || npm ci --ignore-scripts
+    npm run --silent build
     cross build --bin skatelet --locked --target "$target"
     set +x
   fi

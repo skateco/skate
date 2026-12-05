@@ -40,6 +40,7 @@ const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
 const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
+const UI_JS: &str = include_str!("ui/static/ui.js");
 const SKATE_CSS: &str = include_str!("ui/css/skate.css");
 
 #[derive(Debug, Clone, Args)]
@@ -54,7 +55,7 @@ pub struct UiArgs {
     pub port: u16,
     #[arg(
         long,
-        default_value_t = 15,
+        default_value_t = 5,
         value_parser = clap::value_parser!(u64).range(1..),
         long_help = "Seconds between refreshes of the cluster state. Each refresh connects to every node over SSH."
     )]
@@ -762,6 +763,7 @@ pub(crate) fn router(app: AppState) -> Router {
         .route("/logs/{kind}/{namespace}/{name}", get(logs))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
+        .route("/static/ui.js", get(ui_js))
         .route("/static/skate.css", get(skate_css))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
@@ -862,6 +864,13 @@ async fn sse_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         SSE_JS,
+    )
+}
+
+async fn ui_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        UI_JS,
     )
 }
 
@@ -1344,6 +1353,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pages_load_the_script_and_carry_the_offline_badge() {
+        let body = get_ok(&app(), "/").await;
+        assert!(
+            body.contains(r#"<script src="/static/ui.js" defer></script>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<span class="offline-badge" role="status">"#),
+            "{body}"
+        );
+        assert!(!body.contains("data-logs"), "no logs on a tab: {body}");
+    }
+
+    #[tokio::test]
+    async fn pod_and_workload_pages_have_a_log_view_outside_the_refreshing_part() {
+        for (path, logs) in [
+            ("/view/pod/web/api-1", "/logs/pod/web/api-1"),
+            ("/view/deployment/web/api", "/logs/deployment/web/api"),
+        ] {
+            let body = get_ok(&app(), path).await;
+            let view = body
+                .find(&format!(
+                    r#"<section class="logs" data-logs="{logs}" hidden>"#
+                ))
+                .unwrap_or_else(|| panic!("{path}: {body}"));
+            // after the container that snapshots replace, so a refresh never cuts a stream
+            let tab = body.find(r#"<div id="tab""#).unwrap();
+            let tab_end = tab + body[tab..].find("\n</div>\n").unwrap();
+            assert!(view > tab_end, "{path}: {body}");
+            for control in ["data-tail", "data-pause", "data-download", "data-output"] {
+                assert!(body.contains(control), "{path}: missing {control}");
+            }
+        }
+        for path in ["/view/service/web/api", "/view/pvc/web/db-data"] {
+            assert!(!get_ok(&app(), path).await.contains("data-logs"), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn other_kinds_have_detail_pages() {
         for (path, want) in [
             ("/view/service/web/api", "kind: Service"),
@@ -1792,6 +1840,13 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
         assert!(body.contains("sse-connect"), "the SSE extension");
+        let r = authed(Method::GET, "/static/ui.js")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(body.contains("class LogView"), "the compiled TypeScript");
     }
 
     mod poll {
@@ -1985,10 +2040,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         assert_eq!(c.ui.refresh_interval, 5);
         assert!(c.ui.open);
         let c = Cli::try_parse_from(["ui"]).unwrap();
-        assert_eq!(
-            (c.ui.port, c.ui.refresh_interval, c.ui.open),
-            (0, 15, false)
-        );
+        assert_eq!((c.ui.port, c.ui.refresh_interval, c.ui.open), (0, 5, false));
         assert!(Cli::try_parse_from(["ui", "--refresh-interval", "0"]).is_err());
     }
 }

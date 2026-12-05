@@ -8,11 +8,13 @@
 <link rel="stylesheet" href="/static/skate.css">
 <script src="/static/htmx.min.js"></script>
 <script src="/static/sse.min.js"></script>
+<script src="/static/ui.js" defer></script>
 </head>
 <body hx-boost="true" hx-ext="sse" sse-connect="/events">
 <header>
 <span class="brand">skate</span>
 <span class="cluster" title="Cluster">{{cluster}}</span>
+<span class="offline-badge" role="status">Not live, reconnecting…</span>
 <nav class="tabs">
 {{#each tabs}}<a href="{{href}}"{{#if active}} class="active" aria-current="page"{{/if}}>{{label}}</a>
 {{/each}}</nav>
@@ -32,6 +34,25 @@
 <div id="tab" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot">
 {{{body}}}
 </div>
+{{#if logs_url}}
+<section class="logs" data-logs="{{logs_url}}" hidden>
+<h2>Logs</h2>
+<div class="log-controls">
+<label>Start with
+<select data-tail>
+<option value="100" selected>the last 100 lines</option>
+<option value="1000">the last 1000 lines</option>
+<option value="0">everything</option>
+</select>
+</label>
+<button type="button" data-pause aria-pressed="false">Pause</button>
+<button type="button" data-download>Download</button>
+<span class="log-status" data-status></span>
+</div>
+<div class="log" data-output></div>
+</section>
+<noscript><p class="empty">Logs need JavaScript.</p></noscript>
+{{/if}}
 </main>
 </body>
 </html>

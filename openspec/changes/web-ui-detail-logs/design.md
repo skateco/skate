@@ -83,11 +83,15 @@ replays scripted chunks. For the task to be spawned, `SshManager` becomes `Send`
 - `src/ui/ts/ui.ts` (plus `tsconfig.json`) compiles with `typescript` from npm to
   `src/ui/static/ui.js`, which is gitignored like the other static files. It is served at
   `/static/ui.js` and loaded with `defer`.
-- `tsc` has no native binary, so it runs wherever Node does. That's why it's used rather
-  than esbuild, and a single file needs no bundler.
+- `tsc` from `typescript` 5.9 has no native binary, so it runs wherever Node does.
+  That's why it's used rather than esbuild, or `typescript` 7, which is the native Go
+  compiler with a package per platform. A single file needs no bundler.
 - `build.rs` runs `npm run build` only when a `.ts` file or `tsconfig.json` is newer than
   `ui.js`, or `ui.js` is missing. Unchanged builds then don't rewrite it and loop cargo's
-  change detection. Without npm it uses the `ui.js` that's there, and fails if there's
+  change detection. A TypeScript edit costs one extra rebuild: `tsc` writes `ui.js` during
+  the build, so the next build sees it change once.
+- `build.rs` declares `rerun-if-changed` for `src/` and the manifests. Cargo's default
+  ignores gitignored files, so deleting `src/ui/static/` would otherwise not rebuild it. Without npm it uses the `ui.js` that's there, and fails if there's
   none.
 - The sind cross build script runs `npm run build` on the host. `hack/lima-build` ships
   `src/ui/static/` to its VM along with `node_modules`.
