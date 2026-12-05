@@ -28,12 +28,14 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::sync::watch;
-use views::Tab;
+use views::{Kind, Tab};
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
 const STATUS_TEMPLATE: &str = include_str!("ui/templates/status.hbs");
 const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
+const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
+const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const SKATE_CSS: &str = include_str!("ui/css/skate.css");
@@ -233,12 +235,15 @@ impl AppState {
             ("page", PAGE_TEMPLATE),
             ("nodes", NODES_TEMPLATE),
             ("sections", SECTIONS_TEMPLATE),
+            ("detail", DETAIL_TEMPLATE),
         ] {
             hb.register_template_string(name, template)
                 .unwrap_or_else(|e| panic!("{name} template should parse: {e}"));
         }
         hb.register_partial("status", STATUS_TEMPLATE)
             .expect("status partial should parse");
+        hb.register_partial("section", SECTION_TEMPLATE)
+            .expect("section partial should parse");
         AppState {
             token: Arc::new(token),
             port,
@@ -289,7 +294,82 @@ impl AppState {
 
     /// The full page with `tab` showing, filtered to `filter`'s namespace.
     fn page(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
-        let namespace = filter.namespace().to_string();
+        let namespace = filter.namespace();
+        let fragment_url = format!(
+            "/fragments/{}{}",
+            tab.id(),
+            match namespace {
+                "" => String::new(),
+                ns => format!("?namespace={}", views::query_value(ns)),
+            }
+        );
+        let body = self.fragment(tab, filter)?;
+        self.layout(
+            tab,
+            namespace,
+            String::new(),
+            fragment_url,
+            body,
+            String::new(),
+        )
+    }
+
+    /// The refreshing part of `kind` `name`'s detail page (design D1).
+    fn detail_fragment(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<String, handlebars::RenderError> {
+        let snap = self.snapshot.get();
+        let detail = snap
+            .state
+            .as_deref()
+            .map(|s| views::detail(kind, s, namespace, name));
+        self.templates.render(
+            "detail",
+            &DetailView {
+                status: StatusView::from(&snap),
+                detail,
+            },
+        )
+    }
+
+    /// The detail page of `kind` `name` in `namespace`, under its kind's tab.
+    fn detail_page(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<String, handlebars::RenderError> {
+        let path = views::detail_path(kind, namespace, name);
+        let logs_url = match kind.has_logs() {
+            true => format!("/logs/{path}"),
+            false => String::new(),
+        };
+        self.layout(
+            kind.tab(),
+            namespace,
+            format!("{} {namespace}/{name}", kind.label()),
+            format!("/fragments/view/{path}"),
+            self.detail_fragment(kind, namespace, name)?,
+            logs_url,
+        )
+    }
+
+    /// A page: the header with `tab` current and `namespace` chosen, an optional
+    /// `heading`, and `body` in the container that re-fetches `fragment_url` after each
+    /// refresh.
+    fn layout(
+        &self,
+        tab: Tab,
+        namespace: &str,
+        heading: String,
+        fragment_url: String,
+        body: String,
+        logs_url: String,
+    ) -> Result<String, handlebars::RenderError> {
+        let namespace = namespace.to_string();
         let mut namespaces = self
             .snapshot
             .get()
@@ -322,15 +402,10 @@ impl AppState {
                         name: n,
                     })
                     .collect(),
-                fragment_url: format!(
-                    "/fragments/{}{}",
-                    tab.id(),
-                    match namespace.as_str() {
-                        "" => String::new(),
-                        ns => format!("?namespace={}", views::query_value(ns)),
-                    }
-                ),
-                body: self.fragment(tab, filter)?,
+                heading,
+                fragment_url,
+                body,
+                logs_url,
             },
         )
     }
@@ -373,9 +448,13 @@ struct PageView {
     tab: &'static str,
     tabs: Vec<TabLink>,
     namespaces: Vec<NamespaceOption>,
+    /// A detail page's object, as `namespace/name`; empty on a tab.
+    heading: String,
     fragment_url: String,
     /// The tab's rendered fragment, already escaped by its own template.
     body: String,
+    /// Where a detail page streams its object's logs from; empty without logs.
+    logs_url: String,
 }
 
 #[derive(Serialize)]
@@ -416,6 +495,15 @@ struct NodesView {
     #[serde(flatten)]
     status: StatusView,
     nodes: Vec<NodeRow>,
+}
+
+#[derive(Serialize)]
+struct DetailView {
+    #[serde(flatten)]
+    status: StatusView,
+    /// `None` before the first refresh.
+    #[serde(flatten)]
+    detail: Option<views::Detail>,
 }
 
 #[derive(Serialize)]
@@ -485,6 +573,11 @@ pub(crate) fn router(app: AppState) -> Router {
     Router::new()
         .route("/", get(page))
         .route("/fragments/{tab}", get(fragment))
+        .route("/view/{kind}/{namespace}/{name}", get(detail_page))
+        .route(
+            "/fragments/view/{kind}/{namespace}/{name}",
+            get(detail_fragment),
+        )
         .route("/api/{kind}", get(list_json))
         .route("/events", get(events))
         .route("/static/htmx.min.js", get(htmx_js))
@@ -513,6 +606,26 @@ async fn fragment(
     match Tab::parse(&tab) {
         Some(tab) => html(app.fragment(tab, &params.filter())),
         None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
+    }
+}
+
+async fn detail_page(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+) -> Response {
+    match Kind::parse(&kind) {
+        Some(kind) => html(app.detail_page(kind, &namespace, &name)),
+        None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
+    }
+}
+
+async fn detail_fragment(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+) -> Response {
+    match Kind::parse(&kind) {
+        Some(kind) => html(app.detail_fragment(kind, &namespace, &name)),
+        None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
     }
 }
 
@@ -1014,6 +1127,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
+        let body = get_ok(&app(), "/view/deployment/web/api").await;
+        assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+        assert!(
+            body.contains(
+                r#"<a href="/?tab&#x3D;workloads&amp;namespace&#x3D;web" class="active""#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"hx-get="/fragments/view/deployment/web/api" hx-trigger="sse:snapshot""#
+            ),
+            "{body}"
+        );
+        for want in [
+            "<tr><th>READY</th><td>1/2</td></tr>",
+            "<h2>Pods</h2>",
+            r#"<a href="/view/pod/web/api-1">api-1</a>"#,
+            r#"<a href="/view/pod/web/api-2">api-2</a>"#,
+            "<h2>Manifest</h2>",
+            "kind: Deployment",
+            "name: api",
+        ] {
+            assert!(body.contains(want), "missing {want}: {body}");
+        }
+        // as applied: without what `skate apply` added
+        assert!(!body.contains("skate.io/"), "{body}");
+        // the same part refreshes on its own
+        let fragment = get_ok(&app(), "/fragments/view/deployment/web/api").await;
+        assert!(!fragment.contains("<html"));
+        assert!(fragment.contains("kind: Deployment"), "{fragment}");
+    }
+
+    #[tokio::test]
+    async fn other_kinds_have_detail_pages() {
+        for (path, want) in [
+            ("/view/service/web/api", "kind: Service"),
+            ("/view/ingress/web/api", "example.com"),
+            ("/view/configmap/web/app-config", "LOG_LEVEL: debug"),
+            ("/view/pvc/web/db-data", "No pods mount it."),
+            // no stored source for the fixture's pods, so no original manifest
+            (
+                "/view/pod/web/api-1",
+                "its original manifest is unavailable",
+            ),
+        ] {
+            let body = get_ok(&app(), path).await;
+            assert!(body.contains(want), "{path}: missing {want}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_object_says_so() {
+        let body = get_ok(&app(), "/view/deployment/web/gone").await;
+        assert!(
+            body.contains("Deployment web/gone doesn&#x27;t exist."),
+            "{body}"
+        );
+        assert!(!body.contains("<h2>Manifest</h2>"));
+    }
+
+    #[tokio::test]
+    async fn secrets_and_unknown_kinds_have_no_detail_page() {
+        for path in [
+            "/view/secret/web/db",
+            "/fragments/view/secret/web/db",
+            "/view/nope/web/x",
+        ] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            let (status, _, body) = send(&app(), r).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                !body.contains("hunter2") && !body.contains("password"),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_names_link_to_detail_pages_except_secrets() {
+        let body = get_ok(&app(), "/fragments/workloads").await;
+        assert!(
+            body.contains(r#"<a href="/view/deployment/web/api">api</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a href="/view/pod/web/api-1">api-1</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/networking").await;
+        assert!(
+            body.contains(r#"<a href="/view/service/web/api">api</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a href="/view/ingress/web/api">api</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/storage").await;
+        assert!(
+            body.contains(r#"<a href="/view/pvc/web/db-data">db-data</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/config").await;
+        assert!(
+            body.contains(r#"<a href="/view/configmap/web/app-config">app-config</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains("<td>db</td>"),
+            "secret names aren't links: {body}"
+        );
+        assert!(!body.contains("/view/secret/"), "{body}");
+    }
+
+    #[tokio::test]
     async fn unknown_tabs_and_kinds_are_404() {
         for path in ["/?tab=nope", "/fragments/nope", "/api/nope"] {
             let r = authed(Method::GET, path).body(Body::empty()).unwrap();
@@ -1028,10 +1258,10 @@ mod tests {
         for want in [
             "<h2>Deployments</h2>",
             "<th>READY</th>",
-            "<td>api</td><td>1/2</td>",
+            r#"<a href="/view/deployment/web/api">api</a></td><td>1/2</td>"#,
             "<h2>Pods</h2>",
             "<th>NODE</th>",
-            "<td>api-1</td>",
+            r#"<a href="/view/pod/web/api-1">api-1</a></td>"#,
             "<td>Exited</td>",
             "<td>n1&lt;script&gt;</td>",
             "No DaemonSets.",
@@ -1043,7 +1273,7 @@ mod tests {
         // skate's own pods only with the skate namespace chosen
         assert!(!body.contains("coredns"), "{body}");
         let body = get_ok(&app(), "/fragments/workloads?namespace=skate").await;
-        assert!(body.contains("<td>coredns</td>"), "{body}");
+        assert!(body.contains(r#">coredns</a></td>"#), "{body}");
         assert!(!body.contains("api-1"), "{body}");
     }
 
@@ -1054,11 +1284,11 @@ mod tests {
         assert!(body.contains("<td>example.com</td>"), "{body}");
         let body = get_ok(&app(), "/fragments/storage").await;
         assert!(
-            body.contains("<td>db-data</td><td>skate-local</td>"),
+            body.contains(r#">db-data</a></td><td>skate-local</td>"#),
             "{body}"
         );
         let body = get_ok(&app(), "/fragments/config").await;
-        assert!(body.contains("<td>app-config</td>"), "{body}");
+        assert!(body.contains(r#">app-config</a></td>"#), "{body}");
         assert!(body.contains("<th>KEYS</th>"), "{body}");
         assert!(body.contains("<td>password</td>"), "{body}");
         assert!(!body.contains("hunter2"), "no secret values: {body}");

@@ -28,6 +28,7 @@
 </form>
 </header>
 <main>
+{{#if heading}}<h1>{{heading}}</h1>{{/if}}
 <div id="tab" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot">
 {{{body}}}
 </div>

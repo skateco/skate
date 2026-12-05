@@ -83,3 +83,17 @@ header { flex-wrap: wrap; }
 section + section { margin-top: 28px; }
 h2 { font-size: 16px; margin: 0 0 8px; }
 .empty { color: var(--muted); margin: 0; }
+td a { color: inherit; font-weight: 600; text-decoration: none; border-bottom: 1px dotted var(--muted); }
+td a:hover { border-bottom-style: solid; }
+main > h1 { margin-bottom: 16px; }
+table.fields { width: auto; margin-bottom: 24px; }
+table.fields th { padding-right: 32px; }
+pre.manifest {
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--header);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-x: auto;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}

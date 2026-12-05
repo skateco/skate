@@ -7,8 +7,8 @@
 
 ## 2. Detail pages
 
-- [ ] 2.1 Add `/view/{kind}/{namespace}/{name}` and its fragment, with the object's row, its pods or mounting pods, and its applied manifest; 404 for Secrets and unknown kinds; a "no longer exists" message (D1). Verify with router tests per kind group, for a removed object, and that `/view/secret/...` is 404 with no data
-- [ ] 2.2 Link each list row's name to its detail page, except Secrets (D1). Verify with router tests of the links in each tab
+- [x] 2.1 Add `/view/{kind}/{namespace}/{name}` and its fragment, with the object's row, its pods or mounting pods, and its applied manifest; 404 for Secrets and unknown kinds; a "no longer exists" message (D1). Verify with router tests per kind group, for a removed object, and that `/view/secret/...` is 404 with no data
+- [x] 2.2 Link each list row's name to its detail page, except Secrets (D1). Verify with router tests of the links in each tab
 
 ## 3. Logs
 
