@@ -1,23 +1,15 @@
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
-use crate::scheduler::DefaultScheduler;
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
-use crate::skatelet::system::podman::PodmanPodInfo;
-use crate::state::state::ClusterState;
-use crate::supported_resources::SupportedResources;
-use crate::util::{NamespacedName, SkateLabels};
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use dialoguer::Confirm;
 use itertools::Itertools;
-use serde_yaml::Value;
 use std::error::Error;
 use std::ffi::OsString;
-use std::ops::Deref;
 use std::str::FromStr;
 
 #[derive(Debug, Args)]
@@ -64,143 +56,44 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         }
     }
 
-    fn taint_manifest(mut v: Value) -> Value {
-        v["metadata"]["labels"][SkateLabels::Hash.to_string().as_str()] = Value::from("");
-        v
-    }
-
     pub async fn restart(&self, args: RestartArgs) -> Result<(), SkateError> {
         let (resource_type, name) = args.resource.parse()?;
-
-        match resource_type {
-            ResourceType::Deployment => {}
-            ResourceType::DaemonSet => {}
-            _ => return Err("resource type not supported".to_string().into()),
-        }
+        crate::api::restartable(&resource_type)?;
 
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
-
-        let cluster = config.active_cluster(config.current_context.clone())?;
+        let cluster = config.active_cluster(args.config.context.clone())?;
 
         let mgr = self.deps.get();
         let (conns, _) = mgr.cluster_connect(cluster).await;
-
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
         let state = &mut Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
 
-        let mut catalogue = state.catalogue_mut(None, &[]);
+        let targets =
+            crate::api::restart_targets(state, &resource_type, &args.namespace, name.as_deref())?;
 
-        let resources = catalogue
-            .iter_mut()
-            .filter_map(|item| {
-                if selected(
-                    &*item.object,
-                    &resource_type,
-                    &args.namespace,
-                    name.as_deref(),
-                ) {
-                    let deserialized = SupportedResources::try_from(item.object.deref()).ok();
-                    // invalidate current state hash
-                    item.object.manifest_hash = "".to_string();
-                    // invalidate current state hash
-                    item.object.manifest = item.object.manifest.clone().map(Self::taint_manifest);
-                    deserialized
-                } else {
-                    None
-                }
-            })
-            .collect_vec();
-
-        let names = resources.iter().map(|s| s.name().clone()).collect_vec();
-
-        taint_pods(
-            state,
-            |o| NamespacedName {
-                name: o
-                    .labels
-                    .get(&format!(
-                        "skate.io/{}",
-                        resource_type.to_string().to_ascii_lowercase()
-                    ))
-                    .unwrap_or(&"".to_string())
-                    .clone(),
-                namespace: o
-                    .labels
-                    .get(&SkateLabels::Namespace.to_string())
-                    .unwrap_or(&"".to_string())
-                    .clone(),
-            },
-            names,
-        );
-
-        if resources.is_empty() {
-            return Err("No resources found".to_string().into());
+        println!("{} {} resources found\n", targets.len(), resource_type);
+        for t in &targets {
+            println!("{}", t)
         }
 
-        if !resources.is_empty() {
-            println!("{} {} resources found\n", resources.len(), resource_type);
-            for r in &resources {
-                println!("{}", r.name())
+        if !args.dry_run && !args.yes {
+            let confirmation = Confirm::new()
+                .with_prompt(format!(
+                    "Are you sure you want to redeploy these {} resources?",
+                    targets.len()
+                ))
+                .wait_for_newline(true)
+                .interact()
+                .unwrap();
+
+            if !confirmation {
+                return Ok(());
             }
-
-            if !args.dry_run && !args.yes {
-                let confirmation = Confirm::new()
-                    .with_prompt(format!(
-                        "Are you sure you want to redeploy these {} resources?",
-                        resources.len()
-                    ))
-                    .wait_for_newline(true)
-                    .interact()
-                    .unwrap();
-
-                if !confirmation {
-                    return Ok(());
-                }
-            }
-
-            let scheduler = DefaultScheduler::new();
-
-            crate::apply::schedule_resources(&scheduler, &conns, state, resources, args.dry_run)
-                .await?;
         }
 
-        Ok(())
+        crate::api::restart(&conns, state, &resource_type, &targets, args.dry_run).await
     }
-}
-fn taint_pods(
-    state: &mut ClusterState,
-    name_selector: impl Fn(&PodmanPodInfo) -> NamespacedName,
-    names: Vec<NamespacedName>,
-) {
-    state.nodes.iter_mut().for_each(|n| {
-        if let Some(hi) = n.host_info.as_mut() {
-            if let Some(si) = hi.system_info.as_mut() {
-                if let Some(v) = &mut si.pods {
-                    v.iter_mut()
-                        .filter(|item| names.contains(&name_selector(item)))
-                        .for_each(|item| {
-                            item.labels
-                                .insert(SkateLabels::Hash.to_string(), "".to_string());
-                        });
-                }
-            };
-        }
-    })
-}
-
-/// Whether `restart` targets `object`: the right type, in `namespace`, and named `name`
-/// when one was given.
-fn selected(
-    object: &ObjectListItem,
-    resource_type: &ResourceType,
-    namespace: &str,
-    name: Option<&str>,
-) -> bool {
-    &object.resource_type == resource_type
-        && object.manifest.is_some()
-        && object.name.namespace == namespace
-        && name.is_none_or(|n| object.name.name == n)
 }
 
 #[derive(Clone, Debug)]
@@ -236,8 +129,13 @@ impl ResourceArg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::actions::{selected, taint_pods};
+    use crate::object_list_item::ObjectListItem;
+    use crate::state::state::ClusterState;
     use crate::test_helpers::objects::{WithPod, node_state};
+    use crate::util::{NamespacedName, SkateLabels};
     use k8s_openapi::api::core::v1::Pod;
+    use serde_yaml::Value;
     use std::collections::BTreeMap;
 
     fn ns_name(name: &str, namespace: &str) -> NamespacedName {
@@ -346,7 +244,7 @@ mod tests {
     mod pinned {
         use super::*;
         use crate::node_client::HostInfo;
-        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        use crate::test_helpers::cli_cluster::{Nodes, OTHER, config_args};
         use crate::test_helpers::objects::stored_record;
         use crate::test_helpers::ssh_mocks::MockNodeClient;
         use crate::test_helpers::tempdir::TempDir;
@@ -464,6 +362,32 @@ spec:
             result.unwrap();
             assert!(applied(&nodes).is_empty());
             assert!(pods(&nodes).is_empty());
+        }
+
+        #[tokio::test]
+        async fn restart_honours_context() {
+            let dir = TempDir::new();
+            let mut nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host())]);
+            nodes.other = vec![
+                MockNodeClient::new("o1").with_host_info(host()),
+                MockNodeClient::new("o2"),
+            ];
+            let rollout = Rollout {
+                deps: nodes.clone(),
+            };
+            let mut args = restart_args(&dir, "deployment/web", false);
+            args.config = config_args(&dir, Some(OTHER));
+            rollout.restart(args).await.unwrap();
+            assert_eq!(nodes.connected(), vec![OTHER]);
+            assert!(nodes.current[0].calls().is_empty());
+            assert!(
+                nodes.other[0]
+                    .calls()
+                    .iter()
+                    .any(|(op, m)| op == "apply_resource" && m.starts_with("!Deployment")),
+                "{:?}",
+                nodes.other[0].calls()
+            );
         }
 
         #[tokio::test]

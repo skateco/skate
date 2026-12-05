@@ -1,7 +1,7 @@
 //! Typed views of a cluster, shared by the CLI and `skate ui` (openspec change
 //! `add-web-ui-shell`, design D1). Functions here return data; printing and rendering stay
 //! with their callers.
-mod actions;
+pub(crate) mod actions;
 mod config;
 mod describe;
 mod filter;
@@ -13,7 +13,7 @@ pub(crate) mod pod_source;
 mod storage;
 mod workloads;
 
-pub(crate) use actions::cordon;
+pub(crate) use actions::{cordon, restart, restart_targets, restartable};
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
 pub(crate) use describe::{PvcDescription, describe_configmap, describe_node, describe_pvc};
 pub(crate) use filter::Filter;
