@@ -415,6 +415,10 @@ and each refresh connects to every node over SSH, as `skate get` does.
 It shows each node's status, cordon state, pods, CPU, memory and disk so far. The same data
 is available as JSON at `/api/nodes`.
 
+Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
+npm, and the build copies them into the binary (`npm ci` runs on its own if
+`node_modules` is missing). The built binary doesn't need them.
+
 ## Exporting resources
 
 `skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,

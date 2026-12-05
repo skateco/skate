@@ -5,9 +5,9 @@
 #   hack/lima-build [build] [BIN...]   build BINs (default: skatelet skate)
 #   hack/lima-build stop | delete
 #
-# The checkout's files (tracked and untracked, minus ignored ones) are copied into the
-# VM on every build, so it builds whichever worktree you run it from, uncommitted edits
-# included. Builds from different worktrees share the VM's cargo cache and are
+# The checkout's files (tracked and untracked, minus ignored ones, plus the UI's npm
+# dependencies in node_modules) are copied into the VM on every build, so it builds
+# whichever worktree you run it from, uncommitted edits included. Builds from different worktrees share the VM's cargo cache and are
 # serialised with a lock in the VM.
 set -euo pipefail
 
@@ -61,9 +61,12 @@ checkout_tar() {
     cd "$REPO_ROOT"
     git bundle create "$stage/.lima-build.bundle" HEAD --tags 2>/dev/null
     git ls-files -z --deleted > "$stage/.lima-build.deleted"
+    # the UI's npm dependencies are ignored, and the VM has no npm: install and ship them
+    [ -d node_modules ] || npm ci --ignore-scripts >&2
     {
       git ls-files -z --cached --others --exclude-standard \
         | python3 -c 'import os,sys; sys.stdout.buffer.write(b"".join(p+b"\0" for p in sys.stdin.buffer.read().split(b"\0") if p and os.path.isfile(p)))'
+      find node_modules -type f -print0
     } > "$stage/files"
     export COPYFILE_DISABLE=1
     tar --no-xattrs --null -T "$stage/files" -cf "$stage/checkout.tar"

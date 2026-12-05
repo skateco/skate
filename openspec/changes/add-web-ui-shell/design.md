@@ -47,10 +47,21 @@ deps type doesn't need to be `Send + 'static`.
 
 Fragments are rendered with `handlebars`, which skate already depends on and which
 escapes HTML by default. htmx swaps fragments into the page. The templates, a small
-stylesheet and `htmx.min.js` are compiled into the binary with `include_str!`.
+stylesheet and `htmx.min.js` are compiled into the binary with `include_str!`, so the
+binary still needs nothing at runtime.
 
-Alternative: a single-page app built with Vite. Rejected: it adds a Node toolchain to the
-build and CI, against the decision to keep a single Rust build.
+Frontend dependencies come from npm. `package.json` pins `htmx.org`, and `build.rs`
+copies the files the UI embeds from `node_modules` into `src/ui/static/`, which is
+gitignored. It runs `npm ci` first when `node_modules` is missing, and writes only files
+whose contents changed so a build doesn't mark itself dirty. Building skate therefore
+needs Node.js and npm; CI runners have them, and `devenv` adds `nodejs`. Cross builds run
+`build.rs` in a container without npm, so `hack/sind-skatelet-install.sh` (which uses
+`cross` off x86) and `hack/lima-build` (whose VM has no npm) install `node_modules` on the
+host first. `hack/clusterplz` doesn't yet: its `cross` path needs `npm ci` run by hand.
+Client-side code the UI adds later is written in TypeScript and built by the same step.
+
+Alternative: a single-page app built with Vite. Rejected: pages stay server-rendered, so
+the frontend build stays a copy step plus, later, a TypeScript compile.
 
 ### D4: Local-only, token-gated access
 

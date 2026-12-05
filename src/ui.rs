@@ -25,7 +25,7 @@ use std::time::Duration;
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
 const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
-const SKATE_CSS: &str = include_str!("ui/static/skate.css");
+const SKATE_CSS: &str = include_str!("ui/css/skate.css");
 
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {

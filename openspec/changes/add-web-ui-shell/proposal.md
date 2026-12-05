@@ -40,6 +40,7 @@ local web server to show it.
 - Client: a new `api.rs`, `ui.rs` and `ui/` templates and static files, `get.rs` and
   `get/node.rs` (use the api module), `skate.rs` (the `ui` subcommand).
 - Dependencies: `axum` for the HTTP server (`hyper` and `tower` are already in the tree).
-  htmx 2.0.11 (0BSD) is vendored as a static file, so the UI needs no network or Node
-  toolchain.
+  htmx 2.0.11 (0BSD) comes from npm (`package.json`); `build.rs` copies it into the
+  gitignored `src/ui/static/` and it is embedded in the binary. Building skate now needs
+  Node.js and npm; running it doesn't.
 - No change to the skatelet, the gateway protocol or the nodes.
