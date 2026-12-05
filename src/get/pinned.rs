@@ -299,7 +299,7 @@ fn pvcs() {
 fn secrets() {
     check(
         "secret",
-        printed(resources::<SecretListItem>(ResourceType::Secret)),
+        printed(summaries::<_, SecretListItem>(api::secrets)),
     );
 }
 
@@ -307,6 +307,6 @@ fn secrets() {
 fn configmaps() {
     check(
         "configmap",
-        printed(resources::<ConfigMapListItem>(ResourceType::ConfigMap)),
+        printed(summaries::<_, ConfigMapListItem>(api::configmaps)),
     );
 }

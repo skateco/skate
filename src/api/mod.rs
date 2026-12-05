@@ -1,11 +1,13 @@
 //! Typed views of a cluster, shared by the CLI and `skate ui` (openspec change
 //! `add-web-ui-shell`, design D1). Functions here return data; printing and rendering stay
 //! with their callers.
+mod config;
 mod filter;
 mod network;
 mod nodes;
 mod storage;
 
+pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
 pub(crate) use filter::Filter;
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};

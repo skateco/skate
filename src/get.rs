@@ -207,8 +207,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,
             GetCommands::Configmap(args) => {
-                let lister = ResourceLister::<ConfigMapListItem>::new();
-                self.get_resource_objects(ResourceType::ConfigMap, global_args, args, lister)
+                self.get_summaries::<_, ConfigMapListItem>(args, api::configmaps)
                     .await
             }
             GetCommands::Service(args) => self.get_services(global_args, args).await,
@@ -415,13 +414,12 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_secrets(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetSecretArgs,
     ) -> Result<(), SkateError> {
         if !args.show_values {
-            let lister = ResourceLister::<SecretListItem>::new();
             return self
-                .get_resource_objects(ResourceType::Secret, global_args, args.object, lister)
+                .get_summaries::<_, SecretListItem>(args.object, api::secrets)
                 .await;
         }
         let config = Config::load(Some(args.object.config.skateconfig.clone()))?;

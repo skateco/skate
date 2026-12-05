@@ -1,7 +1,7 @@
+use crate::api::SecretSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
-use k8s_openapi::api::core::v1::Secret;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -21,29 +21,21 @@ pub struct SecretListItem {
     pub manifest: serde_yaml::Value,
 }
 
+impl From<SecretSummary> for SecretListItem {
+    fn from(s: SecretSummary) -> Self {
+        SecretListItem {
+            namespace: s.namespace,
+            name: s.name,
+            data: s.keys.len(),
+            age: age(s.created_at),
+            manifest: s.manifest,
+        }
+    }
+}
+
 impl From<ObjectListItem> for SecretListItem {
     fn from(item: ObjectListItem) -> Self {
-        let data: usize = match item.manifest {
-            Some(ref m) => {
-                let secret = serde_yaml::from_value::<Secret>(m.clone()).unwrap_or_default();
-                match secret.string_data {
-                    Some(data) => data.len(),
-                    None => match secret.data {
-                        Some(data) => data.len(),
-                        None => 0,
-                    },
-                }
-            }
-            None => 0,
-        };
-
-        SecretListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
-            data,
-            age: age(item.created_at),
-            manifest: item.manifest.clone().unwrap_or_default(),
-        }
+        SecretSummary::from(&item).into()
     }
 }
 impl NameFilters for SecretListItem {
