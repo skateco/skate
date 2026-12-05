@@ -123,4 +123,4 @@ body.offline .offline-badge { display: inline; }
   word-break: break-all;
 }
 .log .node { color: var(--muted); margin-right: 12px; user-select: none; }
-.log .stderr { color: var(--warn); }
+/* the gateway sends many pods' ordinary output on stderr, so it isn't singled out */
