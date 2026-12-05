@@ -70,6 +70,6 @@ sends to which node and its error cases. Printed text that can be captured is pi
 
 - [`--context` starts working for three commands, which changes which cluster they act
   on for anyone relying on the bug] → That's the documented meaning of `--context`. The
-  README and the PR call it out.
+  PR calls it out.
 - [`restart` still prints through `schedule_resources`] → In the UI that output goes to
   the terminal running `skate ui`. That's acceptable until the apply change.

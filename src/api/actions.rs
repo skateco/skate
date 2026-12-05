@@ -6,11 +6,14 @@ use crate::errors::SkateError;
 use crate::node_client::NodeClients;
 use crate::object_list_item::ObjectListItem;
 use crate::scheduler::DefaultScheduler;
+use crate::scheduler::pvc_label;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodInfo;
 use crate::state::state::ClusterState;
+use crate::storage::{pvc_home_node, pvc_stale_copies};
 use crate::supported_resources::SupportedResources;
 use crate::util::{NamespacedName, SkateLabels};
+use anyhow::anyhow;
 use itertools::Itertools;
 use serde_yaml::Value;
 use std::ops::Deref;
@@ -182,4 +185,119 @@ pub(crate) async fn run_cronjob(
     conn.create_job(namespace, &format!("cronjob/{name}"), job_name, wait)
         .await?;
     Ok(node)
+}
+
+/// What each connected node said to a delete.
+#[derive(Debug)]
+pub(crate) struct DeleteOutcome {
+    pub nodes: Vec<NodeDeletion>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NodeDeletion {
+    pub node: String,
+    /// The node's output lines, or its error.
+    pub result: Result<Vec<String>, String>,
+}
+
+/// Removes `kind` `namespace/name` on every connected node, one at a time. A PVC goes
+/// through [`delete_pvc`] instead, which checks it isn't in use.
+pub(crate) async fn delete(
+    conns: &NodeClients,
+    kind: &ResourceType,
+    namespace: &str,
+    name: &str,
+) -> Result<DeleteOutcome, SkateError> {
+    if *kind == ResourceType::PersistentVolumeClaim {
+        return Err(anyhow::anyhow!("a PersistentVolumeClaim is deleted with delete_pvc").into());
+    }
+    Ok(remove_everywhere(conns, kind, namespace, name).await)
+}
+
+/// Removes PVC `namespace/name` on every connected node, unless [`check_pvc_deletable`]
+/// refuses it.
+pub(crate) async fn delete_pvc(
+    conns: &NodeClients,
+    state: &ClusterState,
+    namespace: &str,
+    name: &str,
+) -> Result<DeleteOutcome, SkateError> {
+    check_pvc_deletable(state, namespace, name)?;
+    Ok(remove_everywhere(conns, &ResourceType::PersistentVolumeClaim, namespace, name).await)
+}
+
+async fn remove_everywhere(
+    conns: &NodeClients,
+    kind: &ResourceType,
+    namespace: &str,
+    name: &str,
+) -> DeleteOutcome {
+    let mut nodes = vec![];
+    for conn in &conns.clients {
+        let result = match conn.remove_resource(kind.clone(), name, namespace).await {
+            Ok((stdout, _)) if stdout.is_empty() => Ok(vec![]),
+            Ok((stdout, _)) => Ok(stdout.trim().split('\n').map(str::to_string).collect()),
+            Err(e) => Err(e.to_string()),
+        };
+        nodes.push(NodeDeletion {
+            node: conn.node_name(),
+            result,
+        });
+    }
+    DeleteOutcome { nodes }
+}
+
+/// Refuses to delete PVC `namespace/name` while a pod mounts it (naming the pods), or
+/// while its home node, which holds its volumes, is unreachable.
+pub(crate) fn check_pvc_deletable(
+    state: &ClusterState,
+    namespace: &str,
+    name: &str,
+) -> Result<(), SkateError> {
+    let Some(pvc) = DefaultScheduler::pvc_record(state, namespace, name) else {
+        return Err(anyhow!("PersistentVolumeClaim {}/{} not found", namespace, name).into());
+    };
+    let label = pvc_label(name);
+    let users: Vec<String> = state
+        .filter_pods(&|p| p.namespace() == namespace && p.labels.contains_key(&label))
+        .into_iter()
+        .map(|(p, n)| format!("{} on node {}", p.name, n.node_name))
+        .collect();
+    if !users.is_empty() {
+        return Err(anyhow!(
+            "PersistentVolumeClaim {}/{} is mounted by pod {}; delete the pod first",
+            namespace,
+            name,
+            users.join(", ")
+        )
+        .into());
+    }
+    // the home node and every node holding a stale copy keep volumes of the PVC
+    let unreachable = |node: &str| {
+        !state
+            .nodes
+            .iter()
+            .any(|n| n.node_name == node && n.host_info.is_some())
+    };
+    if let Some(node) = pvc_stale_copies(&pvc).into_keys().find(|n| unreachable(n)) {
+        return Err(anyhow!(
+            "PersistentVolumeClaim {}/{} has a stale copy on node {}, which is unreachable; it would be left behind",
+            namespace,
+            name,
+            node
+        )
+        .into());
+    }
+    if let Some(home) = pvc_home_node(&pvc)
+        && unreachable(home)
+    {
+        return Err(anyhow!(
+            "PersistentVolumeClaim {}/{} keeps its volume on node {}, which is unreachable; its volume would be left behind",
+            namespace,
+            name,
+            home
+        )
+        .into());
+    }
+    Ok(())
 }

@@ -1,12 +1,10 @@
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
+use crate::node_client::NodeClients;
 use crate::refresh::{Refresh, RefreshDeps};
-use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
-use crate::state::state::ClusterState;
-use crate::storage::{pvc_home_node, pvc_stale_copies};
 use crate::util::CHECKBOX_EMOJI;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
@@ -137,44 +135,42 @@ impl<D: DeleteDeps> Delete<D> {
         r_type: ResourceType,
         args: DeleteResourceArgs,
     ) -> Result<(), SkateError> {
-        // fetch state for resource type from nodes
+        let conns = self.connect(&args.config).await?;
+        let outcome = crate::api::delete(&conns, &r_type, &args.namespace, &args.name).await?;
+        self.report(&r_type, &args, outcome)
+    }
 
-        let config = Config::load(Some(args.config.skateconfig.clone()))?;
-        let ssh_mgr = self.deps.get();
-        let (conns, errors) = ssh_mgr
-            .cluster_connect(config.active_cluster(args.config.context)?)
+    /// Connects to `--context`'s cluster, printing any node that couldn't be reached.
+    async fn connect(&self, config: &ConfigFileArgs) -> Result<NodeClients, SkateError> {
+        let loaded = Config::load(Some(config.skateconfig.clone()))?;
+        let (conns, errors) = self
+            .deps
+            .get()
+            .cluster_connect(loaded.active_cluster(config.context.clone())?)
             .await;
-        if errors.is_some() {
-            eprintln!("{}", errors.unwrap())
+        if let Some(errors) = errors {
+            eprintln!("{}", errors)
         }
+        conns.ok_or_else(|| anyhow!("failed to create cluster connections").into())
+    }
 
-        let Some(conns) = conns else {
-            return Err(anyhow!("failed to create cluster connections").into());
-        };
-
-        let mut results = vec![];
+    /// Prints each node's output, then fails listing each node's error, or says it's
+    /// deleted.
+    fn report(
+        &self,
+        r_type: &ResourceType,
+        args: &DeleteResourceArgs,
+        outcome: crate::api::DeleteOutcome,
+    ) -> Result<(), SkateError> {
         let mut errors = vec![];
-
-        for conn in conns.clients {
-            match conn
-                .remove_resource(r_type.clone(), &args.name, &args.namespace)
-                .await
-            {
-                Ok(result) => {
-                    if !result.0.is_empty() {
-                        result
-                            .0
-                            .trim()
-                            .split("\n")
-                            .map(|line| format!("{} - {}", conn.node_name(), line))
-                            .for_each(|line| println!("{}", line))
-                    }
-                    results.push(result)
-                }
-                Err(e) => errors.push(e.to_string()),
+        for node in outcome.nodes {
+            match node.result {
+                Ok(lines) => lines
+                    .iter()
+                    .for_each(|line| println!("{} - {}", node.node, line)),
+                Err(e) => errors.push(e),
             }
         }
-
         match errors.is_empty() {
             false => Err(anyhow!("\n{}", errors.join("\n")).into()),
             true => {
@@ -198,9 +194,8 @@ impl<D: DeleteDeps> Delete<D> {
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
-        check_pvc_deletable(&state, &args.namespace, &args.name)?;
-        self.delete_resource(ResourceType::PersistentVolumeClaim, args)
-            .await
+        let outcome = crate::api::delete_pvc(&conns, &state, &args.namespace, &args.name).await?;
+        self.report(&ResourceType::PersistentVolumeClaim, &args, outcome)
     }
 
     /// Removes a stale copy left by a move (openspec `add-movable-storage-class`).
@@ -275,64 +270,11 @@ impl<D: DeleteDeps> Delete<D> {
     }
 }
 
-/// Refuses to delete PVC `namespace/name` while a pod mounts it (naming the pods), or
-/// while its home node, which holds its volumes, is unreachable.
-pub(crate) fn check_pvc_deletable(
-    state: &ClusterState,
-    namespace: &str,
-    name: &str,
-) -> Result<(), SkateError> {
-    let Some(pvc) = DefaultScheduler::pvc_record(state, namespace, name) else {
-        return Err(anyhow!("PersistentVolumeClaim {}/{} not found", namespace, name).into());
-    };
-    let label = pvc_label(name);
-    let users: Vec<String> = state
-        .filter_pods(&|p| p.namespace() == namespace && p.labels.contains_key(&label))
-        .into_iter()
-        .map(|(p, n)| format!("{} on node {}", p.name, n.node_name))
-        .collect();
-    if !users.is_empty() {
-        return Err(anyhow!(
-            "PersistentVolumeClaim {}/{} is mounted by pod {}; delete the pod first",
-            namespace,
-            name,
-            users.join(", ")
-        )
-        .into());
-    }
-    // the home node and every node holding a stale copy keep volumes of the PVC
-    let unreachable = |node: &str| {
-        !state
-            .nodes
-            .iter()
-            .any(|n| n.node_name == node && n.host_info.is_some())
-    };
-    if let Some(node) = pvc_stale_copies(&pvc).into_keys().find(|n| unreachable(n)) {
-        return Err(anyhow!(
-            "PersistentVolumeClaim {}/{} has a stale copy on node {}, which is unreachable; it would be left behind",
-            namespace,
-            name,
-            node
-        )
-        .into());
-    }
-    if let Some(home) = pvc_home_node(&pvc)
-        && unreachable(home)
-    {
-        return Err(anyhow!(
-            "PersistentVolumeClaim {}/{} keeps its volume on node {}, which is unreachable; its volume would be left behind",
-            namespace,
-            name,
-            home
-        )
-        .into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::check_pvc_deletable;
+    use crate::state::state::ClusterState;
     use crate::state::state::NodeStatus;
     use crate::supported_resources::SupportedResources;
     use crate::test_helpers::objects::{WithPod, node_state};
