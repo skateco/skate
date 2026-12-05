@@ -49,6 +49,14 @@ snapshot. The same data SHALL be available as JSON at `/api/nodes`.
 - **WHEN** a refresh fails after an earlier one succeeded
 - **THEN** the page keeps showing the earlier snapshot with its time, and shows the error
 
+#### Scenario: One node fails
+- **WHEN** node `n2` connects but fails to report its system info, and `n1` reports normally
+- **THEN** the refresh succeeds, `n1` shows its current figures, and `n2` shows as Unhealthy with the error and no resource figures
+
+#### Scenario: Node not reached
+- **WHEN** a configured node isn't reached on a refresh
+- **THEN** it is listed without resource figures, rather than with figures from an earlier refresh
+
 ### Requirement: The CLI node list is unchanged
 `skate get node` SHALL print the same table and the same YAML or JSON as before this change.
 

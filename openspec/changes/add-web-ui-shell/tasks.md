@@ -11,6 +11,7 @@
 - [x] 2.2 Add the page shell, the nodes fragment and `/api/nodes`, with handlebars templates, a stylesheet and vendored htmx. Verify with router tests that the fragment escapes node names and that JSON matches the snapshot
 - [x] 2.3 Add the background poller that keeps the last snapshot and the last error. Verify with a test using the mock SSH manager
 - [x] 2.4 Document `skate ui` in the README
+- [x] 2.5 Refresh per node in the UI: a node whose system info fails shows as Unhealthy with the error while the others refresh, and nodes not refreshed lose their cached figures. Verify with a poller test where one of two nodes fails
 
 ## 3. Checks
 

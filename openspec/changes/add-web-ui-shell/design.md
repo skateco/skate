@@ -75,5 +75,9 @@ stay redacted. Nothing in this change asks for the sudo password.
 
 - A slow or unreachable node delays every refresh. The page shows the time of the last
   good snapshot and the last error, so a stale view is visible.
+- One failing node must not blank the view. The UI's refresh (`api::refreshed_state_per_node`)
+  marks a node whose system info fails as Unhealthy with the error, and drops cached host
+  info for any node not refreshed this time so old figures never pass as current. The CLI
+  keeps its strict refresh, where any node failure fails the command.
 - `axum` adds compile time. It reuses `hyper` and `tower`, which are already built for
   `reqwest`.

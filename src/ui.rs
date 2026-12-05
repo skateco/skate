@@ -131,7 +131,7 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
     context: Option<String>,
     snapshot: &SharedSnapshot,
 ) {
-    let result = api::refreshed_state(deps, config, context).await;
+    let result = api::refreshed_state_per_node(deps, config, context).await;
     let mut snap = snapshot.write().expect("snapshot lock poisoned");
     match result {
         Ok(api::Refreshed {
@@ -727,9 +727,11 @@ mod tests {
         use crate::test_helpers::ssh_mocks::MockNodeClient;
         use async_trait::async_trait;
 
-        /// Connects over the deploy path to one mock node, or to none.
+        /// Connects over the deploy path to one mock node, or to none. With `failing_node`,
+        /// also connects to `node-2`, whose system info fails.
         struct Ssh {
             connect: bool,
+            failing_node: bool,
         }
 
         #[async_trait]
@@ -746,15 +748,17 @@ mod tests {
                 &self,
                 _: &Cluster,
             ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
-                match self.connect {
-                    true => (
-                        Some(NodeClients {
-                            clients: vec![Box::new(MockNodeClient::new("node-1"))],
-                        }),
-                        None,
-                    ),
-                    false => (None, None),
+                if !self.connect {
+                    return (None, None);
                 }
+                let mut clients: Vec<Box<dyn crate::node_client::NodeClient>> =
+                    vec![Box::new(MockNodeClient::new("node-1"))];
+                if self.failing_node {
+                    clients.push(Box::new(
+                        MockNodeClient::new("node-2").failing_system_info("podman timed out"),
+                    ));
+                }
+                (Some(NodeClients { clients }), None)
             }
             async fn cluster_connect_admin(
                 &self,
@@ -766,11 +770,21 @@ mod tests {
 
         struct Deps {
             connect: bool,
+            failing_node: bool,
+        }
+        impl Deps {
+            fn connecting(connect: bool) -> Self {
+                Deps {
+                    connect,
+                    failing_node: false,
+                }
+            }
         }
         impl With<dyn SshManager> for Deps {
             fn get(&self) -> Box<dyn SshManager> {
                 Box::new(Ssh {
                     connect: self.connect,
+                    failing_node: self.failing_node,
                 })
             }
         }
@@ -781,12 +795,20 @@ mod tests {
                 current_context: Some("ui-poll-test".to_string()),
                 clusters: vec![Cluster {
                     name: "ui-poll-test".to_string(),
-                    nodes: vec![Node {
-                        name: "node-1".to_string(),
-                        host: "127.0.0.1".to_string(),
-                        subnet_cidr: "20.1.0.0/16".to_string(),
-                        ..Default::default()
-                    }],
+                    nodes: vec![
+                        Node {
+                            name: "node-1".to_string(),
+                            host: "127.0.0.1".to_string(),
+                            subnet_cidr: "20.1.0.0/16".to_string(),
+                            ..Default::default()
+                        },
+                        Node {
+                            name: "node-2".to_string(),
+                            host: "127.0.0.2".to_string(),
+                            subnet_cidr: "20.2.0.0/16".to_string(),
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 }],
             }
@@ -795,28 +817,53 @@ mod tests {
         #[tokio::test]
         async fn a_refresh_fills_the_snapshot() {
             let snap: SharedSnapshot = Default::default();
-            poll_once(&Deps { connect: true }, &config(), None, &snap).await;
+            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
             let s = snap.read().unwrap().clone();
             assert!(s.taken_at.is_some());
             assert_eq!(s.error, None);
             assert_eq!(
                 s.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
-                vec!["node-1"]
+                vec!["node-1", "node-2"]
             );
+        }
+
+        #[tokio::test]
+        async fn a_node_that_fails_is_marked_unhealthy_and_the_rest_still_refresh() {
+            let snap: SharedSnapshot = Default::default();
+            let deps = Deps {
+                connect: true,
+                failing_node: true,
+            };
+            poll_once(&deps, &config(), None, &snap).await;
+            let s = snap.read().unwrap().clone();
+            assert_eq!(s.error, None);
+            assert!(s.taken_at.is_some());
+            let node = |name: &str| s.nodes.iter().find(|n| n.name == name).unwrap().clone();
+            // The mock reports no system info, so node-1 is judged on that, not on node-2's error.
+            assert!(!node("node-1").message.contains("podman timed out"));
+            let failed = node("node-2");
+            assert_eq!(failed.status, "Unhealthy");
+            assert!(
+                failed.message.contains("podman timed out"),
+                "{}",
+                failed.message
+            );
+            assert_eq!(failed.cpus, None);
+            assert_eq!(failed.skatelet_version, None);
         }
 
         #[tokio::test]
         async fn a_failed_refresh_keeps_the_last_snapshot() {
             let snap: SharedSnapshot = Default::default();
-            poll_once(&Deps { connect: true }, &config(), None, &snap).await;
+            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
             let before = snap.read().unwrap().clone();
-            poll_once(&Deps { connect: false }, &config(), None, &snap).await;
+            poll_once(&Deps::connecting(false), &config(), None, &snap).await;
             let after = snap.read().unwrap().clone();
             assert_eq!(after.error.as_deref(), Some("no node connected"));
             assert_eq!(after.nodes, before.nodes);
             assert_eq!(after.taken_at, before.taken_at);
 
-            poll_once(&Deps { connect: true }, &config(), None, &snap).await;
+            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
             assert_eq!(snap.read().unwrap().error, None);
         }
     }
