@@ -3,7 +3,7 @@
 ## 1. api
 
 - [x] 1.1 Move `export_manifest` and `to_manifest` from `get::lister` to `api::manifest` and update their users (design D2). Verify with `cargo test`: the pinned `get` output is unchanged
-- [ ] 1.2 Add `api::workload_pods` (D2). Verify with unit tests for a Deployment's, a DaemonSet's and a CronJob's pods, and that pods of another namespace or workload are left out
+- [x] 1.2 Add `api::workload_pods` (D2). Verify with unit tests for a Deployment's, a DaemonSet's and a CronJob's pods, and that pods of another namespace or workload are left out
 
 ## 2. Detail pages
 

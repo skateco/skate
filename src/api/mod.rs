@@ -21,7 +21,7 @@ pub(crate) use nodes::{NodeSummary, node_summaries};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use workloads::{
     CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
-    deployments, pods,
+    deployments, pods, workload_pods,
 };
 
 use crate::config::Config;
