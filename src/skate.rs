@@ -311,6 +311,7 @@ mod tests {
     use crate::upgrade::UpgradeDeps;
     use crate::{AllDeps, skate};
 
+    #[derive(Clone)]
     struct TestDeps {}
 
     impl With<dyn SshManager> for TestDeps {

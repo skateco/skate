@@ -12,8 +12,8 @@
 
 ## 3. Logs
 
-- [ ] 3.1 Make `SshManager` `Send` and `SkateDeps` `Clone`, and add the `LogSource` seam with the real implementation (D3). Verify that it compiles and the existing tests pass
-- [ ] 3.2 Add `/logs/{kind}/{namespace}/{name}?tail=`, streaming `log` events and a final `end`, in a spawned task aborted when the stream is dropped, behind a limit of 8 (D3). Verify with tests using a scripted `LogSource`: the events and their JSON, `tail` validation, 404 for other kinds, 429 past the limit, and that dropping the response aborts the task
+- [x] 3.1 Make `SshManager` `Send` and `SkateDeps` `Clone`, and add the `LogSource` seam with the real implementation (D3). Verify that it compiles and the existing tests pass
+- [x] 3.2 Add `/logs/{kind}/{namespace}/{name}?tail=`, streaming `log` events and a final `end`, in a spawned task aborted when the stream is dropped, behind a limit of 8 (D3). Verify with tests using a scripted `LogSource`: the events and their JSON, `tail` validation, 404 for other kinds, 429 past the limit, and that dropping the response aborts the task
 
 ## 4. TypeScript
 

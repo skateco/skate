@@ -21,13 +21,15 @@ use axum::routing::get;
 use chrono::{DateTime, Local};
 use clap::Args;
 use futures::Stream;
+use futures::future::BoxFuture;
 use handlebars::Handlebars;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::{Semaphore, watch};
 use views::{Kind, Tab};
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
@@ -61,7 +63,8 @@ pub struct UiArgs {
     pub open: bool,
 }
 
-pub trait UiDeps: RefreshDeps {}
+/// What `skate ui` needs: the refresh's SSH access, shareable with log streams' tasks.
+pub trait UiDeps: RefreshDeps + Clone + Send + Sync + 'static {}
 
 pub struct Ui<D: UiDeps> {
     pub deps: D,
@@ -79,7 +82,12 @@ impl<D: UiDeps> Ui<D> {
             tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, args.port)))
                 .await?;
         let port = listener.local_addr()?.port();
-        let app = AppState::new(new_token(), port, cluster.clone());
+        let mut app = AppState::new(new_token(), port, cluster.clone());
+        app.log_source = Arc::new(SshLogSource {
+            deps: self.deps.clone(),
+            config: Arc::new(Config::load(Some(args.config.skateconfig.clone()))?),
+            context: args.config.context.clone(),
+        });
         let url = format!("http://127.0.0.1:{port}/?token={}", app.token);
 
         println!("Serving the skate UI for cluster {cluster} at:\n\n    {url}\n");
@@ -225,6 +233,10 @@ pub(crate) struct AppState {
     pub snapshot: SharedSnapshot,
     /// Set on Ctrl-C, ending every event stream (design D4).
     shutdown: Arc<watch::Sender<bool>>,
+    /// Streams logs from the nodes (design D3).
+    log_source: Arc<dyn LogSource>,
+    /// Permits for concurrent log streams (design D3).
+    log_streams: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -251,6 +263,8 @@ impl AppState {
             templates: Arc::new(hb),
             snapshot: Default::default(),
             shutdown: Arc::new(watch::channel(false).0),
+            log_source: Arc::new(NoLogSource),
+            log_streams: Arc::new(Semaphore::new(MAX_LOG_STREAMS)),
         }
     }
 
@@ -569,6 +583,171 @@ struct ListJson {
     items: serde_json::Value,
 }
 
+/// Log streams the server runs at once; each holds SSH sessions to every node.
+const MAX_LOG_STREAMS: usize = 8;
+
+/// Lines a log view starts with unless it asks for another number.
+const DEFAULT_LOG_TAIL: u32 = 100;
+
+/// Where `/logs` gets its streams (design D3): the nodes in `skate ui`, a script in tests.
+pub(crate) trait LogSource: Send + Sync {
+    /// Streams `request` from every node, sending output on `tx`, and returns each node's
+    /// result once all its streams end.
+    fn stream(
+        &self,
+        request: api::LogRequest,
+        tx: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>>;
+}
+
+/// No log source: every stream ends at once with an error.
+struct NoLogSource;
+
+impl LogSource for NoLogSource {
+    fn stream(
+        &self,
+        _: api::LogRequest,
+        _: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+        Box::pin(async { vec![(String::new(), Err("logs aren't available".to_string()))] })
+    }
+}
+
+/// Streams logs over the deploy path of the UI's cluster, as `skate logs -f` does.
+struct SshLogSource<D> {
+    deps: D,
+    config: Arc<Config>,
+    context: Option<String>,
+}
+
+impl<D: UiDeps> LogSource for SshLogSource<D> {
+    fn stream(
+        &self,
+        request: api::LogRequest,
+        tx: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+        let (deps, config, context) =
+            (self.deps.clone(), self.config.clone(), self.context.clone());
+        Box::pin(async move {
+            let cluster = match config.active_cluster(context) {
+                Ok(c) => c,
+                Err(e) => return vec![(String::new(), Err(e.to_string()))],
+            };
+            let mgr: Box<dyn crate::deps::SshManager> = deps.get();
+            let (conns, errors) = mgr.cluster_connect(cluster).await;
+            let errors = errors.map(|e| e.to_string());
+            let Some(conns) = conns else {
+                let why = errors.unwrap_or_else(|| "no node connected".to_string());
+                return vec![(String::new(), Err(why))];
+            };
+            let mut results = api::logs(&conns, &request, tx).await;
+            if let Some(e) = errors {
+                results.push((String::new(), Err(e)));
+            }
+            results
+        })
+    }
+}
+
+/// Ends a log stream's task, and frees its permit, when its response is dropped: when
+/// the page closes or navigates away (design D3).
+struct LogStreamGuard {
+    task: tokio::task::AbortHandle,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for LogStreamGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LogParams {
+    tail: Option<u32>,
+}
+
+/// How a log stream ended: each node that failed and why.
+#[derive(Serialize)]
+struct LogEnd {
+    errors: Vec<LogError>,
+}
+
+#[derive(Serialize)]
+struct LogError {
+    node: String,
+    error: String,
+}
+
+/// Streams `kind` `name`'s logs as `log` events, then an `end` event if every node's
+/// stream ends (design D3).
+async fn logs(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+    Query(params): Query<LogParams>,
+) -> Response {
+    let Some(kind) = Kind::parse(&kind).filter(|k| k.has_logs()) else {
+        return (StatusCode::NOT_FOUND, "no logs for this kind").into_response();
+    };
+    let tail = match params.tail.unwrap_or(DEFAULT_LOG_TAIL) {
+        0 => -1,
+        n @ 1..=10_000 => n as i32,
+        _ => {
+            return (StatusCode::BAD_REQUEST, "tail must be 0 (all) to 10000").into_response();
+        }
+    };
+    let Ok(permit) = app.log_streams.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many log streams are open; close one and try again",
+        )
+            .into_response();
+    };
+    let request = api::LogRequest {
+        kind: kind.id().to_string(),
+        name,
+        namespace,
+        follow: true,
+        tail,
+    };
+    let (tx, rx) = unbounded_channel();
+    let task = tokio::spawn(app.log_source.stream(request, tx));
+    let guard = LogStreamGuard {
+        task: task.abort_handle(),
+        _permit: permit,
+    };
+    let state = (rx, Some(task), app.shutdown.subscribe(), guard);
+    let stream = futures::stream::unfold(
+        state,
+        |(mut rx, mut task, mut shutdown, guard)| async move {
+            if *shutdown.borrow() {
+                return None;
+            }
+            let event = tokio::select! {
+                chunk = rx.recv() => match chunk {
+                    Some(chunk) => Event::default().event("log").json_data(chunk).ok()?,
+                    // every node's stream ended: report how, once
+                    None => {
+                        let results = task.take()?.await.unwrap_or_default();
+                        let end = LogEnd {
+                            errors: results
+                                .into_iter()
+                                .filter_map(|(node, r)| Some(LogError { node, error: r.err()? }))
+                                .collect(),
+                        };
+                        Event::default().event("end").json_data(end).ok()?
+                    }
+                },
+                _ = shutdown.changed() => return None,
+            };
+            Some((Ok::<_, Infallible>(event), (rx, task, shutdown, guard)))
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 pub(crate) fn router(app: AppState) -> Router {
     Router::new()
         .route("/", get(page))
@@ -580,6 +759,7 @@ pub(crate) fn router(app: AppState) -> Router {
         )
         .route("/api/{kind}", get(list_json))
         .route("/events", get(events))
+        .route("/logs/{kind}/{namespace}/{name}", get(logs))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
         .route("/static/skate.css", get(skate_css))
@@ -983,6 +1163,8 @@ mod tests {
             "/fragments/nodes",
             "/fragments/workloads",
             "/events",
+            "/logs/pod/web/api-1",
+            "/view/deployment/web/api",
             "/static/skate.css",
         ] {
             let r = req(Method::GET, path).body(Body::empty()).unwrap();
@@ -1241,6 +1423,179 @@ mod tests {
             "secret names aren't links: {body}"
         );
         assert!(!body.contains("/view/secret/"), "{body}");
+    }
+
+    /// Records each request and sends `chunks`, then returns `results`, or with `hold`
+    /// streams until it is aborted, which sets `dropped`.
+    #[derive(Clone, Default)]
+    struct ScriptedLogs {
+        chunks: Vec<api::LogChunk>,
+        results: Vec<(String, Result<(), String>)>,
+        hold: bool,
+        requests: Arc<std::sync::Mutex<Vec<api::LogRequest>>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LogSource for ScriptedLogs {
+        fn stream(
+            &self,
+            request: api::LogRequest,
+            tx: api::LogSender,
+        ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+            let me = self.clone();
+            Box::pin(async move {
+                struct OnDrop(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for OnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _on_drop = OnDrop(me.dropped.clone());
+                me.requests.lock().unwrap().push(request);
+                for c in me.chunks {
+                    let _ = tx.send(c);
+                }
+                if me.hold {
+                    std::future::pending::<()>().await;
+                }
+                me.results
+            })
+        }
+    }
+
+    fn app_with_logs(logs: &ScriptedLogs) -> AppState {
+        let mut app = app();
+        app.log_source = Arc::new(logs.clone());
+        app
+    }
+
+    #[tokio::test]
+    async fn logs_stream_each_chunk_then_how_the_nodes_ended() {
+        let chunk = |node: &str, stream, text: &str| api::LogChunk {
+            node: node.into(),
+            stream,
+            text: text.into(),
+        };
+        let logs = ScriptedLogs {
+            chunks: vec![
+                chunk("n1", api::LogStream::Stdout, "a\n"),
+                chunk("n2", api::LogStream::Stderr, "warn\n"),
+            ],
+            results: vec![
+                ("n1".into(), Ok(())),
+                ("n2".into(), Err("no such pod".into())),
+            ],
+            ..Default::default()
+        };
+        let r = authed(Method::GET, "/logs/pod/web/api-1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app_with_logs(&logs), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/event-stream");
+        let first = body
+            .find(
+                r#"event: log
+data: {"node":"n1","stream":"Stdout","text":"a\n"}"#,
+            )
+            .expect(&body);
+        let second = body
+            .find(
+                r#"event: log
+data: {"node":"n2","stream":"Stderr","text":"warn\n"}"#,
+            )
+            .expect(&body);
+        let end = body
+            .find(
+                r#"event: end
+data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
+            )
+            .expect(&body);
+        assert!(first < second && second < end, "{body}");
+        assert_eq!(
+            logs.requests.lock().unwrap().clone(),
+            vec![api::LogRequest {
+                kind: "pod".into(),
+                name: "api-1".into(),
+                namespace: "web".into(),
+                follow: true,
+                tail: 100,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_take_a_tail_and_only_kinds_with_logs() {
+        let logs = ScriptedLogs::default();
+        let app = app_with_logs(&logs);
+        for (path, want) in [
+            ("/logs/deployment/web/api?tail=0", Some(-1)),
+            ("/logs/cronjob/web/backup?tail=500", Some(500)),
+            ("/logs/daemonset/web/agent?tail=10000", Some(10_000)),
+        ] {
+            let _ = get_ok(&app, path).await;
+            assert_eq!(
+                logs.requests.lock().unwrap().last().map(|r| r.tail),
+                want,
+                "{path}"
+            );
+        }
+        for (path, status) in [
+            ("/logs/pod/web/api-1?tail=10001", StatusCode::BAD_REQUEST),
+            ("/logs/pod/web/api-1?tail=lots", StatusCode::BAD_REQUEST),
+            ("/logs/service/web/api", StatusCode::NOT_FOUND),
+            ("/logs/secret/web/db", StatusCode::NOT_FOUND),
+            ("/logs/configmap/web/app-config", StatusCode::NOT_FOUND),
+        ] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            assert_eq!(send(&app, r).await.0, status, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn log_streams_are_limited_and_end_when_dropped() {
+        let logs = ScriptedLogs {
+            hold: true,
+            ..Default::default()
+        };
+        let app = app_with_logs(&logs);
+        let open = |app: &AppState| {
+            let r = authed(Method::GET, "/logs/pod/web/api-1")
+                .body(Body::empty())
+                .unwrap();
+            router(app.clone()).oneshot(r)
+        };
+        let mut streams = vec![];
+        for _ in 0..MAX_LOG_STREAMS {
+            let res = open(&app).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            streams.push(res);
+        }
+        let res = open(&app).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // let every stream's task start
+        for _ in 0..100 {
+            if logs.requests.lock().unwrap().len() == MAX_LOG_STREAMS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(logs.requests.lock().unwrap().len(), MAX_LOG_STREAMS);
+
+        // leaving a page drops its stream: the task ends and its permit frees
+        assert!(!logs.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        drop(streams.pop());
+        let mut ended = false;
+        for _ in 0..100 {
+            if logs.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ended, "the stream's task wasn't aborted");
+        assert_eq!(open(&app).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
