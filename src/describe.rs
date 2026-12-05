@@ -229,6 +229,107 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::objects::{node_state, stored_record};
+    use crate::util::SkateLabels;
+    use std::path::PathBuf;
+
+    /// What `skate describe <kind> <id> -n <namespace>` prints for `state`, `None` when it
+    /// finds nothing (openspec change `web-ui-api-describe-logs`, design D5).
+    fn described(
+        kind: &str,
+        namespace: Option<&str>,
+        id: &str,
+        state: &ClusterState,
+    ) -> Option<String> {
+        let args = DescribeObjectArgs {
+            config: ConfigFileArgs {
+                skateconfig: String::new(),
+                context: None,
+            },
+            namespace: namespace.map(str::to_string),
+            id: id.to_string(),
+        };
+        match kind {
+            "node" => NodeDescriber {}.find(&args, state).map(|n| {
+                let k8s_node: K8sNode = (&n).into();
+                format!("{}\n", serde_yaml::to_string(&k8s_node).unwrap())
+            }),
+            "pvc" => PvcDescriber {}.find(&args, state).map(|d| describe_pvc(&d)),
+            "configmap" => ConfigMapDescriber {}
+                .find(&args, state)
+                .map(|c| describe_configmap(&c)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Two nodes: `n1` with a PVC, a ConfigMap and a pod mounting the PVC; `n2` empty.
+    fn state() -> ClusterState {
+        let mut n1 = node_state("n1");
+        let si = n1.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+        si.resources = vec![
+            stored_record(
+                "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: db-data\n  namespace: web\n  annotations: {skate.io/uid-base: \"102400000\", skate.io/home-node: n1}\nspec:\n  storageClassName: skate-local\n  resources: {requests: {storage: 1Gi}}\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: conf, namespace: web}\ndata: {A: one}\n",
+                |_| {},
+            ),
+        ];
+        si.pods = Some(vec![crate::skatelet::system::podman::PodmanPodInfo {
+            id: "id-db".into(),
+            name: "db.web".into(),
+            status: crate::skatelet::system::podman::PodmanPodStatus::Running,
+            created: chrono::Local::now(),
+            labels: std::collections::BTreeMap::from([
+                (SkateLabels::Name.to_string(), "db".to_string()),
+                (SkateLabels::Namespace.to_string(), "web".to_string()),
+                (pvc_label("db-data"), "true".to_string()),
+            ]),
+            containers: None,
+        }]);
+        si.cordoned = true;
+        let mut n2 = node_state("n2");
+        n2.message = Some("disk full".into());
+        ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![n1, n2],
+        }
+    }
+
+    #[test]
+    fn describe_node_prints_the_pinned_yaml() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/describe/node.yaml");
+        let actual = described("node", None, "n1", &state()).unwrap()
+            + &described("node", None, "n2", &state()).unwrap();
+        if std::env::var_os("SKATE_UPDATE_PINNED").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &actual).unwrap();
+        }
+        assert_eq!(actual, std::fs::read_to_string(&path).unwrap());
+        assert_eq!(described("node", None, "nope", &state()), None);
+    }
+
+    #[test]
+    fn describe_pvc_finds_the_claim_and_the_pods_mounting_it() {
+        assert_eq!(
+            described("pvc", Some("web"), "db-data", &state()).unwrap(),
+            "Name:        db-data\nNamespace:   web\nClass:       skate-local\nHome node:   n1\nUID base:    102400000\nSize:        1Gi\nImplicit:    false\nMounted by:\n  db.web on n1\n"
+        );
+        // the namespace defaults to `default`
+        assert_eq!(described("pvc", None, "db-data", &state()), None);
+    }
+
+    #[test]
+    fn describe_configmap_finds_it_in_its_namespace() {
+        assert_eq!(
+            described("configmap", Some("web"), "conf", &state()).unwrap(),
+            "Name:        conf\nNamespace:   web\nData\n====\nA:\n----\none\n"
+        );
+        assert_eq!(described("configmap", None, "conf", &state()), None);
+    }
 
     #[test]
     fn configmap_description_shows_each_key() {

@@ -2,7 +2,7 @@
 
 ## 1. Pin current output
 
-- [ ] 1.1 Add a test that pins `describe node`'s YAML for a fixture node (design D5). Verify: it passes on the unmodified code, beside the existing `describe_pvc` and `describe_configmap` tests
+- [x] 1.1 Add a test that pins `describe node`'s YAML for a fixture node (design D5). Verify: it passes on the unmodified code, beside the existing `describe_pvc` and `describe_configmap` tests
 - [ ] 1.2 Let `MockNodeClient` emit scripted stdout and stderr log chunks, or fail, and add tests that pin what `skate logs` writes to stdout and stderr for two nodes, and its error when one or all nodes fail (D5). Verify: they pass on the unmodified code
 
 ## 2. Move pod_source

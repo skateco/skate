@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: Node
+metadata:
+  labels:
+    skate.io/arch: x86_84
+    skate.io/hostname: n1
+    skate.io/nodename: n1
+  name: n1
+  namespace: default
+  uid: n1
+spec:
+  unschedulable: true
+status:
+  addresses:
+  - address: n1
+    type: Hostname
+  allocatable:
+    cpu: '1'
+    memory: 1000 Mib
+  capacity:
+    cpu: '1'
+    memory: 1000 Mib
+  phase: Ready
+
+apiVersion: v1
+kind: Node
+metadata:
+  labels:
+    skate.io/arch: x86_84
+    skate.io/hostname: n2
+    skate.io/nodename: n2
+  name: n2
+  namespace: default
+  uid: n2
+spec:
+  unschedulable: false
+status:
+  addresses:
+  - address: n2
+    type: Hostname
+  allocatable:
+    cpu: '1'
+    memory: 1000 Mib
+  capacity:
+    cpu: '1'
+    memory: 1000 Mib
+  phase: Ready
+
