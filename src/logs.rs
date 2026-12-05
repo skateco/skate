@@ -1,14 +1,11 @@
+use crate::api;
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::node_client;
-use crate::node_client::NodeClients;
 use crate::skate::ConfigFileArgs;
-use crate::skatelet::database::resource::ResourceType;
 use anyhow::anyhow;
 use clap::Args;
-use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use tokio::sync::mpsc::unbounded_channel;
 
 #[derive(Debug, Args)]
 #[command(arg_required_else_help(true))]
@@ -59,127 +56,43 @@ impl<D: LogsDeps> Logs<D> {
 
         let ns = args.namespace.clone().unwrap_or("default".to_string());
 
-        let (resource_type, name) = name.split_once("/").unwrap_or(("pod", &name));
-
-        match resource_type {
-            "pod" => self.log_pod(&conns, name, ns, &args).await,
-            "deployment" => {
-                self.log_child_pods(&conns, ResourceType::Deployment, name, ns, &args)
-                    .await
-            }
-            "daemonset" => {
-                self.log_child_pods(&conns, ResourceType::DaemonSet, name, ns, &args)
-                    .await
-            }
-            "cronjob" => {
-                self.log_journalctl(&conns, ResourceType::CronJob, name, ns, &args)
-                    .await
-            }
-            _ => Err(anyhow!("Unexpected resource type {}", resource_type).into()),
+        let (kind, name) = name.split_once("/").unwrap_or(("pod", &name));
+        if !["pod", "deployment", "daemonset", "cronjob"].contains(&kind) {
+            return Err(anyhow!("Unexpected resource type {}", kind).into());
         }
-    }
+        let request = api::LogRequest {
+            kind: kind.to_string(),
+            name: name.to_string(),
+            namespace: ns,
+            follow: args.follow,
+            tail: args.tail,
+        };
 
-    pub async fn log_pod(
-        &self,
-        conns: &node_client::NodeClients,
-        name: &str,
-        _ns: String,
-        args: &LogArgs,
-    ) -> Result<(), SkateError> {
-        let fut: FuturesUnordered<_> = conns
-            .clients
-            .iter()
-            .map(|c| c.logs("pod", name, &_ns, args.follow, args.tail))
-            .collect();
+        // print as chunks arrive: with --follow the streams never end
+        let (tx, mut rx) = unbounded_channel::<api::LogChunk>();
+        let print = async {
+            while let Some(chunk) = rx.recv().await {
+                match chunk.stream {
+                    api::LogStream::Stdout => print!("{}", chunk.text),
+                    api::LogStream::Stderr => eprint!("{}", chunk.text),
+                }
+            }
+        };
+        let (results, ()) = tokio::join!(api::logs(&conns, &request, tx), print);
 
-        let result: Vec<_> = fut.collect().await;
-
-        if result.iter().all(|r| r.is_err()) {
+        if results.iter().all(|(_, r)| r.is_err()) {
             return Err(format!(
                 "{:?}",
-                result
+                results
                     .into_iter()
-                    .map(|r| r.err().unwrap().to_string())
+                    .filter_map(|(_, r)| r.err())
                     .collect::<Vec<String>>()
             )
             .into());
         }
 
-        for res in result {
-            if let Err(e) = res {
-                eprintln!("{}", e)
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn log_child_pods(
-        &self,
-        conns: &NodeClients,
-        resource_type: ResourceType,
-        name: &str,
-        ns: String,
-        args: &LogArgs,
-    ) -> Result<(), SkateError> {
-        let kind = resource_type.to_string().to_lowercase();
-        let fut: FuturesUnordered<_> = conns
-            .clients
-            .iter()
-            .map(|c| c.logs(&kind, name, &ns, args.follow, args.tail))
-            .collect();
-
-        let result: Vec<_> = fut.collect().await;
-
-        if result.iter().all(|r| r.is_err()) {
-            return Err(format!(
-                "{:?}",
-                result
-                    .into_iter()
-                    .map(|r| r.err().unwrap().to_string())
-                    .collect::<Vec<String>>()
-            )
-            .into());
-        }
-
-        for res in result {
-            if let Err(e) = res {
-                eprintln!("{}", e)
-            }
-        }
-
-        Ok(())
-    }
-    pub async fn log_journalctl(
-        &self,
-        conns: &NodeClients,
-        resource_type: ResourceType,
-        name: &str,
-        ns: String,
-        args: &LogArgs,
-    ) -> Result<(), SkateError> {
-        let kind = resource_type.to_string().to_lowercase();
-        let fut: FuturesUnordered<_> = conns
-            .clients
-            .iter()
-            .map(|c| c.logs(&kind, name, &ns, args.follow, args.tail))
-            .collect();
-
-        let result: Vec<_> = fut.collect().await;
-
-        if result.iter().all(|r| r.is_err()) {
-            return Err(format!(
-                "{:?}",
-                result
-                    .into_iter()
-                    .map(|r| r.err().unwrap().to_string())
-                    .collect::<Vec<String>>()
-            )
-            .into());
-        }
-
-        for res in result {
-            if let Err(e) = res {
+        for (_, result) in results {
+            if let Err(e) = result {
                 eprintln!("{}", e)
             }
         }
@@ -194,7 +107,7 @@ mod tests {
     //! `web-ui-api-describe-logs`, design D5).
     use super::*;
     use crate::config::{Cluster, Node};
-    use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors};
+    use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors, NodeClients};
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use crate::test_helpers::tempdir::TempDir;
     use async_trait::async_trait;

@@ -3,6 +3,7 @@
 //! with their callers.
 mod config;
 mod filter;
+mod logs;
 mod network;
 mod nodes;
 pub(crate) mod pod_source;
@@ -11,6 +12,7 @@ mod workloads;
 
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
 pub(crate) use filter::Filter;
+pub(crate) use logs::{LogChunk, LogRequest, LogSender, LogStream, logs};
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
 pub(crate) use storage::{PvcSummary, pvcs};

@@ -11,8 +11,8 @@
 
 ## 3. Logs
 
-- [ ] 3.1 Add `api::LogRequest` and `api::LogChunk`, and change `NodeClient::logs` and `gateway_logs` to send chunks on a channel (D1). Verify with the `gateway_logs` test extended to check the chunks it sends
-- [ ] 3.2 Add `api::logs`, which fans out to every node and returns each node's result (D2), and make `skate logs` one path that prints the stream while it runs. Verify with the pinned tests from 1.2
+- [x] 3.1 Add `api::LogRequest` and `api::LogChunk`, and change `NodeClient::logs` and `gateway_logs` to send chunks on a channel (D1). Verify with the `gateway_logs` test extended to check the chunks it sends
+- [x] 3.2 Add `api::logs`, which fans out to every node and returns each node's result (D2), and make `skate logs` one path that prints the stream while it runs. Verify with the pinned tests from 1.2
 
 ## 4. Describe
 
