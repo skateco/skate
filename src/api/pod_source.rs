@@ -239,7 +239,7 @@ mod tests {
     }
 
     fn record(r: &SupportedResources) -> ObjectListItem {
-        let manifest = crate::get::lister::to_manifest(r).unwrap();
+        let manifest = crate::api::manifest::to_manifest(r).unwrap();
         let (meta, resource_type) = match r {
             SupportedResources::Pod(p) => (p.metadata.clone(), ResourceType::Pod),
             SupportedResources::Deployment(d) => (d.metadata.clone(), ResourceType::Deployment),

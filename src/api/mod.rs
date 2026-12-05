@@ -5,6 +5,7 @@ mod config;
 mod describe;
 mod filter;
 mod logs;
+pub(crate) mod manifest;
 mod network;
 mod nodes;
 pub(crate) mod pod_source;

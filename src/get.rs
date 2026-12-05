@@ -28,6 +28,7 @@ use tabled::{Table, Tabled};
 
 use crate::skate::ConfigFileArgs;
 
+use crate::api::manifest::export_manifest;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 pub use crate::get::all::GetAllArgs;
@@ -36,7 +37,7 @@ use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetListItem;
 use crate::get::deployment::DeploymentListItem;
 use crate::get::ingress::IngressListItem;
-use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
+use crate::get::lister::{Lister, NameFilters, ResourceLister};
 use crate::get::node::NodeLister;
 use crate::get::pod::{PodListItem, neat_pods};
 use crate::get::pvc::PvcListItem;

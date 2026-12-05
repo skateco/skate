@@ -4,6 +4,7 @@
 
 use crate::admin_session::AdminSession;
 use crate::api;
+use crate::api::manifest::export_manifest;
 use crate::config::Config;
 use crate::errors::SkateError;
 use crate::get::configmap::ConfigMapListItem;
@@ -11,7 +12,7 @@ use crate::get::cronjob::CronListItem;
 use crate::get::daemonset::DaemonsetListItem;
 use crate::get::deployment::DeploymentListItem;
 use crate::get::ingress::IngressListItem;
-use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
+use crate::get::lister::{Lister, NameFilters, ResourceLister};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
