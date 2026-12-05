@@ -1,0 +1,302 @@
+# web-ui Specification
+
+## Purpose
+
+Lets a developer see their skate cluster in a browser, served locally by the `skate` binary
+with the credentials they already use for the CLI.
+
+## Requirements
+
+### Requirement: Start the UI from the CLI
+`skate ui` SHALL serve a web UI on `127.0.0.1` and print a URL that includes an access
+token. With `--open` it SHALL also open that URL in the default browser. It SHALL use the
+cluster selected by `--skateconfig` and `--context`, as other commands do.
+
+#### Scenario: Start with defaults
+- **WHEN** a user runs `skate ui`
+- **THEN** it prints `http://127.0.0.1:<port>/?token=<token>` and serves the UI there until interrupted
+
+#### Scenario: Choose a port
+- **WHEN** a user runs `skate ui --port 7375`
+- **THEN** the UI is served on port 7375
+
+### Requirement: Only the token holder can use the UI
+The UI SHALL reject requests without a valid token or session cookie, requests addressed to
+another host name, and state-changing requests from another origin.
+
+#### Scenario: Token exchanged for a cookie
+- **WHEN** the browser opens the printed URL
+- **THEN** the response sets an HttpOnly, SameSite=Strict session cookie and redirects to `/`
+
+#### Scenario: No token
+- **WHEN** a request arrives without the token or cookie
+- **THEN** it gets 401 and no cluster data
+
+#### Scenario: Foreign host name
+- **WHEN** a request carries `Host: evil.example:<port>`, even with a valid cookie
+- **THEN** it gets 403
+
+### Requirement: Show the cluster's nodes
+The UI SHALL show each node's name, status, cordon state, pod count, CPU usage, memory and
+disk, from a snapshot refreshed every `--refresh-interval` seconds, and the time of that
+snapshot. The same data SHALL be available as JSON at `/api/nodes`.
+
+#### Scenario: Nodes table
+- **WHEN** the user opens the UI for a cluster with nodes `n1` and `n2`
+- **THEN** the page lists both nodes with their status and resource use, and updates without a reload
+
+#### Scenario: Refresh fails
+- **WHEN** a refresh fails after an earlier one succeeded
+- **THEN** the page keeps showing the earlier snapshot with its time, and shows the error
+
+#### Scenario: One node fails
+- **WHEN** node `n2` connects but fails to report its system info, and `n1` reports normally
+- **THEN** the refresh succeeds, `n1` shows its current figures, and `n2` shows as Unhealthy with the error and no resource figures
+
+#### Scenario: Node not reached
+- **WHEN** a configured node isn't reached on a refresh
+- **THEN** it is listed without resource figures, rather than with figures from an earlier refresh
+
+### Requirement: The CLI node list is unchanged
+`skate get node` SHALL print the same table and the same YAML or JSON as before this change.
+
+#### Scenario: Table output
+- **WHEN** a user runs `skate get node`
+- **THEN** the NAME, PODS, STATUS and MESSAGE columns print as before
+
+### Requirement: Show every resource kind in tabs
+The UI SHALL show, besides the Nodes tab, a Workloads tab (Deployments, DaemonSets,
+CronJobs and pods), a Networking tab (Services and Ingresses), a Storage tab (PVCs) and a
+Config tab (ConfigMaps and Secrets). Each list SHALL show the same objects and the same
+columns as `skate get` for that kind, from the latest snapshot.
+
+#### Scenario: Workloads tab
+- **WHEN** the user opens the Workloads tab for a cluster running Deployment `api` with two pods
+- **THEN** the tab lists `api` with its ready count, and both pods with their status, restarts and the node each runs on
+
+#### Scenario: Empty kind
+- **WHEN** a tab's kind has no objects in the selected namespace
+- **THEN** the tab says so instead of showing an empty table
+
+### Requirement: Secrets are shown without values
+The Config tab and its JSON SHALL show each Secret's name, namespace and key names, and
+SHALL NOT include any Secret value.
+
+#### Scenario: Secret keys only
+- **WHEN** the cluster holds Secret `db` with key `password`
+- **THEN** the Config tab lists `db` with the key `password`, and neither the page nor `/api/secrets` contains the value
+
+### Requirement: Filter by namespace
+The UI SHALL offer a namespace filter that applies to every tab. With no namespace
+selected, tabs SHALL list every namespace except skate's internal `skate` namespace, as
+`skate get` does. The selected tab and namespace SHALL be part of the page URL, so
+reloading or sharing the URL shows the same view.
+
+#### Scenario: Filter a tab
+- **WHEN** the user selects namespace `web` on the Workloads tab
+- **THEN** only objects in `web` are listed, and the URL carries the tab and `web`
+
+#### Scenario: Internal namespace hidden by default
+- **WHEN** no namespace is selected
+- **THEN** no tab lists objects in the `skate` namespace
+
+### Requirement: Updates are pushed after each refresh
+The UI SHALL push an event to open pages after each refresh of the cluster, and the
+visible tab SHALL update from it without a reload. Every tab SHALL show the time of the
+snapshot it displays, so a page that stopped updating is visibly stale.
+
+#### Scenario: New pod appears
+- **WHEN** a refresh finds a new pod while the Workloads tab is open
+- **THEN** the pod appears in the tab after that refresh, with no reload, and the tab's time moves to that refresh
+
+#### Scenario: Stopping the UI
+- **WHEN** the user stops `skate ui` with Ctrl-C while pages are open
+- **THEN** the command exits promptly, without waiting for the pages' event streams to close
+
+### Requirement: Each kind is available as JSON
+The UI SHALL serve each kind's list as JSON at `/api/<kind>` (`nodes`, `pods`,
+`deployments`, `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`,
+`configmaps`), taking an optional `namespace` query parameter with the same meaning as the
+filter, behind the same access rules as the pages.
+
+#### Scenario: Pods as JSON
+- **WHEN** a client with the session cookie requests `/api/pods?namespace=web`
+- **THEN** it gets the pods in `web`, with the snapshot's time
+
+#### Scenario: No session
+- **WHEN** a request to `/api/pods` has no valid session cookie
+- **THEN** it gets 401 and no cluster data
+
+### Requirement: Detail page for each object
+Every Deployment, DaemonSet, CronJob, pod, Service, Ingress, PVC and ConfigMap in a list
+SHALL link to a detail page. The page SHALL show:
+- the object's list row
+- its manifest as applied (as `skate get <kind> <name> -o yaml --neat` prints it)
+- for a Deployment, DaemonSet or CronJob, the pods behind it and the node each runs on
+- for a PVC, the pods that mount it and the node each runs on
+
+It SHALL update after each refresh like the lists. Secrets SHALL NOT have a detail page.
+
+#### Scenario: Deployment detail
+- **WHEN** the user follows the link for Deployment `api` in `web`
+- **THEN** the page shows `api`'s row, its applied manifest, and its pods with their nodes, each pod linking to its own page
+
+#### Scenario: Object removed
+- **WHEN** a refresh no longer finds the object a detail page shows
+- **THEN** the page says it no longer exists instead of showing stale data
+
+#### Scenario: No secret detail
+- **WHEN** a client requests a detail page for a Secret
+- **THEN** it gets 404 and no Secret data
+
+### Requirement: Live logs
+The detail pages of pods, Deployments, DaemonSets and CronJobs SHALL offer the object's
+logs, streamed live as `skate logs -f` streams them, starting only when the user asks to
+show them and stopping when they hide them. Each line SHALL show the node it came
+from. The user SHALL be able to choose how many recent lines to start with, to pause and
+resume following, and to download the lines received so far. Closing or leaving the page
+SHALL end the stream on the server and on the nodes.
+
+#### Scenario: Logs only on request
+- **WHEN** the user opens pod `api-1`'s page
+- **THEN** no logs stream until the user chooses to show them, and hiding them ends the stream
+
+#### Scenario: Follow a pod's logs
+- **WHEN** the user shows the logs of pod `api-1`
+- **THEN** its recent lines appear, each with its node, and new lines appear as the pod writes them
+
+#### Scenario: Pause
+- **WHEN** the user pauses while lines are arriving
+- **THEN** the view stops changing until the user resumes, and resuming shows the lines that arrived meanwhile
+
+#### Scenario: Leave the page
+- **WHEN** the user navigates away from a page that is streaming logs
+- **THEN** the server ends that stream and its sessions to the nodes
+
+#### Scenario: Too many streams
+- **WHEN** a log stream is requested while the server's limit of concurrent log streams is reached
+- **THEN** the request is refused with 429, and the page says so
+
+### Requirement: Connection indicator
+Every page SHALL show when it isn't receiving the server's update events, and clear that
+once it reconnects.
+
+#### Scenario: Server stopped
+- **WHEN** `skate ui` stops while a page is open
+- **THEN** the page shows that it isn't live
+
+### Requirement: Refresh every 5 seconds by default
+Without `--refresh-interval`, the UI SHALL refresh the cluster every 5 seconds.
+
+#### Scenario: Default interval
+- **WHEN** a user runs `skate ui` without `--refresh-interval`
+- **THEN** the cluster is refreshed every 5 seconds
+
+### Requirement: Switch cluster from the header
+The UI SHALL offer every cluster in the skate config in its header, with the shown cluster
+selected. Choosing another SHALL switch the running UI to it for every open page:
+- the old cluster's data SHALL no longer be shown
+- the new cluster SHALL be refreshed at once
+- open pages SHALL update without a reload
+
+Switching SHALL NOT change the skate config file or the CLI's current context.
+
+#### Scenario: Switch
+- **WHEN** the user chooses cluster `lab` while viewing `home`
+- **THEN** every open page shows that it is waiting for `lab`'s first refresh, then shows `lab`'s data, and `~/.skate/config.yaml` is unchanged
+
+#### Scenario: Refresh in flight
+- **WHEN** a refresh of `home` finishes after the user switched to `lab`
+- **THEN** its result is discarded and never shown as `lab`'s
+
+#### Scenario: Unknown cluster
+- **WHEN** a switch names a cluster that isn't in the config
+- **THEN** it is refused with 404 and the shown cluster doesn't change
+
+#### Scenario: Cross-site switch
+- **WHEN** a switch request comes from another origin
+- **THEN** it is refused with 403 and the shown cluster doesn't change
+
+#### Scenario: Logs keep their cluster
+- **WHEN** the user switches clusters while another page streams logs
+- **THEN** that stream continues from the cluster it started on until its page closes
+
+### Requirement: Data names its cluster
+Every page's title and every JSON response SHALL name the cluster its data came from.
+
+#### Scenario: JSON after a switch
+- **WHEN** a client requests `/api/pods` after a switch to `lab` and before `lab`'s first refresh
+- **THEN** the response names `lab` and holds no items
+
+### Requirement: Everyday actions
+The UI SHALL offer these actions, and no others:
+- cordon or uncordon on each node, whichever applies to its current state
+- restart on Deployments and DaemonSets
+- run now on CronJobs
+- delete on Deployments, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps and PVCs
+
+Each action SHALL do what the matching CLI command does: `skate cordon`/`uncordon`,
+`skate rollout restart`, `skate create job --from cronjob/<name>`, and `skate delete
+<kind>`.
+
+#### Scenario: Restart a Deployment
+- **WHEN** the user confirms Restart on Deployment `web` in namespace `shop`
+- **THEN** `web` is rescheduled as `skate rollout restart deployment/web -n shop` would reschedule it, and the page reports it restarted
+
+#### Scenario: Delete a mounted PVC
+- **WHEN** the user confirms Delete on a PVC that a pod mounts
+- **THEN** nothing is deleted and the page shows why, as `skate delete pvc` would
+
+### Requirement: Confirm before acting
+Every action SHALL show a confirm step naming the action, the object and the cluster
+before anything changes. Delete SHALL also require the object's name to be typed, and the
+server SHALL refuse a delete whose typed name doesn't match.
+
+#### Scenario: Confirm a cordon
+- **WHEN** the user chooses Cordon on node `slim`
+- **THEN** the UI asks to confirm cordoning `slim` on the shown cluster, and the node changes only after the user confirms
+
+#### Scenario: Wrong name for delete
+- **WHEN** a delete of ConfigMap `app` is posted with the typed name `ap`
+- **THEN** it is refused, nothing is deleted, and the confirm step asks again
+
+### Requirement: Act on the cluster that was shown
+An action SHALL name the cluster its page showed, and the server SHALL refuse it if the UI
+has since switched to another cluster.
+
+#### Scenario: Switched in another tab
+- **WHEN** the user confirms a delete on a page showing `lab`, after another tab switched the UI to `home`
+- **THEN** it is refused with 409, nothing changes on either cluster, and the page says the cluster changed
+
+### Requirement: One action at a time, and no cancelling
+The UI SHALL run at most one action at a time and refuse another while one runs. Closing
+or leaving the page SHALL NOT cancel an action that has started.
+
+#### Scenario: Second action while one runs
+- **WHEN** a restart is still running and the user confirms Run now on a CronJob
+- **THEN** the run is refused with 409 and the page says another action is running
+
+#### Scenario: Leave during a restart
+- **WHEN** the user closes the tab while a restart runs
+- **THEN** the restart runs to the end
+
+### Requirement: Report and refresh after an action
+After an action the page SHALL show its outcome: done, or the error from each node that
+failed. The UI SHALL then refresh the cluster at once rather than waiting for the next
+interval.
+
+#### Scenario: Node unreachable during delete
+- **WHEN** a delete succeeds on two nodes and one node can't be reached
+- **THEN** the page reports the delete as failed, naming the node, and says the object may remain there
+
+#### Scenario: Cordon shows at once
+- **WHEN** a cordon of `slim` succeeds
+- **THEN** pages show `slim` as cordoned after the next refresh, which starts at once
+
+### Requirement: Actions are guarded like every other change
+Actions SHALL be `POST` requests, accepted only with the session cookie and a same-origin
+`Origin`, as the cluster switch is.
+
+#### Scenario: Cross-site action
+- **WHEN** a request to delete a Deployment comes from another origin
+- **THEN** it is refused with 403 and nothing changes
