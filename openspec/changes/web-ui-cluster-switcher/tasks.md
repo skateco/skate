@@ -13,4 +13,4 @@
 ## 3. Docs and checks
 
 - [x] 3.1 Update the README's Web UI section for the switcher. Verify by reading it against the spec
-- [ ] 3.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and switch in a browser between `home` and an unreachable test cluster in a temporary config. Verify they pass and note what the check found
+- [x] 3.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and switch in a browser between `home` and an unreachable test cluster in a temporary config. Verify they pass and note what the check found. Checked on 2026-12-05 with a temporary config of `home` and a TEST-NET cluster: choosing `unreachable` on the Workloads tab reloaded it as `skate · unreachable`, showed "Waiting for the first refresh of unreachable…" with none of `home`'s pods, then the connection timeout; choosing `home` again brought its pods back; the config file's current context stayed `home`
