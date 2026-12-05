@@ -39,7 +39,7 @@ use crate::get::deployment::DeploymentLister;
 use crate::get::ingress::IngressListItem;
 use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
 use crate::get::node::NodeLister;
-use crate::get::pod::{PodListItem, PodLister, neat_pods};
+use crate::get::pod::{PodListItem, neat_pods};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
@@ -326,17 +326,14 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_pod(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         mut args: GetObjectArgs,
     ) -> Result<(), SkateError> {
         let structured = matches!(args.output, Some(OutputFormat::Json | OutputFormat::Yaml));
         if !(args.neat && structured) {
             // the live view: runtime data filled out from the pod's source
             args.neat = false;
-            let lister = PodLister {};
-            return self
-                .get_objects(ResourceType::Pod, global_args, args, &lister)
-                .await;
+            return self.get_summaries::<_, PodListItem>(args, api::pods).await;
         }
 
         // --neat: the original manifest of each pod, never its live view in its place

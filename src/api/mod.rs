@@ -14,7 +14,8 @@ pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use workloads::{
-    CronJobSummary, DaemonSetSummary, DeploymentSummary, cronjobs, daemonsets, deployments,
+    CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
+    deployments, pods,
 };
 
 use crate::config::Config;

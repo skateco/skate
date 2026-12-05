@@ -14,7 +14,7 @@ use super::daemonset::DaemonsetLister;
 use super::deployment::DeploymentLister;
 use super::ingress::IngressListItem;
 use super::lister::{Lister, NameFilters};
-use super::pod::PodLister;
+use super::pod::PodListItem;
 use super::pvc::PvcListItem;
 use super::secret::SecretListItem;
 use super::service::ServiceListItem;
@@ -263,8 +263,7 @@ fn cronjobs() {
 
 #[test]
 fn pods_table_and_live_json() {
-    let rows = PodLister {}.list(ResourceType::Pod, &args(), &state());
-    check("pod", printed(rows));
+    check("pod", printed(summaries::<_, PodListItem>(api::pods)));
 }
 
 #[test]

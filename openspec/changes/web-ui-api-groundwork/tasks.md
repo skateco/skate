@@ -15,7 +15,7 @@
 - [x] 3.2 PVCs: add their summary in `api/storage.rs` and build `PvcListItem` from it. Verify with the pinned tests
 - [x] 3.3 Secrets and configmaps: add their summaries in `api/config.rs`, with secret keys only and no values. Build the list items from them. Verify with the pinned tests and a test that a secret summary's JSON contains no data values
 - [x] 3.4 Deployments, daemonsets and cronjobs: add their summaries in `api/workloads.rs` and build the list items from them. Verify with the pinned tests
-- [ ] 3.5 Pods: add `PodSummary` in `api/workloads.rs` and build `PodListItem` from it, leaving `--neat` export in `get` (see the pods risk in design.md). Verify with the pinned tests, including a pod with no stored source and a cronjob pod
+- [x] 3.5 Pods: add `PodSummary` in `api/workloads.rs` and build `PodListItem` from it, leaving `--neat` export in `get` (see the pods risk in design.md). Verify with the pinned tests, including a pod with no stored source and a cronjob pod
 
 ## 4. get all and cleanup
 

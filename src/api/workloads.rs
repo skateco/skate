@@ -171,6 +171,59 @@ pub(crate) fn cronjobs(state: &ClusterState, filter: &Filter) -> Vec<CronJobSumm
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PodSummary {
+    pub namespace: String,
+    pub name: String,
+    /// The node podman runs it on.
+    pub node: String,
+    /// Podman's pod status, eg `Running` or `Degraded`.
+    pub status: String,
+    /// Containers in the pod, as podman reports them.
+    pub containers: usize,
+    /// Of those, the ones running.
+    pub ready: usize,
+    /// Restarts across its containers.
+    pub restarts: usize,
+    pub created: DateTime<Local>,
+    /// The pod as it runs: the runtime's view, with what it doesn't report filled in from
+    /// the pod's source.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+/// The pods in `state` that `filter` selects, matched by podman id or skate name.
+pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
+    state
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let pods = n.host_info.as_ref()?.system_info.as_ref()?.pods.as_ref()?;
+            Some(pods.iter().map(move |p| (n.node_name.as_str(), p)))
+        })
+        .flatten()
+        .filter(|(_, p)| filter.matches(&p.namespace(), &p.id, &p.name()))
+        .map(|(node, p)| {
+            let containers = p.containers.as_deref().unwrap_or_default();
+            let live = crate::get::pod_source::live_pod(state, p);
+            PodSummary {
+                namespace: p.namespace(),
+                name: p.name(),
+                node: node.to_string(),
+                status: p.status.to_string(),
+                containers: containers.len(),
+                ready: containers.iter().filter(|c| c.status == "running").count(),
+                restarts: containers
+                    .iter()
+                    .map(|c| c.restart_count.unwrap_or_default())
+                    .sum(),
+                created: p.created,
+                manifest: serde_yaml::to_value(live).unwrap_or(serde_yaml::Value::Null),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +296,19 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].pods.total, d[0].pods.running), (2, 1));
         assert!(d[0].pods.oldest_created.is_some());
+    }
+
+    #[test]
+    fn pods_name_their_node_and_honour_the_filter() {
+        let p = pods(&state(), &Filter::default());
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|p| p.node == "node-1"));
+        let one = Filter {
+            namespace: None,
+            name: Some("api-2".into()),
+        };
+        let p = pods(&state(), &one);
+        assert_eq!((p.len(), p[0].status.as_str()), (1, "Exited"));
     }
 
     #[test]
