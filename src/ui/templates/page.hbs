@@ -36,7 +36,8 @@
 </div>
 {{#if logs_url}}
 <section class="logs" data-logs="{{logs_url}}" hidden>
-<h2>Logs</h2>
+<h2>Logs <button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button></h2>
+<div id="log-panel" data-panel hidden>
 <div class="log-controls">
 <label>Start with
 <select data-tail>
@@ -50,6 +51,7 @@
 <span class="log-status" data-status></span>
 </div>
 <div class="log" data-output></div>
+</div>
 </section>
 <noscript><p class="empty">Logs need JavaScript.</p></noscript>
 {{/if}}

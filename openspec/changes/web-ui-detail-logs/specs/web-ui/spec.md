@@ -26,13 +26,18 @@ It SHALL update after each refresh like the lists. Secrets SHALL NOT have a deta
 
 ### Requirement: Live logs
 The detail pages of pods, Deployments, DaemonSets and CronJobs SHALL offer the object's
-logs, streamed live as `skate logs -f` streams them. Each line SHALL show the node it came
+logs, streamed live as `skate logs -f` streams them, starting only when the user asks to
+show them and stopping when they hide them. Each line SHALL show the node it came
 from. The user SHALL be able to choose how many recent lines to start with, to pause and
 resume following, and to download the lines received so far. Closing or leaving the page
 SHALL end the stream on the server and on the nodes.
 
+#### Scenario: Logs only on request
+- **WHEN** the user opens pod `api-1`'s page
+- **THEN** no logs stream until the user chooses to show them, and hiding them ends the stream
+
 #### Scenario: Follow a pod's logs
-- **WHEN** the user opens the logs of pod `api-1`
+- **WHEN** the user shows the logs of pod `api-1`
 - **THEN** its recent lines appear, each with its node, and new lines appear as the pod writes them
 
 #### Scenario: Pause

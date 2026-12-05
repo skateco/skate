@@ -1385,6 +1385,15 @@ mod tests {
             for control in ["data-tail", "data-pause", "data-download", "data-output"] {
                 assert!(body.contains(control), "{path}: missing {control}");
             }
+            // nothing streams until the user asks
+            assert!(
+                body.contains(r#"<button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
+                "{path}: {body}"
+            );
+            assert!(
+                body.contains(r#"<div id="log-panel" data-panel hidden>"#),
+                "{path}"
+            );
         }
         for path in ["/view/service/web/api", "/view/pvc/web/db-data"] {
             assert!(!get_ok(&app(), path).await.contains("data-logs"), "{path}");

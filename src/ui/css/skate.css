@@ -124,3 +124,13 @@ body.offline .offline-badge { display: inline; }
 }
 .log .node { color: var(--muted); margin-right: 12px; user-select: none; }
 /* the gateway sends many pods' ordinary output on stderr, so it isn't singled out */
+.logs h2 { display: flex; gap: 12px; align-items: center; }
+.logs h2 button {
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 10px;
+}
+.logs h2 button:hover { border-color: var(--muted); }

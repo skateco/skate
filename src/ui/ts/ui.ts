@@ -9,6 +9,7 @@ document.addEventListener("htmx:sseOpen", () => document.body.classList.remove("
 document.addEventListener("htmx:sseError", () => document.body.classList.add("offline"));
 
 // --- Log view ---------------------------------------------------------------------------
+// Logs stream only once the user asks with "Show logs", and stop again on "Hide logs".
 
 interface LogChunk {
   node: string;
@@ -34,22 +35,42 @@ class LogView {
   private received: string[] = [];
 
   private readonly output: HTMLElement;
+  private readonly panel: HTMLElement;
+  private readonly toggle: HTMLButtonElement;
   private readonly tail: HTMLSelectElement;
   private readonly pauseButton: HTMLButtonElement;
   private readonly status: HTMLElement;
 
   constructor(private readonly root: HTMLElement) {
     this.output = this.part<HTMLElement>("[data-output]");
+    this.panel = this.part<HTMLElement>("[data-panel]");
+    this.toggle = this.part<HTMLButtonElement>("[data-toggle]");
     this.tail = this.part<HTMLSelectElement>("[data-tail]");
     this.pauseButton = this.part<HTMLButtonElement>("[data-pause]");
     this.status = this.part<HTMLElement>("[data-status]");
+    this.toggle.addEventListener("click", () => (this.panel.hidden ? this.open() : this.close()));
     this.tail.addEventListener("change", () => this.start());
     this.pauseButton.addEventListener("click", () => this.togglePause());
     this.part<HTMLButtonElement>("[data-download]").addEventListener("click", () =>
       this.download(),
     );
     this.root.hidden = false;
+  }
+
+  /** Shows the view and starts streaming. */
+  private open(): void {
+    this.panel.hidden = false;
+    this.toggle.textContent = "Hide logs";
+    this.toggle.setAttribute("aria-expanded", "true");
     this.start();
+  }
+
+  /** Stops streaming and hides the view. */
+  private close(): void {
+    this.stop();
+    this.panel.hidden = true;
+    this.toggle.textContent = "Show logs";
+    this.toggle.setAttribute("aria-expanded", "false");
   }
 
   private part<T extends HTMLElement>(selector: string): T {

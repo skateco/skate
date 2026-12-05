@@ -101,8 +101,9 @@ replays scripted chunks. For the task to be spawned, `SshManager` becomes `Send`
 - **Connection indicator:** on `htmx:sseError` from the page's event source, it adds
   `offline` to `<body>`, and on `htmx:sseOpen` it removes it. CSS shows a "Not live"
   badge in the header while `offline` is set.
-- **Log view:** it starts on any `[data-logs]` element as htmx loads it (`htmx:load`), and
-  stops on `htmx:beforeCleanupElement`.
+- **Log view:** it sets up any `[data-logs]` element as htmx loads it (`htmx:load`), but
+  streams only after the user presses "Show logs", and stops on "Hide logs" or when the
+  element leaves the page. So opening a detail page costs no SSH sessions for logs.
   - It opens an `EventSource` on the element's URL and splits chunks into lines per node
     and stream.
   - Lines are appended as text nodes, never HTML, prefixed with the node.
