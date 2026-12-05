@@ -30,6 +30,11 @@ const UI_ASSETS: &[(&str, &str)] = &[
     ("node_modules/htmx.org/LICENSE", "htmx.LICENSE"),
     ("node_modules/htmx-ext-sse/dist/sse.min.js", "sse.min.js"),
     ("node_modules/htmx-ext-sse/LICENSE", "sse.LICENSE"),
+    (
+        "node_modules/idiomorph/dist/idiomorph-ext.min.js",
+        "idiomorph-ext.min.js",
+    ),
+    ("node_modules/idiomorph/LICENSE", "idiomorph.LICENSE"),
 ];
 
 /// Copies the UI's npm dependencies into `src/ui/static/`, which is gitignored, running

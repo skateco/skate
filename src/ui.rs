@@ -41,6 +41,7 @@ const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const UI_JS: &str = include_str!("ui/static/ui.js");
+const MORPH_JS: &str = include_str!("ui/static/idiomorph-ext.min.js");
 const SKATE_CSS: &str = include_str!("ui/css/skate.css");
 
 #[derive(Debug, Clone, Args)]
@@ -764,6 +765,7 @@ pub(crate) fn router(app: AppState) -> Router {
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
         .route("/static/ui.js", get(ui_js))
+        .route("/static/idiomorph-ext.min.js", get(morph_js))
         .route("/static/skate.css", get(skate_css))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
@@ -864,6 +866,13 @@ async fn sse_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         SSE_JS,
+    )
+}
+
+async fn morph_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        MORPH_JS,
     )
 }
 
@@ -1271,8 +1280,12 @@ mod tests {
         assert!(body.contains("<title>skate · prod</title>"), "{body}");
         assert!(body.contains(r#"src="/static/htmx.min.js""#));
         assert!(body.contains(r#"src="/static/sse.min.js""#));
-        assert!(body.contains(r#"hx-boost="true" hx-ext="sse" sse-connect="/events""#));
-        assert!(body.contains(r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot""#));
+        assert!(body.contains(r#"src="/static/idiomorph-ext.min.js""#));
+        assert!(body.contains(r#"hx-boost="true" hx-ext="sse, morph" sse-connect="/events""#));
+        // refreshes morph the tab rather than replace it, so a link being clicked survives
+        assert!(body.contains(
+            r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
+        ));
         assert!(!body.contains("every 5s"), "no more polling");
         assert!(body.contains("n1&lt;script&gt;"), "{body}");
         assert!(!body.contains("n1<script>"));
@@ -1329,7 +1342,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                r#"hx-get="/fragments/view/deployment/web/api" hx-trigger="sse:snapshot""#
+                r#"hx-get="/fragments/view/deployment/web/api" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
             ),
             "{body}"
         );
@@ -1856,6 +1869,16 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
         assert!(body.contains("class LogView"), "the compiled TypeScript");
+        let r = authed(Method::GET, "/static/idiomorph-ext.min.js")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(
+            body.contains(r#"defineExtension("morph""#),
+            "the morph extension"
+        );
     }
 
     mod poll {

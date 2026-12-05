@@ -5,7 +5,8 @@
   "license": "Apache-2.0",
   "dependencies": {
     "htmx-ext-sse": "2.2.4",
-    "htmx.org": "2.0.11"
+    "htmx.org": "2.0.11",
+    "idiomorph": "0.8.0"
   },
   "devDependencies": {
     "typescript": "5.9.3"

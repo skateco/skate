@@ -121,6 +121,18 @@ replays scripted chunks. For the task to be spawned, `SshManager` becomes `Send`
 SSH connections opened per refresh. A 5-second interval is fine for a few nodes, and the
 flag remains for bigger clusters.
 
+### D7. Refreshes morph the page rather than replace it
+
+A refresh used to replace the refreshing container's HTML. At a 5-second interval that
+often destroyed the link being clicked, and a click was lost:
+- if the press and release straddled a swap, the browser sent the click to neither link
+- if a swap landed while the navigation was in flight, htmx showed the new page without
+  pushing its URL
+
+The container now swaps with htmx's morph extension (`idiomorph`, 0BSD, from npm like htmx),
+`hx-swap="morph:innerHTML"`, which updates only what changed, so unchanged links and rows
+keep their elements. Boosted navigation still replaces the page.
+
 ## Risks / Trade-offs
 
 - [Aborting the task might not stop `podman logs -f` on the node] → Dropping the SSH
