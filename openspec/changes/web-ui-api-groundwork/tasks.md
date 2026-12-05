@@ -24,4 +24,4 @@
 
 ## 5. Checks
 
-- [ ] 5.1 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`). Verify they pass
+- [x] 5.1 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`). Verify they pass
