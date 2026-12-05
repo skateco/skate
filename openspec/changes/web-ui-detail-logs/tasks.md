@@ -1,0 +1,26 @@
+# Tasks
+
+## 1. api
+
+- [ ] 1.1 Move `export_manifest` and `to_manifest` from `get::lister` to `api::manifest` and update their users (design D2). Verify with `cargo test`: the pinned `get` output is unchanged
+- [ ] 1.2 Add `api::workload_pods` (D2). Verify with unit tests for a Deployment's, a DaemonSet's and a CronJob's pods, and that pods of another namespace or workload are left out
+
+## 2. Detail pages
+
+- [ ] 2.1 Add `/view/{kind}/{namespace}/{name}` and its fragment, with the object's row, its pods or mounting pods, and its applied manifest; 404 for Secrets and unknown kinds; a "no longer exists" message (D1). Verify with router tests per kind group, for a removed object, and that `/view/secret/...` is 404 with no data
+- [ ] 2.2 Link each list row's name to its detail page, except Secrets (D1). Verify with router tests of the links in each tab
+
+## 3. Logs
+
+- [ ] 3.1 Make `SshManager` `Send` and `SkateDeps` `Clone`, and add the `LogSource` seam with the real implementation (D3). Verify that it compiles and the existing tests pass
+- [ ] 3.2 Add `/logs/{kind}/{namespace}/{name}?tail=`, streaming `log` events and a final `end`, in a spawned task aborted when the stream is dropped, behind a limit of 8 (D3). Verify with tests using a scripted `LogSource`: the events and their JSON, `tail` validation, 404 for other kinds, 429 past the limit, and that dropping the response aborts the task
+
+## 4. TypeScript
+
+- [ ] 4.1 Add `typescript`, `src/ui/ts/` and the `npm run build` script; make `build.rs` compile only when sources are newer than `ui.js`; serve `/static/ui.js`; update the sind and Lima build scripts (D4). Verify that a clean build produces `ui.js`, a second build compiles nothing, and a router test of its content type
+- [ ] 4.2 Write the connection indicator and the log view (D5), with the log view's markup on the pod and workload detail pages. Verify that `tsc` passes with `strict`, with router tests of the markup, and in a browser in 5.2
+
+## 5. Interval, docs and checks
+
+- [ ] 5.1 Default `--refresh-interval` to 5 (D6) and update the README for detail pages, logs and the interval. Verify with the CLI flag test and by reading the README against the spec
+- [ ] 5.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), then check in a browser against the `home` cluster, read-only: detail pages, following, pausing, downloading and leaving a pod's logs, with read-only `ps` on the node showing no `podman logs` left behind, and the indicator when `skate ui` stops. Verify they pass and note what the check found
