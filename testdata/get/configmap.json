@@ -1,0 +1,27 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "data": {
+        "LOG_LEVEL": "debug",
+        "app.conf": "a=1\n"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+        "annotations": {
+          "io.skate": "true"
+        },
+        "generation": 1,
+        "labels": {
+          "skate.io/hash": "1049ee793f7c8b1d",
+          "skate.io/name": "app-config",
+          "skate.io/namespace": "web"
+        },
+        "name": "app-config",
+        "namespace": "web"
+      }
+    }
+  ],
+  "kind": "List"
+}

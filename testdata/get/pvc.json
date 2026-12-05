@@ -1,0 +1,33 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "PersistentVolumeClaim",
+      "metadata": {
+        "annotations": {
+          "io.skate": "true",
+          "skate.io/home-node": "node-1",
+          "skate.io/uid-base": "102400000"
+        },
+        "generation": 1,
+        "labels": {
+          "skate.io/hash": "975a7f5b06ab1a17",
+          "skate.io/name": "db-data",
+          "skate.io/namespace": "web"
+        },
+        "name": "db-data",
+        "namespace": "web"
+      },
+      "spec": {
+        "resources": {
+          "requests": {
+            "storage": "1Gi"
+          }
+        },
+        "storageClassName": "fast"
+      }
+    }
+  ],
+  "kind": "List"
+}

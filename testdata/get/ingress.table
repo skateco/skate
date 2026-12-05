@@ -1,0 +1,2 @@
+ NAMESPACE  NAME  CLASS     HOSTS        ADDRESS  PORTS   AGE 
+ web        api   external  example.com           80,443  3d  

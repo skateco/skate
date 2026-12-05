@@ -1,0 +1,2 @@
+ NAMESPACE  NAME    SCHEDULE   TIMEZONE       SUSPEND  ACTIVE  LASTSCHEDULE  AGE 
+ web        backup  0 * * * *  Europe/Dublin  False    -       -             3d  

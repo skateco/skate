@@ -1,0 +1,53 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "apps/v1",
+      "kind": "DaemonSet",
+      "metadata": {
+        "annotations": {
+          "io.skate": "true"
+        },
+        "generation": 1,
+        "labels": {
+          "skate.io/hash": "453fd69a24bcb5e3",
+          "skate.io/name": "agent",
+          "skate.io/namespace": "default"
+        },
+        "name": "agent",
+        "namespace": "default"
+      },
+      "spec": {
+        "selector": {
+          "matchLabels": {
+            "app": "agent"
+          }
+        },
+        "template": {
+          "metadata": {
+            "annotations": {
+              "io.skate": "true"
+            },
+            "labels": {
+              "app": "agent",
+              "skate.io/daemonset": "agent",
+              "skate.io/name": "agent",
+              "skate.io/namespace": "default"
+            },
+            "name": "agent",
+            "namespace": "default"
+          },
+          "spec": {
+            "containers": [
+              {
+                "image": "busybox",
+                "name": "app"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "kind": "List"
+}

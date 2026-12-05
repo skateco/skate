@@ -7,7 +7,7 @@
 
 ## 2. Pin current output
 
-- [ ] 2.1 For each kind (deployment, daemonset, cronjob, pod, service, ingress, PVC, secret, configmap), add a test that pins its current table and its `-o json` output, using a fixed `created_at` (design D5). Verify: the tests pass on the unmodified code
+- [x] 2.1 For each kind (deployment, daemonset, cronjob, pod, service, ingress, PVC, secret, configmap), add a test that pins its current table and its `-o json` output, using a fixed `created_at` (design D5). Verify: the tests pass on the unmodified code
 
 ## 3. Move kinds onto api
 

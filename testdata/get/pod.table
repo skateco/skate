@@ -1,0 +1,7 @@
+ NAMESPACE  NAME          READY  STATUS    RESTARTS  AGE 
+ default    agent-node-1  1/1    Running   0         3d  
+ web        api-1         2/2    Running   2         3d  
+ web        api-2         1/2    Degraded  6         3d  
+ web        backup-123    0/1    Exited    0         3d  
+ web        solo          1/1    Running   0         3d  
+ web        stray         1/1    Running   3         3d  

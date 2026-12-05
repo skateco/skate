@@ -6,6 +6,8 @@ mod deployment;
 mod ingress;
 pub(crate) mod lister;
 mod node;
+#[cfg(test)]
+mod pinned;
 mod pod;
 pub(crate) mod pod_source;
 mod pvc;
