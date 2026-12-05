@@ -35,6 +35,8 @@ See proposal.md for why. Today each action command:
 Each function takes `&ClusterConnections` (and `&mut ClusterState` where it needs one),
 the way `api::logs` does, so the caller decides which cluster, connects once, and owns
 the prompts. Config loading and `Confirm` stay in the CLI command.
+`cordon` is the exception: it acts on one node, so it takes the `SshManager` and the
+`Cluster` and connects to that node itself, as `skate cordon` did.
 
 ### D2. Typed outcomes
 
