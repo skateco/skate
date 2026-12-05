@@ -101,10 +101,10 @@ impl Config {
             .first()
             .ok_or("no first cluster".to_string())?;
 
-        let cluster_name = self
-            .current_context
-            .clone()
-            .unwrap_or(name.unwrap_or(first.name.to_owned()));
+        // an explicit name (`--context`) wins, then the current context, then the first
+        let cluster_name = name
+            .or_else(|| self.current_context.clone())
+            .unwrap_or(first.name.to_owned());
 
         let cluster = self
             .clusters
@@ -179,6 +179,25 @@ pub fn ensure_config() -> Result<(), SkateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_context_wins_over_the_current_one() {
+        let config: Config = serde_yaml::from_str(
+            "current-context: a\nclusters:\n- name: a\n  nodes: []\n- name: b\n  nodes: []\n",
+        )
+        .unwrap();
+        assert_eq!(config.active_cluster(Some("b".into())).unwrap().name, "b");
+        assert_eq!(config.active_cluster(None).unwrap().name, "a");
+        assert!(config.active_cluster(Some("nope".into())).is_err());
+        let no_current: Config =
+            serde_yaml::from_str("clusters:\n- name: a\n  nodes: []\n- name: b\n  nodes: []\n")
+                .unwrap();
+        assert_eq!(no_current.active_cluster(None).unwrap().name, "a");
+        assert_eq!(
+            no_current.active_cluster(Some("b".into())).unwrap().name,
+            "b"
+        );
+    }
 
     #[test]
     fn old_cluster_config_defaults_admin_credentials_to_none() {

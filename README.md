@@ -427,6 +427,10 @@ to read, start from more history, or download what's arrived. Leaving the page e
 stream on the nodes; up to 8 streams can be open at once. The header shows when a page
 has lost its connection to `skate ui`.
 
+The cluster name in the header is a menu of every cluster in your skate config: choosing
+one switches the running UI, and every open page, to it. Running log streams stay on the
+cluster they started on. It doesn't change your config or the CLI's current context.
+
 Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
 `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
 an optional `?namespace=`.

@@ -14,7 +14,13 @@
 <body hx-boost="true" hx-ext="sse, morph" sse-connect="/events">
 <header>
 <span class="brand">skate</span>
-<span class="cluster" title="Cluster">{{cluster}}</span>
+<form class="cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">
+<input type="hidden" name="tab" value="{{tab}}">
+<select name="name" aria-label="Cluster" title="Cluster">
+{{#each clusters}}<option value="{{name}}"{{#if selected}} selected{{/if}}>{{name}}</option>
+{{/each}}</select>
+<noscript><button type="submit">Switch</button></noscript>
+</form>
 <span class="offline-badge" role="status">Not live, reconnecting…</span>
 <nav class="tabs">
 {{#each tabs}}<a href="{{href}}"{{#if active}} class="active" aria-current="page"{{/if}}>{{label}}</a>

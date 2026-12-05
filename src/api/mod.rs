@@ -64,14 +64,15 @@ pub(crate) struct Refreshed {
 }
 
 /// Connects to the active cluster of `config` over the deploy path and refreshes its state,
-/// as `skate get` does. The state is keyed by the config's current context.
+/// as `skate get` does. The state is that cluster's, whichever context is current.
 pub(crate) async fn refreshed_state<D: RefreshDeps>(
     deps: &D,
     config: &Config,
     context: Option<String>,
 ) -> Result<Refreshed, SkateError> {
     let mgr: Box<dyn SshManager> = deps.get();
-    let (conns, errors) = mgr.cluster_connect(config.active_cluster(context)?).await;
+    let cluster = config.active_cluster(context)?;
+    let (conns, errors) = mgr.cluster_connect(cluster).await;
     let connect_errors = errors.map(|e| e.to_string());
     let Some(conns) = conns else {
         return Ok(Refreshed {
@@ -79,12 +80,7 @@ pub(crate) async fn refreshed_state<D: RefreshDeps>(
             connect_errors,
         });
     };
-    let state = Refresh::<D>::refreshed_state(
-        &config.current_context.clone().unwrap_or_default(),
-        &conns,
-        config,
-    )
-    .await?;
+    let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config).await?;
     Ok(Refreshed {
         state: Some(state),
         connect_errors,
@@ -101,7 +97,8 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
     context: Option<String>,
 ) -> Result<Refreshed, SkateError> {
     let mgr: Box<dyn SshManager> = deps.get();
-    let (conns, errors) = mgr.cluster_connect(config.active_cluster(context)?).await;
+    let cluster = config.active_cluster(context)?;
+    let (conns, errors) = mgr.cluster_connect(cluster).await;
     let connect_errors = errors.map(|e| e.to_string());
     let Some(conns) = conns else {
         return Ok(Refreshed {
@@ -126,7 +123,7 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
         }
     }
 
-    let cluster_name = config.current_context.clone().unwrap_or_default();
+    let cluster_name = cluster.name.clone();
     let mut state = Refresh::<D>::cached_state(&cluster_name);
     state
         .reconcile_all_nodes(&cluster_name, config, &infos)
@@ -145,4 +142,90 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
         state: Some(state),
         connect_errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Cluster, Node};
+    use crate::deps::With;
+    use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors, NodeClients};
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+    use async_trait::async_trait;
+
+    /// Connects to a mock of each node of the cluster it's asked for.
+    struct Ssh;
+
+    #[async_trait]
+    impl SshManager for Ssh {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            panic!("node_connect used")
+        }
+        async fn cluster_connect(
+            &self,
+            cluster: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            let clients = cluster
+                .nodes
+                .iter()
+                .map(|n| Box::new(MockNodeClient::new(&n.name)) as Box<dyn NodeClient>)
+                .collect();
+            (Some(NodeClients { clients }), None)
+        }
+    }
+
+    struct Deps;
+    impl With<dyn SshManager> for Deps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(Ssh)
+        }
+    }
+    impl RefreshDeps for Deps {}
+
+    /// Clusters `api-ctx-a` (current, node `a1`) and `api-ctx-b` (node `b1`).
+    fn config() -> Config {
+        let cluster = |name: &str, node: &str| Cluster {
+            name: name.to_string(),
+            nodes: vec![Node {
+                name: node.to_string(),
+                host: "127.0.0.1".to_string(),
+                subnet_cidr: "20.1.0.0/16".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Config {
+            current_context: Some("api-ctx-a".to_string()),
+            clusters: vec![cluster("api-ctx-a", "a1"), cluster("api-ctx-b", "b1")],
+        }
+    }
+
+    fn names(r: Refreshed) -> Vec<String> {
+        r.state
+            .unwrap()
+            .nodes
+            .into_iter()
+            .map(|n| n.node_name)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_refresh_is_of_the_cluster_it_connects_to() {
+        let b = Some("api-ctx-b".to_string());
+        let r = refreshed_state_per_node(&Deps, &config(), b.clone())
+            .await
+            .unwrap();
+        assert_eq!(names(r), vec!["b1"]);
+        let r = refreshed_state(&Deps, &config(), b).await.unwrap();
+        assert_eq!(names(r), vec!["b1"]);
+        // without a context, the current one
+        let r = refreshed_state_per_node(&Deps, &config(), None)
+            .await
+            .unwrap();
+        assert_eq!(names(r), vec!["a1"]);
+    }
 }

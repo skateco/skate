@@ -1,3 +1,3 @@
-<p class="meta">{{#if taken_at}}Updated {{taken_at}}{{else}}{{#if error}}No refresh has succeeded yet.{{else}}Waiting for the first refresh of the cluster…{{/if}}{{/if}}</p>
+<p class="meta">{{#if taken_at}}Updated {{taken_at}}{{else}}{{#if error}}No refresh has succeeded yet.{{else}}Waiting for the first refresh of {{cluster}}…{{/if}}{{/if}}</p>
 {{#if error}}<p class="error">The last refresh failed: {{error}}</p>{{/if}}
 {{#if connect_errors}}<p class="warn">Some nodes didn't connect: {{connect_errors}}</p>{{/if}}

@@ -85,10 +85,10 @@ impl<D: UiDeps> Ui<D> {
                 .await?;
         let port = listener.local_addr()?.port();
         let mut app = AppState::new(new_token(), port, cluster.clone());
+        app.clusters = Arc::new(config.clusters.iter().map(|c| c.name.clone()).collect());
         app.log_source = Arc::new(SshLogSource {
             deps: self.deps.clone(),
             config: Arc::new(Config::load(Some(args.config.skateconfig.clone()))?),
-            context: args.config.context.clone(),
         });
         let url = format!("http://127.0.0.1:{port}/?token={}", app.token);
 
@@ -108,7 +108,7 @@ impl<D: UiDeps> Ui<D> {
         let poll = poll_forever(
             &self.deps,
             &config,
-            args.config.context.clone(),
+            app.active.subscribe(),
             Duration::from_secs(args.refresh_interval),
             &app.snapshot,
         );
@@ -125,6 +125,8 @@ impl<D: UiDeps> Ui<D> {
 /// The last refresh of the cluster, as pages show it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Snapshot {
+    /// The cluster this snapshot is of (openspec change `web-ui-cluster-switcher`, D2).
+    pub cluster: String,
     /// The refreshed cluster; `None` before the first successful refresh.
     pub state: Option<Arc<ClusterState>>,
     /// When `state` was refreshed.
@@ -151,6 +153,13 @@ impl Default for Snapshots {
 }
 
 impl Snapshots {
+    /// An empty snapshot of `cluster`, waiting for its first refresh.
+    pub(crate) fn new(cluster: &str) -> Self {
+        let s = Snapshots::default();
+        s.write().expect("snapshot lock poisoned").cluster = cluster.to_string();
+        s
+    }
+
     pub(crate) fn read(&self) -> LockResult<RwLockReadGuard<'_, Snapshot>> {
         self.current.read()
     }
@@ -175,32 +184,48 @@ impl Snapshots {
 
 type SharedSnapshot = Arc<Snapshots>;
 
+/// Refreshes the active cluster every `interval`, and at once when `active` switches to
+/// another (design D2 of `web-ui-cluster-switcher`).
 async fn poll_forever<D: RefreshDeps>(
     deps: &D,
     config: &Config,
-    context: Option<String>,
+    mut active: watch::Receiver<String>,
     interval: Duration,
     snapshot: &SharedSnapshot,
 ) {
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticker.tick().await;
-        poll_once(deps, config, context.clone(), snapshot).await;
+        tokio::select! {
+            _ = ticker.tick() => {}
+            switched = active.changed() => {
+                if switched.is_err() {
+                    // the app is gone; nothing will switch again
+                    std::future::pending::<()>().await;
+                }
+                ticker.reset();
+            }
+        }
+        let cluster = active.borrow_and_update().clone();
+        poll_once(deps, config, &cluster, snapshot).await;
     }
 }
 
-/// Refreshes the cluster once, records the result in `snapshot` and notifies event
-/// streams, failed refreshes included, so pages show the error.
+/// Refreshes `cluster` once, records the result in `snapshot` and notifies event streams,
+/// failed refreshes included, so pages show the error. A result for a cluster the snapshot
+/// no longer shows, because of a switch while refreshing, is dropped.
 pub(crate) async fn poll_once<D: RefreshDeps>(
     deps: &D,
     config: &Config,
-    context: Option<String>,
+    cluster: &str,
     snapshot: &SharedSnapshot,
 ) {
-    let result = api::refreshed_state_per_node(deps, config, context).await;
+    let result = api::refreshed_state_per_node(deps, config, Some(cluster.to_string())).await;
     {
         let mut snap = snapshot.write().expect("snapshot lock poisoned");
+        if snap.cluster != cluster {
+            return;
+        }
         match result {
             Ok(api::Refreshed {
                 state: Some(state),
@@ -230,7 +255,10 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
 pub(crate) struct AppState {
     token: Arc<String>,
     port: u16,
-    cluster: Arc<String>,
+    /// Every cluster in the config, as the header offers them.
+    clusters: Arc<Vec<String>>,
+    /// The cluster the UI shows; the poller follows it (design D2).
+    active: Arc<watch::Sender<String>>,
     templates: Arc<Handlebars<'static>>,
     pub snapshot: SharedSnapshot,
     /// Set on Ctrl-C, ending every event stream (design D4).
@@ -261,13 +289,33 @@ impl AppState {
         AppState {
             token: Arc::new(token),
             port,
-            cluster: Arc::new(cluster),
+            clusters: Arc::new(vec![cluster.clone()]),
+            active: Arc::new(watch::channel(cluster.clone()).0),
             templates: Arc::new(hb),
-            snapshot: Default::default(),
+            snapshot: Arc::new(Snapshots::new(&cluster)),
             shutdown: Arc::new(watch::channel(false).0),
             log_source: Arc::new(NoLogSource),
             log_streams: Arc::new(Semaphore::new(MAX_LOG_STREAMS)),
         }
+    }
+
+    /// Switches the UI to `cluster`: drops the old cluster's snapshot, tells open pages, and
+    /// has the poller refresh `cluster` at once (design D2). `false` for a cluster that
+    /// isn't in the config.
+    fn switch(&self, cluster: &str) -> bool {
+        if !self.clusters.iter().any(|c| c == cluster) {
+            return false;
+        }
+        if *self.active.borrow() == cluster {
+            return true;
+        }
+        *self.snapshot.write().expect("snapshot lock poisoned") = Snapshot {
+            cluster: cluster.to_string(),
+            ..Default::default()
+        };
+        self.snapshot.notify();
+        self.active.send_replace(cluster.to_string());
+        true
     }
 
     fn cookie_name(&self) -> String {
@@ -386,9 +434,8 @@ impl AppState {
         logs_url: String,
     ) -> Result<String, handlebars::RenderError> {
         let namespace = namespace.to_string();
-        let mut namespaces = self
-            .snapshot
-            .get()
+        let snap = self.snapshot.get();
+        let mut namespaces = snap
             .state
             .as_deref()
             .map(views::namespaces)
@@ -401,7 +448,15 @@ impl AppState {
         self.templates.render(
             "page",
             &PageView {
-                cluster: self.cluster.to_string(),
+                clusters: self
+                    .clusters
+                    .iter()
+                    .map(|c| NamespaceOption {
+                        selected: *c == snap.cluster,
+                        name: c.clone(),
+                    })
+                    .collect(),
+                cluster: snap.cluster,
                 tab: tab.id(),
                 tabs: Tab::ALL
                     .iter()
@@ -460,7 +515,10 @@ impl ViewParams {
 /// What the templates render. Strings are formatted here so the templates hold no logic.
 #[derive(Serialize)]
 struct PageView {
+    /// The cluster the page's data is of.
     cluster: String,
+    /// Every cluster in the config, for the switcher.
+    clusters: Vec<NamespaceOption>,
     tab: &'static str,
     tabs: Vec<TabLink>,
     namespaces: Vec<NamespaceOption>,
@@ -488,6 +546,7 @@ struct NamespaceOption {
 
 #[derive(Serialize)]
 struct StatusView {
+    cluster: String,
     taken_at: String,
     error: String,
     connect_errors: String,
@@ -496,6 +555,7 @@ struct StatusView {
 impl From<&Snapshot> for StatusView {
     fn from(snap: &Snapshot) -> Self {
         StatusView {
+            cluster: snap.cluster.clone(),
             taken_at: snap
                 .taken_at
                 .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
@@ -597,6 +657,7 @@ pub(crate) trait LogSource: Send + Sync {
     /// result once all its streams end.
     fn stream(
         &self,
+        cluster: String,
         request: api::LogRequest,
         tx: api::LogSender,
     ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>>;
@@ -608,6 +669,7 @@ struct NoLogSource;
 impl LogSource for NoLogSource {
     fn stream(
         &self,
+        _: String,
         _: api::LogRequest,
         _: api::LogSender,
     ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
@@ -615,23 +677,22 @@ impl LogSource for NoLogSource {
     }
 }
 
-/// Streams logs over the deploy path of the UI's cluster, as `skate logs -f` does.
+/// Streams logs over the deploy path of a cluster in the config, as `skate logs -f` does.
 struct SshLogSource<D> {
     deps: D,
     config: Arc<Config>,
-    context: Option<String>,
 }
 
 impl<D: UiDeps> LogSource for SshLogSource<D> {
     fn stream(
         &self,
+        cluster: String,
         request: api::LogRequest,
         tx: api::LogSender,
     ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
-        let (deps, config, context) =
-            (self.deps.clone(), self.config.clone(), self.context.clone());
+        let (deps, config) = (self.deps.clone(), self.config.clone());
         Box::pin(async move {
-            let cluster = match config.active_cluster(context) {
+            let cluster = match config.active_cluster(Some(cluster)) {
                 Ok(c) => c,
                 Err(e) => return vec![(String::new(), Err(e.to_string()))],
             };
@@ -713,7 +774,9 @@ async fn logs(
         tail,
     };
     let (tx, rx) = unbounded_channel();
-    let task = tokio::spawn(app.log_source.stream(request, tx));
+    // the stream stays on the cluster it starts on, whatever switches later (design D4)
+    let cluster = app.active.borrow().clone();
+    let task = tokio::spawn(app.log_source.stream(cluster, request, tx));
     let guard = LogStreamGuard {
         task: task.abort_handle(),
         _permit: permit,
@@ -761,6 +824,7 @@ pub(crate) fn router(app: AppState) -> Router {
         )
         .route("/api/{kind}", get(list_json))
         .route("/events", get(events))
+        .route("/cluster", axum::routing::post(switch_cluster))
         .route("/logs/{kind}/{namespace}/{name}", get(logs))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
@@ -825,13 +889,42 @@ async fn list_json(
         return (StatusCode::NOT_FOUND, "no such kind").into_response();
     };
     Json(ListJson {
-        cluster: app.cluster.to_string(),
+        cluster: snap.cluster.clone(),
         taken_at: snap.taken_at.map(|t| t.to_rfc3339()),
         error: snap.error,
         connect_errors: snap.connect_errors,
         items,
     })
     .into_response()
+}
+
+/// The cluster to switch to, and the tab to show after.
+#[derive(Debug, Deserialize)]
+struct SwitchForm {
+    name: String,
+    tab: Option<String>,
+}
+
+/// Switches the UI to another cluster in the config, then shows `tab` of it (design D3).
+async fn switch_cluster(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<SwitchForm>,
+) -> Response {
+    if !app.switch(&form.name) {
+        return (StatusCode::NOT_FOUND, "no such cluster in the config").into_response();
+    }
+    // the namespace belongs to the old cluster, so only the tab carries over
+    let tab = form
+        .tab
+        .as_deref()
+        .and_then(Tab::parse)
+        .unwrap_or(Tab::Nodes);
+    let location = format!("/?tab={}", tab.id());
+    match headers.contains_key("hx-request") {
+        true => (StatusCode::OK, [("HX-Redirect", location)]).into_response(),
+        false => Redirect::to(&location).into_response(),
+    }
 }
 
 /// Sends `event: snapshot` after each refresh until the UI shuts down (design D3, D4).
@@ -1503,16 +1596,19 @@ mod tests {
         results: Vec<(String, Result<(), String>)>,
         hold: bool,
         requests: Arc<std::sync::Mutex<Vec<api::LogRequest>>>,
+        clusters: Arc<std::sync::Mutex<Vec<String>>>,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl LogSource for ScriptedLogs {
         fn stream(
             &self,
+            cluster: String,
             request: api::LogRequest,
             tx: api::LogSender,
         ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
             let me = self.clone();
+            me.clusters.lock().unwrap().push(cluster);
             Box::pin(async move {
                 struct OnDrop(Arc<std::sync::atomic::AtomicBool>);
                 impl Drop for OnDrop {
@@ -1666,6 +1762,124 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         }
         assert!(ended, "the stream's task wasn't aborted");
         assert_eq!(open(&app).await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// An app showing `prod`, which can switch to `lab`.
+    fn switchable() -> AppState {
+        let mut app = app();
+        app.clusters = Arc::new(vec!["prod".to_string(), "lab".to_string()]);
+        app
+    }
+
+    fn switch_request(origin: Option<&str>, htmx: bool, form: &str) -> Request {
+        let mut r = authed(Method::POST, "/cluster")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(o) = origin {
+            r = r.header(header::ORIGIN, o);
+        }
+        if htmx {
+            r = r.header("HX-Request", "true");
+        }
+        r.body(Body::from(form.to_string())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_header_offers_every_cluster_and_names_the_shown_one() {
+        let body = get_ok(&switchable(), "/").await;
+        assert!(body.contains("<title>skate · prod</title>"), "{body}");
+        assert!(body.contains(r#"<form class="cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">"#), "{body}");
+        assert!(
+            body.contains(r#"<option value="prod" selected>prod</option>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<option value="lab">lab</option>"#),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_shows_the_new_cluster_everywhere() {
+        let app = switchable();
+        let origin = format!("http://127.0.0.1:{PORT}");
+        let r = switch_request(Some(&origin), true, "name=lab&tab=workloads");
+        let (status, h, _) = send(&app, r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h["HX-Redirect"], "/?tab=workloads");
+
+        let body = get_ok(&app, "/?tab=workloads").await;
+        assert!(body.contains("<title>skate · lab</title>"), "{body}");
+        assert!(
+            body.contains(r#"<option value="lab" selected>lab</option>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains("Waiting for the first refresh of lab"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("api-1"),
+            "no data of the old cluster: {body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&get_ok(&app, "/api/pods").await).unwrap();
+        assert_eq!(v["cluster"], "lab");
+        assert_eq!(v["items"], serde_json::json!([]));
+
+        // a plain form post is redirected, and switching back works
+        let r = switch_request(Some(&origin), false, "name=prod");
+        let (status, h, _) = send(&app, r).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(h[header::LOCATION], "/?tab=nodes");
+        assert_eq!(app.snapshot.get().cluster, "prod");
+    }
+
+    #[tokio::test]
+    async fn bad_switches_change_nothing() {
+        let app = switchable();
+        let origin = format!("http://127.0.0.1:{PORT}");
+        let r = switch_request(Some(&origin), true, "name=nope");
+        assert_eq!(send(&app, r).await.0, StatusCode::NOT_FOUND);
+        let r = switch_request(Some("http://evil.example"), true, "name=lab");
+        assert_eq!(send(&app, r).await.0, StatusCode::FORBIDDEN);
+        let r = switch_request(None, true, "name=lab");
+        assert_eq!(send(&app, r).await.0, StatusCode::FORBIDDEN);
+        let r = req(Method::POST, "/cluster")
+            .header(header::ORIGIN, &origin)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("name=lab"))
+            .unwrap();
+        assert_eq!(send(&app, r).await.0, StatusCode::UNAUTHORIZED);
+        let s = app.snapshot.get();
+        assert_eq!(s.cluster, "prod");
+        assert!(s.state.is_some(), "prod's data is still shown");
+    }
+
+    #[tokio::test]
+    async fn a_log_stream_stays_on_the_cluster_it_started_on() {
+        let logs = ScriptedLogs {
+            hold: true,
+            ..Default::default()
+        };
+        let mut app = switchable();
+        app.log_source = Arc::new(logs.clone());
+        let open = |app: &AppState| {
+            let r = authed(Method::GET, "/logs/pod/web/api-1")
+                .body(Body::empty())
+                .unwrap();
+            router(app.clone()).oneshot(r)
+        };
+        let before = open(&app).await.unwrap();
+        assert!(app.switch("lab"));
+        let after = open(&app).await.unwrap();
+        for _ in 0..100 {
+            if logs.clusters.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*logs.clusters.lock().unwrap(), vec!["prod", "lab"]);
+        assert!(!logs.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        drop((before, after));
     }
 
     #[tokio::test]
@@ -1952,27 +2166,41 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         }
         impl RefreshDeps for Deps {}
 
+        const CLUSTER: &str = "ui-poll-test";
+
         fn config() -> Config {
             Config {
                 current_context: Some("ui-poll-test".to_string()),
-                clusters: vec![Cluster {
-                    name: "ui-poll-test".to_string(),
-                    nodes: vec![
-                        Node {
-                            name: "node-1".to_string(),
-                            host: "127.0.0.1".to_string(),
-                            subnet_cidr: "20.1.0.0/16".to_string(),
+                clusters: vec![
+                    Cluster {
+                        name: "ui-poll-test".to_string(),
+                        nodes: vec![
+                            Node {
+                                name: "node-1".to_string(),
+                                host: "127.0.0.1".to_string(),
+                                subnet_cidr: "20.1.0.0/16".to_string(),
+                                ..Default::default()
+                            },
+                            Node {
+                                name: "node-2".to_string(),
+                                host: "127.0.0.2".to_string(),
+                                subnet_cidr: "20.2.0.0/16".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    Cluster {
+                        name: "ui-poll-b".to_string(),
+                        nodes: vec![Node {
+                            name: "b-1".to_string(),
+                            host: "127.0.0.3".to_string(),
+                            subnet_cidr: "20.3.0.0/16".to_string(),
                             ..Default::default()
-                        },
-                        Node {
-                            name: "node-2".to_string(),
-                            host: "127.0.0.2".to_string(),
-                            subnet_cidr: "20.2.0.0/16".to_string(),
-                            ..Default::default()
-                        },
-                    ],
-                    ..Default::default()
-                }],
+                        }],
+                        ..Default::default()
+                    },
+                ],
             }
         }
 
@@ -1984,21 +2212,74 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         }
 
         #[tokio::test]
+        async fn a_refresh_of_a_cluster_no_longer_shown_is_dropped() {
+            let snap: SharedSnapshot = Arc::new(Snapshots::new("ui-poll-b"));
+            let events = snap.subscribe();
+            poll_once(&Deps::connecting(true), &config(), CLUSTER, &snap).await;
+            let s = snap.get();
+            assert_eq!(s.cluster, "ui-poll-b");
+            assert!(s.state.is_none() && s.taken_at.is_none());
+            assert!(!events.has_changed().unwrap());
+        }
+
+        #[tokio::test]
+        async fn the_poller_refreshes_a_switched_to_cluster_at_once() {
+            let mut app = AppState::new(TOKEN.to_string(), PORT, CLUSTER.to_string());
+            app.clusters = Arc::new(vec![CLUSTER.to_string(), "ui-poll-b".to_string()]);
+            let deps = Deps::connecting(true);
+            let config = config();
+            let mut events = app.snapshot.subscribe();
+            // an hour between ticks: only the first tick and the switch refresh
+            let poller = poll_forever(
+                &deps,
+                &config,
+                app.active.subscribe(),
+                Duration::from_secs(3600),
+                &app.snapshot,
+            );
+            let scenario = async {
+                while app.snapshot.get().state.is_none() {
+                    events.changed().await.unwrap();
+                }
+                assert_eq!(names(&app.snapshot.get()), vec!["node-1", "node-2"]);
+
+                assert!(app.switch("ui-poll-b"));
+                // switching drops the old cluster's data and tells pages at once
+                let s = app.snapshot.get();
+                assert_eq!((s.cluster.as_str(), s.state.is_none()), ("ui-poll-b", true));
+                events.changed().await.unwrap();
+                while app.snapshot.get().state.is_none() {
+                    events.changed().await.unwrap();
+                }
+                assert_eq!(names(&app.snapshot.get()), vec!["b-1"]);
+                assert!(!app.switch("nope"));
+                assert_eq!(app.snapshot.get().cluster, "ui-poll-b");
+            };
+            tokio::select! {
+                _ = poller => unreachable!("the poller never returns"),
+                done = tokio::time::timeout(Duration::from_secs(10), scenario) => {
+                    done.expect("the poller didn't refresh the switched-to cluster in time");
+                }
+            }
+            assert_eq!(app.snapshot.get().cluster, "ui-poll-b");
+        }
+
+        #[tokio::test]
         async fn every_refresh_notifies_event_streams() {
-            let snap: SharedSnapshot = Default::default();
+            let snap: SharedSnapshot = Arc::new(Snapshots::new(CLUSTER));
             let mut events = snap.subscribe();
-            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
+            poll_once(&Deps::connecting(true), &config(), CLUSTER, &snap).await;
             assert!(events.has_changed().unwrap());
             events.mark_unchanged();
             // a failed refresh too, so pages show its error
-            poll_once(&Deps::connecting(false), &config(), None, &snap).await;
+            poll_once(&Deps::connecting(false), &config(), CLUSTER, &snap).await;
             assert!(events.has_changed().unwrap());
         }
 
         #[tokio::test]
         async fn a_refresh_fills_the_snapshot() {
-            let snap: SharedSnapshot = Default::default();
-            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
+            let snap: SharedSnapshot = Arc::new(Snapshots::new(CLUSTER));
+            poll_once(&Deps::connecting(true), &config(), CLUSTER, &snap).await;
             let s = snap.read().unwrap().clone();
             assert!(s.taken_at.is_some());
             assert_eq!(s.error, None);
@@ -2007,12 +2288,12 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
 
         #[tokio::test]
         async fn a_node_that_fails_is_marked_unhealthy_and_the_rest_still_refresh() {
-            let snap: SharedSnapshot = Default::default();
+            let snap: SharedSnapshot = Arc::new(Snapshots::new(CLUSTER));
             let deps = Deps {
                 connect: true,
                 failing_node: true,
             };
-            poll_once(&deps, &config(), None, &snap).await;
+            poll_once(&deps, &config(), CLUSTER, &snap).await;
             let s = snap.read().unwrap().clone();
             assert_eq!(s.error, None);
             assert!(s.taken_at.is_some());
@@ -2033,10 +2314,10 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
 
         #[tokio::test]
         async fn a_failed_refresh_keeps_the_last_snapshot() {
-            let snap: SharedSnapshot = Default::default();
-            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
+            let snap: SharedSnapshot = Arc::new(Snapshots::new(CLUSTER));
+            poll_once(&Deps::connecting(true), &config(), CLUSTER, &snap).await;
             let before = snap.read().unwrap().clone();
-            poll_once(&Deps::connecting(false), &config(), None, &snap).await;
+            poll_once(&Deps::connecting(false), &config(), CLUSTER, &snap).await;
             let after = snap.read().unwrap().clone();
             assert_eq!(after.error.as_deref(), Some("no node connected"));
             assert!(Arc::ptr_eq(
@@ -2045,7 +2326,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             ));
             assert_eq!(after.taken_at, before.taken_at);
 
-            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
+            poll_once(&Deps::connecting(true), &config(), CLUSTER, &snap).await;
             assert_eq!(snap.read().unwrap().error, None);
         }
     }
