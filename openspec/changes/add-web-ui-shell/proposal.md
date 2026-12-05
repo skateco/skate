@@ -16,12 +16,13 @@ local web server to show it.
   `NodeSummary` per node (status, cordon state, pod count, CPU, memory and disk).
 - `skate get node` builds its table from `NodeSummary`. Its output doesn't change.
 - A new `skate ui` command serves a web UI from the skate binary on `127.0.0.1`. It prints
-  a URL with a one-time token, and optionally opens it in the browser. The page is a shell
+  a URL with a token generated for that run, and optionally opens it in the browser. The page is a shell
   built with server-rendered HTML and htmx: a header with the cluster name and a nodes
   table that refreshes itself. It also serves the same data as JSON at `/api/nodes`.
 - The server polls the cluster on an interval (`--refresh-interval`, default 15 seconds)
   over the user's existing SSH credentials, and pages read the last snapshot, so opening
-  more tabs doesn't add SSH load.
+  more tabs doesn't add SSH load. A node that fails to report shows as Unhealthy with the
+  error while the other nodes still refresh; `skate get` keeps its strict refresh.
 
 ## Capabilities
 
