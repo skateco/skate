@@ -25,8 +25,10 @@ See proposal.md for why. Today:
 ### D1. A refresh uses the cluster it connects to
 
 Both refresh functions take the cluster's name from `config.active_cluster(context)`, the
-one they connect to, for the cached state and the reconcile. This also corrects
-`skate get --context`.
+one they connect to, for the cached state and the reconcile. Underneath that,
+`Config::active_cluster` preferred the config's current context over the name it was
+given, so `--context` was ignored by every command whenever a current context was set. An
+explicit name now wins, then the current context, then the first cluster.
 
 ### D2. The snapshot names its cluster, and the poller follows a watch channel
 

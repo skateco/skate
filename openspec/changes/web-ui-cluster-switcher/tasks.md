@@ -2,7 +2,7 @@
 
 ## 1. Refresh the chosen cluster
 
-- [ ] 1.1 Make `api::refreshed_state` and `api::refreshed_state_per_node` use the connected cluster's name for the cached state and reconcile (design D1). Verify with a test where `--context` names a cluster other than the current context and the refreshed nodes are that cluster's
+- [x] 1.1 Make `api::refreshed_state` and `api::refreshed_state_per_node` use the connected cluster's name for the cached state and reconcile, and make `Config::active_cluster` prefer an explicit name over the current context, which it ignored (design D1). Verify with a test where `--context` names a cluster other than the current context and the refreshed nodes are that cluster's
 
 ## 2. Switchable cluster
 

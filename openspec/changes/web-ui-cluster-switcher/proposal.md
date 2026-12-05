@@ -22,10 +22,10 @@ cluster switcher in the header.
   written.
 - The page title and JSON responses name the cluster they show, so a page or a script
   can tell which cluster its data came from.
-- Fix: a refresh loads and reconciles the cached state of the cluster it connects to.
-  Until now it used the config's current context even when `--context` chose another
-  cluster, so `skate get --context <other>` matched nodes against the wrong cluster. The
-  switcher depends on this.
+- Fix: `--context` now takes effect. `Config::active_cluster` preferred the config's
+  current context over the name it was given, so every command ignored `--context`
+  whenever a current context was set. The refresh also loaded the current context's cached
+  state rather than the connected cluster's. The switcher depends on both.
 - Not in this change: per-tab clusters, editing the config, and any action.
 
 ## Capabilities
