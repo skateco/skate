@@ -1,0 +1,628 @@
+//! Everyday actions: cordon, restart, run now and delete (openspec change
+//! `web-ui-actions`). A `GET` shows the confirm step and a `POST` runs the action, on the
+//! cluster the confirm step named, one action at a time, in a task a closed page can't
+//! cancel.
+use super::views::{self, Kind, Tab};
+use super::{AppState, UiDeps, html};
+use crate::api;
+use crate::config::Config;
+use crate::refresh::Refresh;
+use crate::skatelet::database::resource::ResourceType;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// What an action does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verb {
+    Cordon,
+    Uncordon,
+    Restart,
+    Run,
+    Delete,
+}
+
+impl Verb {
+    const ALL: [Verb; 5] = [
+        Verb::Cordon,
+        Verb::Uncordon,
+        Verb::Restart,
+        Verb::Run,
+        Verb::Delete,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Verb::Cordon => "cordon",
+            Verb::Uncordon => "uncordon",
+            Verb::Restart => "restart",
+            Verb::Run => "run",
+            Verb::Delete => "delete",
+        }
+    }
+
+    fn parse(id: &str) -> Option<Verb> {
+        Verb::ALL.into_iter().find(|v| v.id() == id)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Verb::Cordon => "Cordon",
+            Verb::Uncordon => "Uncordon",
+            Verb::Restart => "Restart",
+            Verb::Run => "Run now",
+            Verb::Delete => "Delete",
+        }
+    }
+
+    pub(crate) fn destructive(self) -> bool {
+        self == Verb::Delete
+    }
+}
+
+/// The actions the UI offers on `kind` (spec: Everyday actions).
+pub(crate) fn verbs(kind: Kind) -> &'static [Verb] {
+    match kind {
+        Kind::Deployment | Kind::DaemonSet => &[Verb::Restart, Verb::Delete],
+        Kind::CronJob => &[Verb::Run, Verb::Delete],
+        Kind::Service | Kind::Ingress | Kind::ConfigMap | Kind::Pvc => &[Verb::Delete],
+        Kind::Pod => &[],
+    }
+}
+
+/// What an action acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    Node(String),
+    Object {
+        kind: Kind,
+        namespace: String,
+        name: String,
+    },
+}
+
+/// An action the user may confirm: an allowed verb on a target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pending {
+    pub target: Target,
+    pub verb: Verb,
+}
+
+impl Pending {
+    fn node(name: String, verb: &str) -> Option<Pending> {
+        let verb = Verb::parse(verb).filter(|v| matches!(v, Verb::Cordon | Verb::Uncordon))?;
+        Some(Pending {
+            target: Target::Node(name),
+            verb,
+        })
+    }
+
+    fn object(kind: &str, namespace: String, name: String, verb: &str) -> Option<Pending> {
+        let kind = Kind::parse(kind)?;
+        let verb = Verb::parse(verb).filter(|v| verbs(kind).contains(v))?;
+        Some(Pending {
+            target: Target::Object {
+                kind,
+                namespace,
+                name,
+            },
+            verb,
+        })
+    }
+
+    /// The name a delete must be confirmed with.
+    fn name(&self) -> &str {
+        match &self.target {
+            Target::Node(name) => name,
+            Target::Object { name, .. } => name,
+        }
+    }
+
+    /// The target as people read it: "node slim", "Deployment shop/web".
+    fn what(&self) -> String {
+        match &self.target {
+            Target::Node(name) => format!("node {name}"),
+            Target::Object {
+                kind,
+                namespace,
+                name,
+            } => format!("{} {namespace}/{name}", kind.label()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> String {
+        match &self.target {
+            Target::Node(name) => {
+                format!(
+                    "/actions/node/{}/{}",
+                    views::query_value(name),
+                    self.verb.id()
+                )
+            }
+            Target::Object {
+                kind,
+                namespace,
+                name,
+            } => format!(
+                "/actions/{}/{}",
+                views::detail_path(*kind, namespace, name),
+                self.verb.id()
+            ),
+        }
+    }
+
+    /// The page the action is taken from.
+    fn back(&self) -> (String, &'static str) {
+        match &self.target {
+            Target::Node(_) => ("/?tab=nodes".to_string(), "Back to nodes"),
+            Target::Object {
+                kind,
+                namespace,
+                name,
+            } => (
+                format!("/view/{}", views::detail_path(*kind, namespace, name)),
+                "Back",
+            ),
+        }
+    }
+
+    /// After a delete, the list the object was in.
+    fn list(&self) -> Option<(String, String)> {
+        match (&self.target, self.verb) {
+            (
+                Target::Object {
+                    kind, namespace, ..
+                },
+                Verb::Delete,
+            ) => Some((
+                format!("/?{}", views::view_query(kind.tab(), namespace)),
+                format!("Back to {}", kind.tab().label()),
+            )),
+            _ => None,
+        }
+    }
+
+    fn action(&self, now: i64) -> Action {
+        match (&self.target, self.verb) {
+            (Target::Node(node), verb) => Action::Cordon {
+                node: node.clone(),
+                cordon: verb == Verb::Cordon,
+            },
+            (
+                Target::Object {
+                    kind,
+                    namespace,
+                    name,
+                },
+                verb,
+            ) => {
+                let (kind, namespace, name) =
+                    (kind.resource_type(), namespace.clone(), name.clone());
+                match verb {
+                    Verb::Restart => Action::Restart {
+                        kind,
+                        namespace,
+                        name,
+                    },
+                    Verb::Run => Action::RunNow {
+                        job: job_name(&name, now),
+                        namespace,
+                        name,
+                    },
+                    _ => Action::Delete {
+                        kind,
+                        namespace,
+                        name,
+                    },
+                }
+            }
+        }
+    }
+
+    /// What a successful action says, with `detail` from the runner.
+    fn done(&self, cluster: &str, detail: Option<String>) -> String {
+        let what = self.what();
+        match self.verb {
+            Verb::Cordon => format!("Cordoned {what} on {cluster}."),
+            Verb::Uncordon => format!("Uncordoned {what} on {cluster}."),
+            Verb::Restart => format!("Restarted {what} on {cluster}."),
+            Verb::Run => match detail {
+                Some(node) => format!("Started a run of {what} on {cluster}, node {node}."),
+                None => format!("Started a run of {what} on {cluster}."),
+            },
+            Verb::Delete => format!("Deleted {what} from {cluster}."),
+        }
+    }
+}
+
+/// A job name for a manual run of CronJob `cronjob`: `<cronjob>-manual-<unix seconds>`,
+/// cut to a DNS-1123 label's 63 characters by shortening the CronJob's part. The skatelet
+/// only validates it; the run's pod is named after the CronJob.
+pub(crate) fn job_name(cronjob: &str, now: i64) -> String {
+    let suffix = format!("-manual-{now}");
+    let keep = 63usize.saturating_sub(suffix.len());
+    let head: String = cronjob.chars().take(keep).collect();
+    format!("{}{suffix}", head.trim_end_matches('-'))
+}
+
+/// An action as the runner carries it out.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Action {
+    Cordon {
+        node: String,
+        cordon: bool,
+    },
+    Restart {
+        kind: ResourceType,
+        namespace: String,
+        name: String,
+    },
+    RunNow {
+        namespace: String,
+        name: String,
+        job: String,
+    },
+    Delete {
+        kind: ResourceType,
+        namespace: String,
+        name: String,
+    },
+}
+
+/// How an action went: a detail to report (the node a run started on), or one error per
+/// line, naming the node where there is one.
+pub(crate) type ActionResult = Result<Option<String>, Vec<String>>;
+
+/// Carries out actions (design D4): on the nodes in `skate ui`, a script in tests.
+pub(crate) trait ActionRunner: Send + Sync {
+    fn run(&self, cluster: String, action: Action) -> BoxFuture<'static, ActionResult>;
+}
+
+/// No runner: every action fails.
+pub(crate) struct NoActionRunner;
+
+impl ActionRunner for NoActionRunner {
+    fn run(&self, _: String, _: Action) -> BoxFuture<'static, ActionResult> {
+        Box::pin(async { Err(vec!["actions aren't available".to_string()]) })
+    }
+}
+
+/// Runs actions over SSH on a cluster in the config, through the same `api` functions as
+/// the CLI.
+pub(crate) struct SshActionRunner<D> {
+    pub deps: D,
+    pub config: Arc<Config>,
+}
+
+impl<D: UiDeps> ActionRunner for SshActionRunner<D> {
+    fn run(&self, cluster: String, action: Action) -> BoxFuture<'static, ActionResult> {
+        let (deps, config) = (self.deps.clone(), self.config.clone());
+        // The scheduler a restart goes through isn't `Send`, so the action runs on a
+        // blocking thread of its own, driven by the server's runtime.
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current()
+                    .block_on(run_over_ssh(&deps, &config, &cluster, action))
+            })
+            .await
+            .unwrap_or_else(|e| Err(one(format!("the action stopped: {e}"))))
+        })
+    }
+}
+
+fn one(e: impl ToString) -> Vec<String> {
+    vec![e.to_string()]
+}
+
+async fn run_over_ssh<D: UiDeps>(
+    deps: &D,
+    config: &Config,
+    cluster: &str,
+    action: Action,
+) -> ActionResult {
+    let cluster = config
+        .active_cluster(Some(cluster.to_string()))
+        .map_err(one)?;
+    let ssh: Box<dyn crate::deps::SshManager> = deps.get();
+    if let Action::Cordon { node, cordon } = &action {
+        api::cordon(&*ssh, cluster, node, *cordon)
+            .await
+            .map_err(one)?;
+        return Ok(None);
+    }
+    let (conns, errors) = ssh.cluster_connect(cluster).await;
+    let unreachable: Vec<String> = errors
+        .map(|e| e.errors.into_iter().map(|e| e.node_name).collect())
+        .unwrap_or_default();
+    let conns = conns.ok_or_else(|| one("no node connected"))?;
+    let state = || Refresh::<D>::refreshed_state(&cluster.name, &conns, config);
+    match action {
+        Action::Cordon { .. } => unreachable!("handled above"),
+        Action::Restart {
+            kind,
+            namespace,
+            name,
+        } => {
+            let mut state = state().await.map_err(one)?;
+            let targets =
+                api::restart_targets(&state, &kind, &namespace, Some(&name)).map_err(one)?;
+            api::restart(&conns, &mut state, &kind, &targets, false)
+                .await
+                .map_err(one)?;
+            Ok(None)
+        }
+        Action::RunNow {
+            namespace,
+            name,
+            job,
+        } => {
+            let state = state().await.map_err(one)?;
+            let node = api::run_cronjob(&conns, &state, &namespace, &name, &job, false)
+                .await
+                .map_err(one)?;
+            Ok(Some(node))
+        }
+        Action::Delete {
+            kind,
+            namespace,
+            name,
+        } => {
+            let outcome = match kind {
+                ResourceType::PersistentVolumeClaim => {
+                    let state = state().await.map_err(one)?;
+                    api::delete_pvc(&conns, &state, &namespace, &name).await
+                }
+                _ => api::delete(&conns, &kind, &namespace, &name).await,
+            }
+            .map_err(one)?;
+            let mut errors: Vec<String> = outcome
+                .nodes
+                .into_iter()
+                .filter_map(|n| Some(format!("{}: {}", n.node, n.result.err()?)))
+                .collect();
+            errors.extend(
+                unreachable
+                    .into_iter()
+                    .map(|n| format!("{n} couldn't be reached; the object may remain there")),
+            );
+            match errors.is_empty() {
+                true => Ok(None),
+                false => Err(errors),
+            }
+        }
+    }
+}
+
+/// The confirm step, or an action's outcome, as the action panel shows it.
+#[derive(Serialize, Default)]
+struct ActionView {
+    title: String,
+    post_url: String,
+    cluster: String,
+    /// The name a delete must be typed as; empty for other actions.
+    confirm_name: String,
+    destructive: bool,
+    button: String,
+    back_url: String,
+    back_label: String,
+    /// Why the last attempt was refused, shown above the confirm step.
+    refused: String,
+    outcome: Option<OutcomeView>,
+}
+
+#[derive(Serialize)]
+struct OutcomeView {
+    ok: bool,
+    message: String,
+    errors: Vec<String>,
+    link_url: String,
+    link_label: String,
+}
+
+impl AppState {
+    fn confirm_view(&self, pending: &Pending, refused: String) -> ActionView {
+        let cluster = self.snapshot.get().cluster;
+        let (back_url, back_label) = pending.back();
+        ActionView {
+            title: format!("{} {} on {cluster}?", pending.verb.label(), pending.what()),
+            post_url: pending.path(),
+            confirm_name: match pending.verb {
+                Verb::Delete => pending.name().to_string(),
+                _ => String::new(),
+            },
+            destructive: pending.verb.destructive(),
+            button: pending.verb.label().to_string(),
+            back_url,
+            back_label: back_label.to_string(),
+            refused,
+            cluster,
+            ..Default::default()
+        }
+    }
+
+    fn outcome_view(&self, pending: &Pending, cluster: &str, result: ActionResult) -> ActionView {
+        let (back_url, back_label) = pending.back();
+        let (link_url, link_label) = match (&result, pending.list()) {
+            (Ok(_), Some((url, label))) => (url, label),
+            _ => (back_url, back_label.to_string()),
+        };
+        let outcome = match result {
+            Ok(detail) => OutcomeView {
+                ok: true,
+                message: pending.done(cluster, detail),
+                errors: vec![],
+                link_url,
+                link_label,
+            },
+            Err(errors) => OutcomeView {
+                ok: false,
+                message: format!(
+                    "{} {} on {cluster} failed:",
+                    pending.verb.label(),
+                    pending.what()
+                ),
+                errors,
+                link_url,
+                link_label,
+            },
+        };
+        ActionView {
+            title: String::new(),
+            outcome: Some(outcome),
+            ..Default::default()
+        }
+    }
+
+    /// `view` in the action panel: alone for htmx, otherwise on the page it was taken from,
+    /// so the confirm step works without JavaScript (design D1).
+    fn respond(
+        &self,
+        headers: &HeaderMap,
+        status: StatusCode,
+        pending: &Pending,
+        view: &ActionView,
+    ) -> Response {
+        let panel = match self.templates.render("action", view) {
+            Ok(p) => p,
+            Err(e) => return html(Err(e)),
+        };
+        if headers.contains_key("hx-request") {
+            return (status, Html(panel)).into_response();
+        }
+        let page = match &pending.target {
+            Target::Node(_) => self.page_with(Tab::Nodes, &Default::default(), panel),
+            Target::Object {
+                kind,
+                namespace,
+                name,
+            } => self.detail_page_with(*kind, namespace, name, panel),
+        };
+        match page {
+            Ok(page) => (status, Html(page)).into_response(),
+            Err(e) => html(Err(e)),
+        }
+    }
+}
+
+/// What a confirm form posts: the cluster it was shown for, and a delete's typed name.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ActionForm {
+    cluster: String,
+    #[serde(default)]
+    confirm: String,
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "no such action").into_response()
+}
+
+pub(crate) async fn confirm_node(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path((name, verb)): Path<(String, String)>,
+) -> Response {
+    match Pending::node(name, &verb) {
+        Some(p) => app.respond(
+            &headers,
+            StatusCode::OK,
+            &p,
+            &app.confirm_view(&p, String::new()),
+        ),
+        None => not_found(),
+    }
+}
+
+pub(crate) async fn confirm_object(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, namespace, name, verb)): Path<(String, String, String, String)>,
+) -> Response {
+    match Pending::object(&kind, namespace, name, &verb) {
+        Some(p) => app.respond(
+            &headers,
+            StatusCode::OK,
+            &p,
+            &app.confirm_view(&p, String::new()),
+        ),
+        None => not_found(),
+    }
+}
+
+pub(crate) async fn run_node(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path((name, verb)): Path<(String, String)>,
+    axum::Form(form): axum::Form<ActionForm>,
+) -> Response {
+    match Pending::node(name, &verb) {
+        Some(p) => run(app, headers, p, form).await,
+        None => not_found(),
+    }
+}
+
+pub(crate) async fn run_object(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path((kind, namespace, name, verb)): Path<(String, String, String, String)>,
+    axum::Form(form): axum::Form<ActionForm>,
+) -> Response {
+    match Pending::object(&kind, namespace, name, &verb) {
+        Some(p) => run(app, headers, p, form).await,
+        None => not_found(),
+    }
+}
+
+/// Checks the confirm step (design D2, D3), then runs the action in its own task, one at a
+/// time, and wakes the poller when it ends (design D4, D5).
+async fn run(app: AppState, headers: HeaderMap, pending: Pending, form: ActionForm) -> Response {
+    let refuse = |status: StatusCode, why: String| {
+        app.respond(&headers, status, &pending, &app.confirm_view(&pending, why))
+    };
+    let active = app.active.borrow().clone();
+    if form.cluster != active {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "The UI switched to {active} after this was shown for {}. Nothing was changed; confirm again to act on {active}.",
+                form.cluster
+            ),
+        );
+    }
+    if pending.verb == Verb::Delete && form.confirm != pending.name() {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Type {} exactly to delete it. Nothing was deleted.",
+                pending.name()
+            ),
+        );
+    }
+    let Ok(lock) = app.action_lock.clone().try_lock_owned() else {
+        return refuse(
+            StatusCode::CONFLICT,
+            "Another action is running. Nothing was changed; try again when it ends.".to_string(),
+        );
+    };
+    let action = pending.action(chrono::Utc::now().timestamp());
+    let (runner, wake, cluster) = (app.actions.clone(), app.refresh_now.clone(), form.cluster);
+    let task_cluster = cluster.clone();
+    // a dropped request drops this handler, not the task (design D4)
+    let task = tokio::spawn(async move {
+        let _lock = lock;
+        let result = runner.run(task_cluster, action).await;
+        wake.notify_one();
+        result
+    });
+    let result = task
+        .await
+        .unwrap_or_else(|e| Err(vec![format!("the action stopped: {e}")]));
+    let status = match result {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    };
+    let view = app.outcome_view(&pending, &cluster, result);
+    app.respond(&headers, status, &pending, &view)
+}

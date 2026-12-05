@@ -3,6 +3,7 @@
 //! The server binds to 127.0.0.1, gates every request on a per-run token (design D4) and
 //! serves pages rendered from the last cluster snapshot, which a poller beside it refreshes
 //! on an interval (design D2).
+mod actions;
 mod views;
 
 use crate::api::{self, Filter, NodeSummary};
@@ -29,7 +30,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use views::{Kind, Tab};
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
@@ -38,6 +39,7 @@ const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
 const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
 const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
+const ACTION_TEMPLATE: &str = include_str!("ui/templates/action.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const UI_JS: &str = include_str!("ui/static/ui.js");
@@ -90,6 +92,10 @@ impl<D: UiDeps> Ui<D> {
             deps: self.deps.clone(),
             config: Arc::new(Config::load(Some(args.config.skateconfig.clone()))?),
         });
+        app.actions = Arc::new(actions::SshActionRunner {
+            deps: self.deps.clone(),
+            config: Arc::new(Config::load(Some(args.config.skateconfig.clone()))?),
+        });
         let url = format!("http://127.0.0.1:{port}/?token={}", app.token);
 
         println!("Serving the skate UI for cluster {cluster} at:\n\n    {url}\n");
@@ -109,6 +115,7 @@ impl<D: UiDeps> Ui<D> {
             &self.deps,
             &config,
             app.active.subscribe(),
+            &app.refresh_now,
             Duration::from_secs(args.refresh_interval),
             &app.snapshot,
         );
@@ -184,12 +191,14 @@ impl Snapshots {
 
 type SharedSnapshot = Arc<Snapshots>;
 
-/// Refreshes the active cluster every `interval`, and at once when `active` switches to
-/// another (design D2 of `web-ui-cluster-switcher`).
+/// Refreshes the active cluster every `interval`, at once when `active` switches to
+/// another (design D2 of `web-ui-cluster-switcher`), and at once after an action
+/// (`refresh_now`, design D5 of `web-ui-actions`).
 async fn poll_forever<D: RefreshDeps>(
     deps: &D,
     config: &Config,
     mut active: watch::Receiver<String>,
+    refresh_now: &Notify,
     interval: Duration,
     snapshot: &SharedSnapshot,
 ) {
@@ -205,6 +214,7 @@ async fn poll_forever<D: RefreshDeps>(
                 }
                 ticker.reset();
             }
+            _ = refresh_now.notified() => ticker.reset(),
         }
         let cluster = active.borrow_and_update().clone();
         poll_once(deps, config, &cluster, snapshot).await;
@@ -267,6 +277,12 @@ pub(crate) struct AppState {
     log_source: Arc<dyn LogSource>,
     /// Permits for concurrent log streams (design D3).
     log_streams: Arc<Semaphore>,
+    /// Carries out actions (design D4 of `web-ui-actions`).
+    actions: Arc<dyn actions::ActionRunner>,
+    /// Held while an action runs, so only one runs at a time.
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wakes the poller for a refresh at once.
+    refresh_now: Arc<Notify>,
 }
 
 impl AppState {
@@ -278,6 +294,7 @@ impl AppState {
             ("nodes", NODES_TEMPLATE),
             ("sections", SECTIONS_TEMPLATE),
             ("detail", DETAIL_TEMPLATE),
+            ("action", ACTION_TEMPLATE),
         ] {
             hb.register_template_string(name, template)
                 .unwrap_or_else(|e| panic!("{name} template should parse: {e}"));
@@ -296,6 +313,9 @@ impl AppState {
             shutdown: Arc::new(watch::channel(false).0),
             log_source: Arc::new(NoLogSource),
             log_streams: Arc::new(Semaphore::new(MAX_LOG_STREAMS)),
+            actions: Arc::new(actions::NoActionRunner),
+            action_lock: Default::default(),
+            refresh_now: Default::default(),
         }
     }
 
@@ -358,6 +378,16 @@ impl AppState {
 
     /// The full page with `tab` showing, filtered to `filter`'s namespace.
     fn page(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
+        self.page_with(tab, filter, String::new())
+    }
+
+    /// The full page with `tab` showing, and `panel` in its action panel.
+    fn page_with(
+        &self,
+        tab: Tab,
+        filter: &Filter,
+        panel: String,
+    ) -> Result<String, handlebars::RenderError> {
         let namespace = filter.namespace();
         let fragment_url = format!(
             "/fragments/{}{}",
@@ -368,14 +398,16 @@ impl AppState {
             }
         );
         let body = self.fragment(tab, filter)?;
-        self.layout(
+        self.layout(Layout {
             tab,
             namespace,
-            String::new(),
+            heading: String::new(),
             fragment_url,
             body,
-            String::new(),
-        )
+            logs_url: String::new(),
+            actions: vec![],
+            panel,
+        })
     }
 
     /// The refreshing part of `kind` `name`'s detail page (design D1).
@@ -406,34 +438,57 @@ impl AppState {
         namespace: &str,
         name: &str,
     ) -> Result<String, handlebars::RenderError> {
+        self.detail_page_with(kind, namespace, name, String::new())
+    }
+
+    /// The detail page of `kind` `name`, with `panel` in its action panel.
+    fn detail_page_with(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        name: &str,
+        panel: String,
+    ) -> Result<String, handlebars::RenderError> {
         let path = views::detail_path(kind, namespace, name);
         let logs_url = match kind.has_logs() {
             true => format!("/logs/{path}"),
             false => String::new(),
         };
-        self.layout(
-            kind.tab(),
+        let actions = actions::verbs(kind)
+            .iter()
+            .map(|&verb| {
+                let pending = actions::Pending {
+                    target: actions::Target::Object {
+                        kind,
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                    },
+                    verb,
+                };
+                ActionLink {
+                    url: pending.path(),
+                    label: verb.label(),
+                    destructive: verb.destructive(),
+                }
+            })
+            .collect();
+        self.layout(Layout {
+            tab: kind.tab(),
             namespace,
-            format!("{} {namespace}/{name}", kind.label()),
-            format!("/fragments/view/{path}"),
-            self.detail_fragment(kind, namespace, name)?,
+            heading: format!("{} {namespace}/{name}", kind.label()),
+            fragment_url: format!("/fragments/view/{path}"),
+            body: self.detail_fragment(kind, namespace, name)?,
             logs_url,
-        )
+            actions,
+            panel,
+        })
     }
 
-    /// A page: the header with `tab` current and `namespace` chosen, an optional
-    /// `heading`, and `body` in the container that re-fetches `fragment_url` after each
-    /// refresh.
-    fn layout(
-        &self,
-        tab: Tab,
-        namespace: &str,
-        heading: String,
-        fragment_url: String,
-        body: String,
-        logs_url: String,
-    ) -> Result<String, handlebars::RenderError> {
-        let namespace = namespace.to_string();
+    /// A page: the header with `tab` current and `namespace` chosen, an optional heading
+    /// and actions, the action panel, and `body` in the container that re-fetches
+    /// `fragment_url` after each refresh.
+    fn layout(&self, l: Layout) -> Result<String, handlebars::RenderError> {
+        let namespace = l.namespace.to_string();
         let snap = self.snapshot.get();
         let mut namespaces = snap
             .state
@@ -457,13 +512,13 @@ impl AppState {
                     })
                     .collect(),
                 cluster: snap.cluster,
-                tab: tab.id(),
+                tab: l.tab.id(),
                 tabs: Tab::ALL
                     .iter()
                     .map(|t| TabLink {
                         label: t.label(),
                         href: format!("/?{}", views::view_query(*t, &namespace)),
-                        active: *t == tab,
+                        active: *t == l.tab,
                     })
                     .collect(),
                 namespaces: namespaces
@@ -473,13 +528,36 @@ impl AppState {
                         name: n,
                     })
                     .collect(),
-                heading,
-                fragment_url,
-                body,
-                logs_url,
+                heading: l.heading,
+                actions: l.actions,
+                panel: l.panel,
+                fragment_url: l.fragment_url,
+                body: l.body,
+                logs_url: l.logs_url,
             },
         )
     }
+}
+
+/// What [`AppState::layout`] puts on a page.
+struct Layout<'a> {
+    tab: Tab,
+    namespace: &'a str,
+    heading: String,
+    fragment_url: String,
+    body: String,
+    logs_url: String,
+    actions: Vec<ActionLink>,
+    /// The action panel's content, already escaped by its own template.
+    panel: String,
+}
+
+/// A button that opens an action's confirm step.
+#[derive(Serialize)]
+struct ActionLink {
+    url: String,
+    label: &'static str,
+    destructive: bool,
 }
 
 fn html(rendered: Result<String, handlebars::RenderError>) -> Response {
@@ -524,6 +602,10 @@ struct PageView {
     namespaces: Vec<NamespaceOption>,
     /// A detail page's object, as `namespace/name`; empty on a tab.
     heading: String,
+    /// A detail page's actions.
+    actions: Vec<ActionLink>,
+    /// The action panel's content, already escaped by its own template.
+    panel: String,
     fragment_url: String,
     /// The tab's rendered fragment, already escaped by its own template.
     body: String,
@@ -601,6 +683,8 @@ struct NodeRow {
     memory: String,
     disk: String,
     skatelet: String,
+    /// Cordon, or Uncordon if it's cordoned.
+    action: ActionLink,
 }
 
 const MISSING: &str = "–";
@@ -631,6 +715,21 @@ impl From<&NodeSummary> for NodeRow {
                 _ => MISSING.to_string(),
             },
             skatelet: n.skatelet_version.clone().unwrap_or(MISSING.to_string()),
+            action: {
+                let verb = match n.cordoned {
+                    true => actions::Verb::Uncordon,
+                    false => actions::Verb::Cordon,
+                };
+                let pending = actions::Pending {
+                    target: actions::Target::Node(n.name.clone()),
+                    verb,
+                };
+                ActionLink {
+                    url: pending.path(),
+                    label: verb.label(),
+                    destructive: false,
+                }
+            },
         }
     }
 }
@@ -826,6 +925,14 @@ pub(crate) fn router(app: AppState) -> Router {
         .route("/events", get(events))
         .route("/cluster", axum::routing::post(switch_cluster))
         .route("/logs/{kind}/{namespace}/{name}", get(logs))
+        .route(
+            "/actions/node/{name}/{verb}",
+            get(actions::confirm_node).post(actions::run_node),
+        )
+        .route(
+            "/actions/{kind}/{namespace}/{name}/{verb}",
+            get(actions::confirm_object).post(actions::run_object),
+        )
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
         .route("/static/ui.js", get(ui_js))
@@ -2234,6 +2341,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                 &deps,
                 &config,
                 app.active.subscribe(),
+                &app.refresh_now,
                 Duration::from_secs(3600),
                 &app.snapshot,
             );
@@ -2262,6 +2370,35 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                 }
             }
             assert_eq!(app.snapshot.get().cluster, "ui-poll-b");
+        }
+
+        #[tokio::test]
+        async fn the_poller_refreshes_at_once_when_woken() {
+            let app = AppState::new(TOKEN.to_string(), PORT, CLUSTER.to_string());
+            let (deps, config) = (Deps::connecting(true), config());
+            let mut events = app.snapshot.subscribe();
+            // an hour between ticks: only the first tick and the wake-up refresh
+            let poller = poll_forever(
+                &deps,
+                &config,
+                app.active.subscribe(),
+                &app.refresh_now,
+                Duration::from_secs(3600),
+                &app.snapshot,
+            );
+            let scenario = async {
+                events.changed().await.unwrap();
+                let first = app.snapshot.get().taken_at;
+                app.refresh_now.notify_one();
+                events.changed().await.unwrap();
+                assert!(app.snapshot.get().taken_at > first);
+            };
+            tokio::select! {
+                _ = poller => unreachable!("the poller never returns"),
+                done = tokio::time::timeout(Duration::from_secs(10), scenario) => {
+                    done.expect("woken poller didn't refresh")
+                }
+            }
         }
 
         #[tokio::test]
@@ -2355,5 +2492,493 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         let c = Cli::try_parse_from(["ui"]).unwrap();
         assert_eq!((c.ui.port, c.ui.refresh_interval, c.ui.open), (0, 5, false));
         assert!(Cli::try_parse_from(["ui", "--refresh-interval", "0"]).is_err());
+    }
+
+    /// Router tests of everyday actions (openspec change `web-ui-actions`).
+    mod action_routes {
+        use super::*;
+        use crate::skatelet::database::resource::ResourceType;
+        use actions::{Action, ActionResult, ActionRunner};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Records each action, answers with `result`, and with `hold`, waits for it first.
+        #[derive(Clone)]
+        struct Scripted {
+            calls: Arc<Mutex<Vec<(String, Action)>>>,
+            result: ActionResult,
+            hold: Option<Arc<Notify>>,
+            finished: Arc<AtomicBool>,
+        }
+
+        impl Scripted {
+            fn answering(result: ActionResult) -> Self {
+                Scripted {
+                    calls: Default::default(),
+                    result,
+                    hold: None,
+                    finished: Default::default(),
+                }
+            }
+
+            fn calls(&self) -> Vec<(String, Action)> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+
+        impl ActionRunner for Scripted {
+            fn run(&self, cluster: String, action: Action) -> BoxFuture<'static, ActionResult> {
+                self.calls.lock().unwrap().push((cluster, action));
+                let (result, hold, finished) = (
+                    self.result.clone(),
+                    self.hold.clone(),
+                    self.finished.clone(),
+                );
+                Box::pin(async move {
+                    if let Some(h) = hold {
+                        h.notified().await;
+                    }
+                    finished.store(true, Ordering::SeqCst);
+                    result
+                })
+            }
+        }
+
+        fn with_runner(runner: &Scripted) -> AppState {
+            let mut app = switchable();
+            app.actions = Arc::new(runner.clone());
+            app
+        }
+
+        fn post(path: &str, origin: Option<&str>, htmx: bool, form: &str) -> Request {
+            let mut r = authed(Method::POST, path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(o) = origin {
+                r = r.header(header::ORIGIN, o);
+            }
+            if htmx {
+                r = r.header("HX-Request", "true");
+            }
+            r.body(Body::from(form.to_string())).unwrap()
+        }
+
+        fn same_origin() -> Option<&'static str> {
+            Some(Box::leak(
+                format!("http://127.0.0.1:{PORT}").into_boxed_str(),
+            ))
+        }
+
+        async fn htmx_get(app: &AppState, path: &str) -> (StatusCode, String) {
+            let r = authed(Method::GET, path)
+                .header("HX-Request", "true")
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, body) = send(app, r).await;
+            (status, body)
+        }
+
+        #[tokio::test]
+        async fn the_confirm_step_names_the_action_object_and_cluster() {
+            let app = with_runner(&Scripted::answering(Ok(None)));
+            let (status, body) = htmx_get(&app, "/actions/deployment/web/api/restart").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("Restart Deployment web/api on prod?"),
+                "{body}"
+            );
+            assert!(
+                body.contains(r#"<input type="hidden" name="cluster" value="prod">"#),
+                "{body}"
+            );
+            assert!(!body.contains(r#"name="confirm""#), "{body}");
+            assert!(
+                !body.contains("<html"),
+                "an htmx request gets the panel alone"
+            );
+
+            let (_, body) = htmx_get(&app, "/actions/configmap/web/app-config/delete").await;
+            assert!(
+                body.contains("Delete ConfigMap web/app-config on prod?"),
+                "{body}"
+            );
+            assert!(
+                body.contains("Type <code>app-config</code> to confirm"),
+                "{body}"
+            );
+            assert!(body.contains(r#"name="confirm""#), "{body}");
+        }
+
+        #[tokio::test]
+        async fn without_javascript_the_confirm_step_is_on_its_page() {
+            let app = with_runner(&Scripted::answering(Ok(None)));
+            let body = get_ok(&app, "/actions/deployment/web/api/restart").await;
+            assert!(body.contains("<title>skate · prod</title>"), "{body}");
+            assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+            assert!(
+                body.contains("Restart Deployment web/api on prod?"),
+                "{body}"
+            );
+            let body = get_ok(&app, "/actions/node/n1%3Cscript%3E/uncordon").await;
+            assert!(
+                body.contains("Uncordon node n1&lt;script&gt; on prod?"),
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn only_the_spec_s_actions_exist() {
+            let app = with_runner(&Scripted::answering(Ok(None)));
+            for path in [
+                "/actions/pod/web/api-1.web/delete",
+                "/actions/pod/web/api-1.web/restart",
+                "/actions/deployment/web/api/run",
+                "/actions/cronjob/web/nightly/restart",
+                "/actions/service/web/api/restart",
+                "/actions/secret/web/db/delete",
+                "/actions/node/n1/delete",
+                "/actions/node/n1/restart",
+                "/actions/deployment/web/api/scale",
+            ] {
+                let (status, _) = htmx_get(&app, path).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+                let (status, _, _) = send(
+                    &app,
+                    post(path, same_origin(), true, "cluster=prod&confirm=api"),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "POST {path}");
+            }
+        }
+
+        #[tokio::test]
+        async fn each_action_reaches_the_runner_with_its_cluster_and_object() {
+            let runner = Scripted::answering(Ok(None));
+            let app = with_runner(&runner);
+            for (path, form) in [
+                ("/actions/node/n1%3Cscript%3E/cordon", "cluster=prod"),
+                ("/actions/node/n1/uncordon", "cluster=prod"),
+                ("/actions/deployment/web/api/restart", "cluster=prod"),
+                ("/actions/daemonset/web/agent/restart", "cluster=prod"),
+                ("/actions/cronjob/web/nightly/run", "cluster=prod"),
+                (
+                    "/actions/pvc/web/db-data/delete",
+                    "cluster=prod&confirm=db-data",
+                ),
+            ] {
+                let (status, _, body) = send(&app, post(path, same_origin(), true, form)).await;
+                assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            }
+            let calls = runner.calls();
+            assert!(calls.iter().all(|(c, _)| c == "prod"), "{calls:?}");
+            let actions: Vec<Action> = calls.into_iter().map(|(_, a)| a).collect();
+            assert_eq!(
+                actions[..4],
+                [
+                    Action::Cordon {
+                        node: "n1<script>".into(),
+                        cordon: true
+                    },
+                    Action::Cordon {
+                        node: "n1".into(),
+                        cordon: false
+                    },
+                    Action::Restart {
+                        kind: ResourceType::Deployment,
+                        namespace: "web".into(),
+                        name: "api".into()
+                    },
+                    Action::Restart {
+                        kind: ResourceType::DaemonSet,
+                        namespace: "web".into(),
+                        name: "agent".into()
+                    },
+                ]
+            );
+            match &actions[4] {
+                Action::RunNow {
+                    namespace,
+                    name,
+                    job,
+                } => {
+                    assert_eq!((namespace.as_str(), name.as_str()), ("web", "nightly"));
+                    assert!(job.starts_with("nightly-manual-"), "{job}");
+                }
+                a => panic!("{a:?}"),
+            }
+            assert_eq!(
+                actions[5],
+                Action::Delete {
+                    kind: ResourceType::PersistentVolumeClaim,
+                    namespace: "web".into(),
+                    name: "db-data".into()
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn the_outcome_reports_success_or_each_node_s_error() {
+            let runner = Scripted::answering(Ok(Some("slop".into())));
+            let app = with_runner(&runner);
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/cronjob/web/nightly/run",
+                    same_origin(),
+                    true,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("Started a run of CronJob web/nightly on prod, node slop."),
+                "{body}"
+            );
+
+            let runner = Scripted::answering(Err(vec![
+                "n2: podman exploded".into(),
+                "n3 couldn't be reached; the object may remain there".into(),
+            ]));
+            let app = with_runner(&runner);
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/deployment/web/api/delete",
+                    same_origin(),
+                    true,
+                    "cluster=prod&confirm=api",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert!(
+                body.contains("Delete Deployment web/api on prod failed:"),
+                "{body}"
+            );
+            assert!(body.contains("<li>n2: podman exploded</li>"), "{body}");
+            assert!(body.contains("n3 couldn&#x27;t be reached"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn a_delete_links_back_to_its_list() {
+            let app = with_runner(&Scripted::answering(Ok(None)));
+            let (_, _, body) = send(
+                &app,
+                post(
+                    "/actions/configmap/web/app-config/delete",
+                    same_origin(),
+                    true,
+                    "cluster=prod&confirm=app-config",
+                ),
+            )
+            .await;
+            assert!(
+                body.contains("Deleted ConfigMap web/app-config from prod."),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<a href="/?tab&#x3D;config&amp;namespace&#x3D;web">Back to Config</a>"#
+                ),
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_delete_needs_the_name_typed() {
+            let runner = Scripted::answering(Ok(None));
+            let app = with_runner(&runner);
+            for form in ["cluster=prod&confirm=ap", "cluster=prod"] {
+                let (status, _, body) = send(
+                    &app,
+                    post(
+                        "/actions/configmap/web/app-config/delete",
+                        same_origin(),
+                        true,
+                        form,
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+                assert!(body.contains("Type app-config exactly"), "{body}");
+                assert!(body.contains(r#"name="confirm""#), "asks again: {body}");
+            }
+            assert!(runner.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_action_shown_for_another_cluster_is_refused() {
+            let runner = Scripted::answering(Ok(None));
+            let app = with_runner(&runner);
+            assert!(app.switch("lab"));
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/deployment/web/api/restart",
+                    same_origin(),
+                    true,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.contains("The UI switched to lab"), "{body}");
+            assert!(runner.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn actions_need_the_cookie_and_the_same_origin() {
+            let runner = Scripted::answering(Ok(None));
+            let app = with_runner(&runner);
+            let path = "/actions/deployment/web/api/restart";
+            let (status, _, _) = send(
+                &app,
+                post(path, Some("http://evil.example"), true, "cluster=prod"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let (status, _, _) = send(&app, post(path, None, true, "cluster=prod")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let r = req(Method::POST, path)
+                .header(header::ORIGIN, format!("http://127.0.0.1:{PORT}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from("cluster=prod"))
+                .unwrap();
+            let (status, _, _) = send(&app, r).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(runner.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn one_action_at_a_time_and_a_closed_page_doesn_t_cancel_it() {
+            let mut runner = Scripted::answering(Ok(None));
+            let hold = Arc::new(Notify::new());
+            runner.hold = Some(hold.clone());
+            let app = with_runner(&runner);
+            let path = "/actions/deployment/web/api/restart";
+            let first = tokio::spawn(send_owned(
+                app.clone(),
+                post(path, same_origin(), true, "cluster=prod"),
+            ));
+            for _ in 0..1000 {
+                if !runner.calls().is_empty() || first.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(!first.is_finished(), "{:?}", first.await);
+            assert_eq!(runner.calls().len(), 1);
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/cronjob/web/nightly/run",
+                    same_origin(),
+                    true,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(body.contains("Another action is running"), "{body}");
+
+            // the page goes away while the restart runs
+            first.abort();
+            let _ = first.await;
+            assert!(!runner.finished.load(Ordering::SeqCst));
+            hold.notify_one();
+            // the restart still finishes, and wakes the poller
+            tokio::time::timeout(Duration::from_secs(5), app.refresh_now.notified())
+                .await
+                .expect("a finished action wakes the poller");
+            assert!(runner.finished.load(Ordering::SeqCst));
+            // and the next action may run
+            hold.notify_one();
+            let (status, _, _) = send(
+                &app,
+                post(
+                    "/actions/cronjob/web/nightly/run",
+                    same_origin(),
+                    true,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+
+        async fn send_owned(app: AppState, r: Request) -> (StatusCode, HeaderMap, String) {
+            send(&app, r).await
+        }
+
+        #[tokio::test]
+        async fn without_javascript_the_outcome_is_on_its_page() {
+            let app = with_runner(&Scripted::answering(Ok(None)));
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/node/n1%3Cscript%3E/uncordon",
+                    same_origin(),
+                    false,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("<title>skate · prod</title>"), "{body}");
+            assert!(
+                body.contains("Uncordoned node n1&lt;script&gt; on prod."),
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn detail_pages_offer_their_kind_s_actions() {
+            let app = app();
+            let body = get_ok(&app, "/view/deployment/web/api").await;
+            assert!(
+                body.contains(r##"<a class="button" href="/actions/deployment/web/api/restart" hx-get="/actions/deployment/web/api/restart" hx-target="#action-panel" hx-push-url="false">Restart</a>"##),
+                "{body}"
+            );
+            assert!(
+                body.contains(
+                    r#"<a class="button danger" href="/actions/deployment/web/api/delete""#
+                ),
+                "{body}"
+            );
+            let body = get_ok(&app, "/view/service/web/api").await;
+            assert!(!body.contains("/restart"), "{body}");
+            assert!(body.contains("/actions/service/web/api/delete"), "{body}");
+            let body = get_ok(&app, "/view/pod/web/api-1.web").await;
+            assert!(!body.contains(r#"<nav class="actions""#), "{body}");
+            assert!(
+                body.contains(r#"<div id="action-panel" aria-live="polite"></div>"#),
+                "{body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn node_rows_offer_cordon_or_uncordon() {
+            let body = get_ok(&app(), "/fragments/nodes").await;
+            assert!(
+                body.contains(r#"href="/actions/node/n1%3Cscript%3E/uncordon""#),
+                "the fixture's node is cordoned: {body}"
+            );
+            assert!(body.contains(">Uncordon</a>"), "{body}");
+            assert!(!body.contains(">Cordon</a>"), "{body}");
+        }
+
+        #[test]
+        fn a_run_s_job_name_fits_a_dns_label() {
+            assert_eq!(
+                actions::job_name("nightly", 1733400000),
+                "nightly-manual-1733400000"
+            );
+            let long = "a".repeat(70);
+            let name = actions::job_name(&long, 1733400000);
+            assert_eq!(name.len(), 63);
+            assert!(name.ends_with("-manual-1733400000"));
+            let dashed = format!("{}-b", "a".repeat(44));
+            assert!(!actions::job_name(&dashed, 1733400000).contains("--"));
+        }
     }
 }

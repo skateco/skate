@@ -155,7 +155,7 @@ impl Kind {
         )
     }
 
-    fn resource_type(self) -> ResourceType {
+    pub(crate) fn resource_type(self) -> ResourceType {
         match self {
             Kind::Deployment => ResourceType::Deployment,
             Kind::DaemonSet => ResourceType::DaemonSet,

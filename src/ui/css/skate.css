@@ -143,3 +143,79 @@ body.offline .offline-badge { display: inline; }
   padding: 2px 4px;
 }
 .cluster select:hover, .cluster select:focus { color: var(--fg); border-color: var(--line); }
+/* everyday actions (openspec change web-ui-actions) */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+a.button, .confirm button {
+  display: inline-block;
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 10px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+a.button:hover, .confirm button:hover { border-color: var(--muted); border-bottom-style: solid; }
+a.button.danger, .confirm button.danger { color: var(--bad); border-color: var(--bad); }
+.actions { display: flex; gap: 8px; margin: 0 0 16px; }
+/* delete is set apart from the other actions */
+.actions .danger { margin-left: 16px; }
+.actions .danger:first-child { margin-left: 0; }
+td a.button { font-size: 12px; padding: 0 8px; }
+#action-panel:not(:empty) { margin: 0 0 24px; }
+.confirm, .outcome {
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--header);
+  max-width: 640px;
+}
+.confirm.danger { border-color: var(--bad); }
+.confirm .title { font-weight: 600; margin: 0 0 8px; }
+.confirm label { display: block; margin: 0 0 12px; color: var(--muted); }
+.confirm input {
+  display: block;
+  margin-top: 4px;
+  font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 8px;
+  width: 100%;
+  max-width: 360px;
+}
+.confirm .buttons { display: flex; gap: 12px; align-items: center; }
+.confirm .buttons a { color: var(--muted); }
+.confirm button:disabled { opacity: 0.6; cursor: progress; }
+.confirm .warn { margin: 0 0 12px; }
+.outcome p { margin: 0 0 8px; }
+.outcome p:last-child { margin: 0; }
+.outcome ul { margin: 0 0 8px; padding-left: 20px; }
+.outcome.ok { border-color: var(--good); }
+.outcome.ok > p:first-child { color: var(--good); font-weight: 600; }
+.outcome.failed { border-color: var(--bad); }
+.outcome.failed > p:first-child { color: var(--bad); font-weight: 600; }
+/* htmx adds .htmx-request to the form while its action runs */
+.confirm .spinner, .confirm .running { display: none; color: var(--muted); }
+.confirm.htmx-request .spinner, .confirm.htmx-request .running { display: inline-block; }
+.spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--line);
+  border-top-color: var(--muted);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }

@@ -242,3 +242,13 @@ new MutationObserver(stopDetachedViews).observe(document.body, {
 window.addEventListener("pagehide", () => {
   for (const view of views.values()) view.stop();
 });
+
+// Actions (openspec change web-ui-actions): bring the confirm step or the outcome into
+// view, with focus on what to do next, so a keyboard user lands on it.
+document.addEventListener("htmx:afterSwap", (e) => {
+  const target = (e as CustomEvent<{ target?: HTMLElement }>).detail?.target;
+  if (target?.id !== "action-panel") return;
+  target.scrollIntoView({ block: "nearest" });
+  const next = target.querySelector<HTMLElement>("input[name=confirm], button, a");
+  next?.focus();
+});

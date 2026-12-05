@@ -66,12 +66,15 @@ not by reading the channel again, so a switch mid-action can't redirect it.
 - The handler spawns the action, holding the lock guard inside the task, and awaits the
   `JoinHandle`. If the client goes away, the handler future is dropped but the task runs
   to the end.
+- The scheduler that a restart goes through isn't `Send` (its plugins are `dyn` traits
+  without `Send`), so the SSH runner runs each action on a blocking thread with
+  `Handle::block_on`, rather than making the scheduler `Send`.
 
 ### D5. Outcome and refresh
 
 - The response is an outcome fragment in the actions panel:
-  - a success line, such as "Restarted deployment shop/web on home", or "Started job
-    `nightly-manual-1733400000` on slop"
+  - a success line, such as "Restarted Deployment shop/web on home.", or "Started a run
+    of CronJob shop/nightly on home, node slop."
   - or the error, listing each node's error
 - For delete, nodes that weren't reachable count as failures: "slim couldn't be reached;
   the object may remain there".
@@ -90,13 +93,18 @@ not by reading the channel again, so a switch mid-action can't redirect it.
 
 ### D7. Run-now job name
 
-`<cronjob>-manual-<unix seconds>`. If that's longer than a pod name allows, the CronJob
-part is cut short so the suffix stays. The builder checks the skatelet's limit.
+`<cronjob>-manual-<unix seconds>`, cut to a DNS-1123 label's 63 characters by shortening
+the CronJob's part. The skatelet only validates this name: the run's pod is named after the
+CronJob (`crn-<name>.<namespace>`), so the outcome names the CronJob and node, not the
+job.
 
 ## Risks / Trade-offs
 
 - [A restart's request can run for minutes] → The spinner stays and the action finishes
   even if the tab goes (D4). htmx's default timeout is none.
+- [htmx doesn't swap error responses by default, so a 400 or 409 would show nothing] →
+  The page's htmx config swaps 4xx and 5xx responses too, so refusals and failures show
+  in the panel.
 - [The `schedule_resources` progress for a restart prints in the terminal running `skate
   ui`] → Acceptable until the apply change, as noted in `web-ui-api-actions`.
 - [Testing against `home`, the user's real cluster] → The browser check runs only on
