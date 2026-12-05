@@ -1,17 +1,17 @@
 mod all;
-mod configmap;
-mod cronjob;
-mod daemonset;
-mod deployment;
-mod ingress;
+pub(crate) mod configmap;
+pub(crate) mod cronjob;
+pub(crate) mod daemonset;
+pub(crate) mod deployment;
+pub(crate) mod ingress;
 pub(crate) mod lister;
 mod node;
 #[cfg(test)]
 mod pinned;
-mod pod;
-mod pvc;
-mod secret;
-mod service;
+pub(crate) mod pod;
+pub(crate) mod pvc;
+pub(crate) mod secret;
+pub(crate) mod service;
 
 use crate::admin_session::AdminSession;
 use crate::api;

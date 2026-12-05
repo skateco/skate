@@ -7,19 +7,30 @@
 <title>skate · {{cluster}}</title>
 <link rel="stylesheet" href="/static/skate.css">
 <script src="/static/htmx.min.js"></script>
+<script src="/static/sse.min.js"></script>
 </head>
-<body>
+<body hx-boost="true" hx-ext="sse" sse-connect="/events">
 <header>
 <span class="brand">skate</span>
 <span class="cluster" title="Cluster">{{cluster}}</span>
+<nav class="tabs">
+{{#each tabs}}<a href="{{href}}"{{#if active}} class="active" aria-current="page"{{/if}}>{{label}}</a>
+{{/each}}</nav>
+<form class="namespace" action="/" method="get" hx-get="/" hx-trigger="change" hx-target="body" hx-push-url="true">
+<input type="hidden" name="tab" value="{{tab}}">
+<label>Namespace
+<select name="namespace">
+<option value="">All</option>
+{{#each namespaces}}<option value="{{name}}"{{#if selected}} selected{{/if}}>{{name}}</option>
+{{/each}}</select>
+</label>
+<noscript><button type="submit">Show</button></noscript>
+</form>
 </header>
 <main>
-<section>
-<h1>Nodes</h1>
-<div id="nodes" hx-get="/fragments/nodes" hx-trigger="every 5s">
-{{> nodes}}
+<div id="tab" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot">
+{{{body}}}
 </div>
-</section>
 </main>
 </body>
 </html>

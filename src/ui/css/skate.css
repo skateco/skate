@@ -60,3 +60,26 @@ th { color: var(--muted); font-weight: 600; }
 .status-unhealthy { color: var(--bad); }
 .status-unknown { color: var(--muted); }
 .message { color: var(--muted); font-size: 12px; }
+header { flex-wrap: wrap; }
+.tabs { display: flex; gap: 4px; }
+.tabs a {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 2px 10px;
+  border-radius: 6px;
+}
+.tabs a:hover { color: var(--fg); }
+.tabs a.active { color: var(--fg); background: var(--bg); font-weight: 600; }
+.namespace { margin-left: auto; color: var(--muted); }
+.namespace select {
+  margin-left: 6px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+section + section { margin-top: 28px; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+.empty { color: var(--muted); margin: 0; }

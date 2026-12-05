@@ -3,28 +3,39 @@
 //! The server binds to 127.0.0.1, gates every request on a per-run token (design D4) and
 //! serves pages rendered from the last cluster snapshot, which a poller beside it refreshes
 //! on an interval (design D2).
-use crate::api::{self, NodeSummary};
+mod views;
+
+use crate::api::{self, Filter, NodeSummary};
 use crate::config::Config;
 use crate::errors::SkateError;
 use crate::refresh::RefreshDeps;
 use crate::skate::ConfigFileArgs;
+use crate::state::state::ClusterState;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum::routing::get;
 use chrono::{DateTime, Local};
 use clap::Args;
+use futures::Stream;
 use handlebars::Handlebars;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
+use tokio::sync::watch;
+use views::Tab;
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
+const STATUS_TEMPLATE: &str = include_str!("ui/templates/status.hbs");
 const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
+const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
+const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const SKATE_CSS: &str = include_str!("ui/css/skate.css");
 
 #[derive(Debug, Clone, Args)]
@@ -75,9 +86,13 @@ impl<D: UiDeps> Ui<D> {
             open_browser(&url);
         }
 
-        let server = axum::serve(listener, router(app.clone())).with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+        // Event streams never end by themselves, so tell them to before draining (design D4).
+        let shutdown = app.shutdown.clone();
+        let server =
+            axum::serve(listener, router(app.clone())).with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                shutdown.send_replace(true);
+            });
         let poll = poll_forever(
             &self.deps,
             &config,
@@ -98,16 +113,55 @@ impl<D: UiDeps> Ui<D> {
 /// The last refresh of the cluster, as pages show it.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Snapshot {
-    pub nodes: Vec<NodeSummary>,
-    /// When `nodes` was refreshed; `None` before the first successful refresh.
+    /// The refreshed cluster; `None` before the first successful refresh.
+    pub state: Option<Arc<ClusterState>>,
+    /// When `state` was refreshed.
     pub taken_at: Option<DateTime<Local>>,
-    /// Why the latest refresh failed, if it did. `nodes` then holds the previous one.
+    /// Why the latest refresh failed, if it did. `state` then holds the previous one.
     pub error: Option<String>,
     /// Nodes that didn't connect on the latest successful refresh.
     pub connect_errors: Option<String>,
 }
 
-type SharedSnapshot = Arc<RwLock<Snapshot>>;
+/// The current snapshot, and a counter of refreshes that event streams watch (design D3).
+pub(crate) struct Snapshots {
+    current: RwLock<Snapshot>,
+    refreshed: watch::Sender<u64>,
+}
+
+impl Default for Snapshots {
+    fn default() -> Self {
+        Snapshots {
+            current: Default::default(),
+            refreshed: watch::channel(0).0,
+        }
+    }
+}
+
+impl Snapshots {
+    pub(crate) fn read(&self) -> LockResult<RwLockReadGuard<'_, Snapshot>> {
+        self.current.read()
+    }
+
+    pub(crate) fn write(&self) -> LockResult<RwLockWriteGuard<'_, Snapshot>> {
+        self.current.write()
+    }
+
+    fn get(&self) -> Snapshot {
+        self.read().expect("snapshot lock poisoned").clone()
+    }
+
+    /// Tells event streams the snapshot changed.
+    fn notify(&self) {
+        self.refreshed.send_modify(|n| *n += 1);
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.refreshed.subscribe()
+    }
+}
+
+type SharedSnapshot = Arc<Snapshots>;
 
 async fn poll_forever<D: RefreshDeps>(
     deps: &D,
@@ -124,7 +178,8 @@ async fn poll_forever<D: RefreshDeps>(
     }
 }
 
-/// Refreshes the cluster once and records the result in `snapshot`.
+/// Refreshes the cluster once, records the result in `snapshot` and notifies event
+/// streams, failed refreshes included, so pages show the error.
 pub(crate) async fn poll_once<D: RefreshDeps>(
     deps: &D,
     config: &Config,
@@ -132,28 +187,31 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
     snapshot: &SharedSnapshot,
 ) {
     let result = api::refreshed_state_per_node(deps, config, context).await;
-    let mut snap = snapshot.write().expect("snapshot lock poisoned");
-    match result {
-        Ok(api::Refreshed {
-            state: Some(state),
-            connect_errors,
-        }) => {
-            snap.nodes = api::node_summaries(&state);
-            snap.taken_at = Some(Local::now());
-            snap.error = None;
-            snap.connect_errors = connect_errors;
+    {
+        let mut snap = snapshot.write().expect("snapshot lock poisoned");
+        match result {
+            Ok(api::Refreshed {
+                state: Some(state),
+                connect_errors,
+            }) => {
+                snap.state = Some(Arc::new(state));
+                snap.taken_at = Some(Local::now());
+                snap.error = None;
+                snap.connect_errors = connect_errors;
+            }
+            Ok(api::Refreshed {
+                state: None,
+                connect_errors,
+            }) => {
+                snap.error = Some(match connect_errors {
+                    Some(e) => format!("no node connected:\n{e}"),
+                    None => "no node connected".to_string(),
+                });
+            }
+            Err(e) => snap.error = Some(e.to_string()),
         }
-        Ok(api::Refreshed {
-            state: None,
-            connect_errors,
-        }) => {
-            snap.error = Some(match connect_errors {
-                Some(e) => format!("no node connected:\n{e}"),
-                None => "no node connected".to_string(),
-            });
-        }
-        Err(e) => snap.error = Some(e.to_string()),
     }
+    snapshot.notify();
 }
 
 #[derive(Clone)]
@@ -163,24 +221,31 @@ pub(crate) struct AppState {
     cluster: Arc<String>,
     templates: Arc<Handlebars<'static>>,
     pub snapshot: SharedSnapshot,
+    /// Set on Ctrl-C, ending every event stream (design D4).
+    shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl AppState {
     pub(crate) fn new(token: String, port: u16, cluster: String) -> Self {
         let mut hb = Handlebars::new();
         hb.set_strict_mode(true);
-        hb.register_template_string("page", PAGE_TEMPLATE)
-            .expect("page template should parse");
-        hb.register_template_string("nodes", NODES_TEMPLATE)
-            .expect("nodes template should parse");
-        hb.register_partial("nodes", NODES_TEMPLATE)
-            .expect("nodes partial should parse");
+        for (name, template) in [
+            ("page", PAGE_TEMPLATE),
+            ("nodes", NODES_TEMPLATE),
+            ("sections", SECTIONS_TEMPLATE),
+        ] {
+            hb.register_template_string(name, template)
+                .unwrap_or_else(|e| panic!("{name} template should parse: {e}"));
+        }
+        hb.register_partial("status", STATUS_TEMPLATE)
+            .expect("status partial should parse");
         AppState {
             token: Arc::new(token),
             port,
             cluster: Arc::new(cluster),
             templates: Arc::new(hb),
             snapshot: Default::default(),
+            shutdown: Arc::new(watch::channel(false).0),
         }
     }
 
@@ -189,47 +254,175 @@ impl AppState {
         format!("skate_ui_{}", self.port)
     }
 
-    fn view(&self) -> NodesView {
-        let snap = self
-            .snapshot
-            .read()
-            .expect("snapshot lock poisoned")
-            .clone();
-        NodesView {
-            cluster: self.cluster.to_string(),
-            taken_at: snap
-                .taken_at
-                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_default(),
-            error: snap.error.unwrap_or_default(),
-            connect_errors: snap.connect_errors.unwrap_or_default(),
-            nodes: snap.nodes.iter().map(NodeRow::from).collect(),
+    /// `tab`'s body for `filter` from the current snapshot.
+    fn fragment(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
+        let snap = self.snapshot.get();
+        let status = StatusView::from(&snap);
+        match tab {
+            Tab::Nodes => self.templates.render(
+                "nodes",
+                &NodesView {
+                    status,
+                    nodes: snap
+                        .state
+                        .as_deref()
+                        .map(api::node_summaries)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(NodeRow::from)
+                        .collect(),
+                },
+            ),
+            _ => self.templates.render(
+                "sections",
+                &SectionsView {
+                    status,
+                    sections: snap
+                        .state
+                        .as_deref()
+                        .map(|s| views::sections(tab, s, filter))
+                        .unwrap_or_default(),
+                },
+            ),
         }
     }
 
-    fn render(&self, template: &str) -> Response {
-        match self.templates.render(template, &self.view()) {
-            Ok(html) => Html(html).into_response(),
-            Err(e) => {
-                log::error!("failed to render {template}: {e}");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to render the page",
-                )
-                    .into_response()
-            }
+    /// The full page with `tab` showing, filtered to `filter`'s namespace.
+    fn page(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
+        let namespace = filter.namespace().to_string();
+        let mut namespaces = self
+            .snapshot
+            .get()
+            .state
+            .as_deref()
+            .map(views::namespaces)
+            .unwrap_or_default();
+        // keep a chosen namespace selectable while it has nothing in it
+        if !namespace.is_empty() && !namespaces.contains(&namespace) {
+            namespaces.push(namespace.clone());
+            namespaces.sort();
+        }
+        self.templates.render(
+            "page",
+            &PageView {
+                cluster: self.cluster.to_string(),
+                tab: tab.id(),
+                tabs: Tab::ALL
+                    .iter()
+                    .map(|t| TabLink {
+                        label: t.label(),
+                        href: format!("/?{}", views::view_query(*t, &namespace)),
+                        active: *t == tab,
+                    })
+                    .collect(),
+                namespaces: namespaces
+                    .into_iter()
+                    .map(|n| NamespaceOption {
+                        selected: n == namespace,
+                        name: n,
+                    })
+                    .collect(),
+                fragment_url: format!(
+                    "/fragments/{}{}",
+                    tab.id(),
+                    match namespace.as_str() {
+                        "" => String::new(),
+                        ns => format!("?namespace={}", views::query_value(ns)),
+                    }
+                ),
+                body: self.fragment(tab, filter)?,
+            },
+        )
+    }
+}
+
+fn html(rendered: Result<String, handlebars::RenderError>) -> Response {
+    match rendered {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            log::error!("failed to render the UI: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to render the page",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The tab and namespace a page or fragment shows, from its query string.
+#[derive(Debug, Default, Deserialize)]
+struct ViewParams {
+    tab: Option<String>,
+    namespace: Option<String>,
+}
+
+impl ViewParams {
+    fn filter(&self) -> Filter {
+        Filter {
+            namespace: self.namespace.clone().filter(|n| !n.is_empty()),
+            name: None,
         }
     }
 }
 
 /// What the templates render. Strings are formatted here so the templates hold no logic.
 #[derive(Serialize)]
-struct NodesView {
+struct PageView {
     cluster: String,
+    tab: &'static str,
+    tabs: Vec<TabLink>,
+    namespaces: Vec<NamespaceOption>,
+    fragment_url: String,
+    /// The tab's rendered fragment, already escaped by its own template.
+    body: String,
+}
+
+#[derive(Serialize)]
+struct TabLink {
+    label: &'static str,
+    href: String,
+    active: bool,
+}
+
+#[derive(Serialize)]
+struct NamespaceOption {
+    name: String,
+    selected: bool,
+}
+
+#[derive(Serialize)]
+struct StatusView {
     taken_at: String,
     error: String,
     connect_errors: String,
+}
+
+impl From<&Snapshot> for StatusView {
+    fn from(snap: &Snapshot) -> Self {
+        StatusView {
+            taken_at: snap
+                .taken_at
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default(),
+            error: snap.error.clone().unwrap_or_default(),
+            connect_errors: snap.connect_errors.clone().unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct NodesView {
+    #[serde(flatten)]
+    status: StatusView,
     nodes: Vec<NodeRow>,
+}
+
+#[derive(Serialize)]
+struct SectionsView {
+    #[serde(flatten)]
+    status: StatusView,
+    sections: Vec<views::Section>,
 }
 
 #[derive(Serialize)]
@@ -278,49 +471,104 @@ impl From<&NodeSummary> for NodeRow {
     }
 }
 
+/// A kind's list as JSON: its `api` summaries as `items`, with the snapshot's time.
 #[derive(Serialize)]
-struct NodesJson {
+struct ListJson {
     cluster: String,
     taken_at: Option<String>,
     error: Option<String>,
     connect_errors: Option<String>,
-    nodes: Vec<NodeSummary>,
+    items: serde_json::Value,
 }
 
 pub(crate) fn router(app: AppState) -> Router {
     Router::new()
         .route("/", get(page))
-        .route("/fragments/nodes", get(nodes_fragment))
-        .route("/api/nodes", get(nodes_json))
+        .route("/fragments/{tab}", get(fragment))
+        .route("/api/{kind}", get(list_json))
+        .route("/events", get(events))
         .route("/static/htmx.min.js", get(htmx_js))
+        .route("/static/sse.min.js", get(sse_js))
         .route("/static/skate.css", get(skate_css))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
 
-async fn page(State(app): State<AppState>) -> Response {
-    app.render("page")
+async fn page(State(app): State<AppState>, Query(params): Query<ViewParams>) -> Response {
+    let tab = match params.tab.as_deref() {
+        None | Some("") => Tab::Nodes,
+        Some(id) => match Tab::parse(id) {
+            Some(t) => t,
+            None => return (StatusCode::NOT_FOUND, "no such tab").into_response(),
+        },
+    };
+    html(app.page(tab, &params.filter()))
 }
 
-async fn nodes_fragment(State(app): State<AppState>) -> Response {
-    app.render("nodes")
+async fn fragment(
+    State(app): State<AppState>,
+    Path(tab): Path<String>,
+    Query(params): Query<ViewParams>,
+) -> Response {
+    match Tab::parse(&tab) {
+        Some(tab) => html(app.fragment(tab, &params.filter())),
+        None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
+    }
 }
 
-async fn nodes_json(State(app): State<AppState>) -> Json<NodesJson> {
-    let snap = app.snapshot.read().expect("snapshot lock poisoned").clone();
-    Json(NodesJson {
+async fn list_json(
+    State(app): State<AppState>,
+    Path(kind): Path<String>,
+    Query(params): Query<ViewParams>,
+) -> Response {
+    let snap = app.snapshot.get();
+    let empty = ClusterState::default();
+    let state = snap.state.as_deref().unwrap_or(&empty);
+    let Some(items) = views::items_json(&kind, state, &params.filter()) else {
+        return (StatusCode::NOT_FOUND, "no such kind").into_response();
+    };
+    Json(ListJson {
         cluster: app.cluster.to_string(),
         taken_at: snap.taken_at.map(|t| t.to_rfc3339()),
         error: snap.error,
         connect_errors: snap.connect_errors,
-        nodes: snap.nodes,
+        items,
     })
+    .into_response()
+}
+
+/// Sends `event: snapshot` after each refresh until the UI shuts down (design D3, D4).
+async fn events(State(app): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let streams = (app.snapshot.subscribe(), app.shutdown.subscribe());
+    let stream = futures::stream::unfold(streams, |(mut refreshed, mut shutdown)| async move {
+        if *shutdown.borrow() {
+            return None;
+        }
+        tokio::select! {
+            changed = refreshed.changed() => {
+                changed.ok()?;
+                let n = *refreshed.borrow_and_update();
+                // an event with no data isn't dispatched, so carry the refresh count
+                let event = Event::default().event("snapshot").data(n.to_string());
+                Some((Ok(event), (refreshed, shutdown)))
+            }
+            _ = shutdown.changed() => None,
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 async fn htmx_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         HTMX_JS,
+    )
+}
+
+async fn sse_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        SSE_JS,
     )
 }
 
@@ -467,33 +715,106 @@ fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skatelet::system::DiskInfo;
+    use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
+    use crate::test_helpers::objects::{node_state, stored_record};
+    use crate::util::SkateLabels;
     use axum::body::{Body, to_bytes};
+    use futures::StreamExt;
+    use std::collections::BTreeMap;
     use tower::ServiceExt;
 
     const PORT: u16 = 7375;
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A running pod `name` in `namespace`, with `labels` beside its name and namespace.
+    fn pod(
+        name: &str,
+        namespace: &str,
+        status: PodmanPodStatus,
+        labels: &[(SkateLabels, &str)],
+    ) -> PodmanPodInfo {
+        let mut l = BTreeMap::from([
+            (SkateLabels::Name.to_string(), name.to_string()),
+            (SkateLabels::Namespace.to_string(), namespace.to_string()),
+        ]);
+        l.extend(labels.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        PodmanPodInfo {
+            id: format!("id-{name}"),
+            name: format!("{name}.{namespace}"),
+            status,
+            created: Local::now(),
+            labels: l,
+            containers: None,
+        }
+    }
+
+    /// One cordoned node `n1<script>` running Deployment `api` (two pods) in `web`, with a
+    /// Service, an Ingress, a PVC, a ConfigMap and a Secret there, and skate's own DNS pod.
+    fn state() -> ClusterState {
+        let mut n = node_state("n1<script>");
+        let hi = n.host_info.as_mut().unwrap();
+        hi.skatelet_version = Some("1.2.0".to_string());
+        let si = hi.system_info.as_mut().unwrap();
+        si.cordoned = true;
+        si.num_cpus = 4;
+        si.cpu_usage = 12.4;
+        si.used_memory_mib = 1024;
+        si.total_memory_mib = 4096;
+        si.root_disk = Some(DiskInfo {
+            available_space_mib: 30 * 1024,
+            total_space_mib: 40 * 1024,
+            disk_kind: "ssd".to_string(),
+        });
+        si.resources = [
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+            "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  ports: [{port: 80}]\n",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules: [{host: example.com}]\n",
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: db-data, namespace: web}\nspec:\n  storageClassName: skate-local\n",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app-config, namespace: web}\ndata: {LOG_LEVEL: debug}\n",
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: hunter2}\n",
+        ]
+        .iter()
+        .map(|y| stored_record(y, |_| {}))
+        .collect();
+        si.pods = Some(vec![
+            pod(
+                "api-1",
+                "web",
+                PodmanPodStatus::Running,
+                &[(SkateLabels::Deployment, "api")],
+            ),
+            pod(
+                "api-2",
+                "web",
+                PodmanPodStatus::Exited,
+                &[(SkateLabels::Deployment, "api")],
+            ),
+            pod("coredns", "skate", PodmanPodStatus::Running, &[]),
+        ]);
+        ClusterState {
+            cluster_name: "prod".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![n],
+        }
+    }
 
     fn app() -> AppState {
         let app = AppState::new(TOKEN.to_string(), PORT, "prod".to_string());
         {
             let mut s = app.snapshot.write().unwrap();
             s.taken_at = Some(Local::now());
-            s.nodes = vec![NodeSummary {
-                name: "n1<script>".to_string(),
-                status: "Healthy".to_string(),
-                message: String::new(),
-                cordoned: true,
-                pods: 3,
-                cpus: Some(4),
-                cpu_usage_percent: Some(12.4),
-                memory_used_mib: Some(1024),
-                memory_total_mib: Some(4096),
-                disk_available_mib: Some(30 * 1024),
-                disk_total_mib: Some(40 * 1024),
-                skatelet_version: Some("1.2.0".to_string()),
-            }];
+            s.state = Some(Arc::new(state()));
         }
         app
+    }
+
+    async fn get_ok(app: &AppState, path: &str) -> String {
+        let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+        let (status, _, body) = send(app, r).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        body
     }
 
     fn req(method: Method, path: &str) -> axum::http::request::Builder {
@@ -542,7 +863,15 @@ mod tests {
 
     #[tokio::test]
     async fn requests_without_the_cookie_get_401_and_no_data() {
-        for path in ["/", "/api/nodes", "/fragments/nodes", "/static/skate.css"] {
+        for path in [
+            "/",
+            "/api/nodes",
+            "/api/pods",
+            "/fragments/nodes",
+            "/fragments/workloads",
+            "/events",
+            "/static/skate.css",
+        ] {
             let r = req(Method::GET, path).body(Body::empty()).unwrap();
             let (status, _, body) = send(&app(), r).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -634,14 +963,105 @@ mod tests {
 
     #[tokio::test]
     async fn page_renders_the_shell_and_escapes_node_names() {
-        let r = authed(Method::GET, "/").body(Body::empty()).unwrap();
-        let (status, _, body) = send(&app(), r).await;
-        assert_eq!(status, StatusCode::OK);
+        let body = get_ok(&app(), "/").await;
         assert!(body.contains("<title>skate · prod</title>"), "{body}");
         assert!(body.contains(r#"src="/static/htmx.min.js""#));
-        assert!(body.contains(r#"hx-get="/fragments/nodes""#));
+        assert!(body.contains(r#"src="/static/sse.min.js""#));
+        assert!(body.contains(r#"hx-boost="true" hx-ext="sse" sse-connect="/events""#));
+        assert!(body.contains(r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot""#));
+        assert!(!body.contains("every 5s"), "no more polling");
         assert!(body.contains("n1&lt;script&gt;"), "{body}");
         assert!(!body.contains("n1<script>"));
+        // a link per tab, the nodes tab current (handlebars escapes `=`; browsers decode it)
+        assert!(
+            body.contains(
+                r#"<a href="/?tab&#x3D;nodes" class="active" aria-current="page">Nodes</a>"#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#"<a href="/?tab&#x3D;workloads">Workloads</a>"#));
+        // every namespace in the snapshot is an option, none chosen
+        assert!(body.contains(r#"<option value="">All</option>"#));
+        assert!(body.contains(r#"<option value="skate">skate</option>"#));
+        assert!(body.contains(r#"<option value="web">web</option>"#));
+    }
+
+    #[tokio::test]
+    async fn page_keeps_the_tab_and_namespace_in_its_links_and_form() {
+        let body = get_ok(&app(), "/?tab=workloads&namespace=web").await;
+        assert!(
+            body.contains(
+                r#"<a href="/?tab&#x3D;workloads&amp;namespace&#x3D;web" class="active""#
+            ),
+            "{body}"
+        );
+        assert!(body.contains(r#"<a href="/?tab&#x3D;config&amp;namespace&#x3D;web">Config</a>"#));
+        assert!(body.contains(r#"<input type="hidden" name="tab" value="workloads">"#));
+        assert!(body.contains(r#"<option value="web" selected>web</option>"#));
+        assert!(
+            body.contains(r#"hx-get="/fragments/workloads?namespace&#x3D;web""#),
+            "{body}"
+        );
+        // the tab's body is inline
+        assert!(body.contains("<h2>Deployments</h2>"), "{body}");
+        // a chosen namespace with nothing in it stays selectable
+        let body = get_ok(&app(), "/?tab=storage&namespace=empty").await;
+        assert!(body.contains(r#"<option value="empty" selected>empty</option>"#));
+        assert!(
+            body.contains("No PersistentVolumeClaims in empty."),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_tabs_and_kinds_are_404() {
+        for path in ["/?tab=nope", "/fragments/nope", "/api/nope"] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            assert_eq!(send(&app(), r).await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workloads_tab_lists_deployments_and_pods_with_their_node() {
+        let body = get_ok(&app(), "/fragments/workloads").await;
+        assert!(!body.contains("<html"), "a fragment, not a page");
+        for want in [
+            "<h2>Deployments</h2>",
+            "<th>READY</th>",
+            "<td>api</td><td>1/2</td>",
+            "<h2>Pods</h2>",
+            "<th>NODE</th>",
+            "<td>api-1</td>",
+            "<td>Exited</td>",
+            "<td>n1&lt;script&gt;</td>",
+            "No DaemonSets.",
+            "No CronJobs.",
+            "Updated ",
+        ] {
+            assert!(body.contains(want), "missing {want}: {body}");
+        }
+        // skate's own pods only with the skate namespace chosen
+        assert!(!body.contains("coredns"), "{body}");
+        let body = get_ok(&app(), "/fragments/workloads?namespace=skate").await;
+        assert!(body.contains("<td>coredns</td>"), "{body}");
+        assert!(!body.contains("api-1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn networking_storage_and_config_tabs_list_their_kinds() {
+        let body = get_ok(&app(), "/fragments/networking?namespace=web").await;
+        assert!(body.contains("<h2>Services</h2>") && body.contains("<h2>Ingresses</h2>"));
+        assert!(body.contains("<td>example.com</td>"), "{body}");
+        let body = get_ok(&app(), "/fragments/storage").await;
+        assert!(
+            body.contains("<td>db-data</td><td>skate-local</td>"),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/config").await;
+        assert!(body.contains("<td>app-config</td>"), "{body}");
+        assert!(body.contains("<th>KEYS</th>"), "{body}");
+        assert!(body.contains("<td>password</td>"), "{body}");
+        assert!(!body.contains("hunter2"), "no secret values: {body}");
     }
 
     #[tokio::test]
@@ -674,6 +1094,12 @@ mod tests {
             .unwrap();
         let (_, _, body) = send(&app, r).await;
         assert!(body.contains("Waiting for the first refresh"), "{body}");
+        let body = get_ok(&app, "/fragments/workloads").await;
+        assert!(body.contains("Waiting for the first refresh"), "{body}");
+        assert!(
+            !body.contains("<h2>"),
+            "no empty tables before a refresh: {body}"
+        );
 
         app.snapshot.write().unwrap().error = Some("ssh <timeout>".to_string());
         let r = authed(Method::GET, "/fragments/nodes")
@@ -696,11 +1122,68 @@ mod tests {
         assert_eq!(h[header::CONTENT_TYPE], "application/json");
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["cluster"], "prod");
-        assert_eq!(v["nodes"][0]["name"], "n1<script>");
-        assert_eq!(v["nodes"][0]["pods"], 3);
-        assert_eq!(v["nodes"][0]["cordoned"], true);
+        assert_eq!(v["items"][0]["name"], "n1<script>");
+        assert_eq!(v["items"][0]["pods"], 3);
+        assert_eq!(v["items"][0]["cordoned"], true);
         assert!(v["taken_at"].is_string());
         assert!(v["error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn every_kind_is_json_filtered_by_namespace() {
+        let json = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        let v = json(get_ok(&app(), "/api/pods?namespace=web").await);
+        let names: Vec<&str> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"api-1") && names.contains(&"api-2"), "{v}");
+        assert_eq!(v["items"][0]["node"], "n1<script>");
+        assert!(v["taken_at"].is_string());
+        for kind in [
+            "deployments",
+            "daemonsets",
+            "cronjobs",
+            "services",
+            "ingresses",
+            "pvcs",
+            "configmaps",
+        ] {
+            let v = json(get_ok(&app(), &format!("/api/{kind}")).await);
+            assert!(v["items"].is_array(), "{kind}: {v}");
+            assert!(v["items"][0].get("manifest").is_none(), "{kind}: {v}");
+        }
+        let body = get_ok(&app(), "/api/secrets").await;
+        assert!(!body.contains("hunter2"), "{body}");
+        assert_eq!(json(body)["items"][0]["keys"][0], "password");
+    }
+
+    #[tokio::test]
+    async fn events_announce_each_refresh_and_end_on_shutdown() {
+        let app = app();
+        let r = authed(Method::GET, "/events").body(Body::empty()).unwrap();
+        let res = router(app.clone()).oneshot(r).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let mut body = res.into_body().into_data_stream();
+
+        app.snapshot.notify();
+        let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("an event after a refresh")
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.contains("event: snapshot\ndata: 1\n"), "{text}");
+
+        app.shutdown.send_replace(true);
+        let end = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("the stream ends on shutdown");
+        assert!(end.is_none(), "{end:?}");
     }
 
     #[tokio::test]
@@ -717,6 +1200,13 @@ mod tests {
             .unwrap();
         let (_, h, _) = send(&app(), r).await;
         assert_eq!(h[header::CONTENT_TYPE], "text/css; charset=utf-8");
+        let r = authed(Method::GET, "/static/sse.min.js")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(body.contains("sse-connect"), "the SSE extension");
     }
 
     mod poll {
@@ -814,6 +1304,25 @@ mod tests {
             }
         }
 
+        fn names(s: &Snapshot) -> Vec<String> {
+            api::node_summaries(s.state.as_deref().unwrap())
+                .into_iter()
+                .map(|n| n.name)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn every_refresh_notifies_event_streams() {
+            let snap: SharedSnapshot = Default::default();
+            let mut events = snap.subscribe();
+            poll_once(&Deps::connecting(true), &config(), None, &snap).await;
+            assert!(events.has_changed().unwrap());
+            events.mark_unchanged();
+            // a failed refresh too, so pages show its error
+            poll_once(&Deps::connecting(false), &config(), None, &snap).await;
+            assert!(events.has_changed().unwrap());
+        }
+
         #[tokio::test]
         async fn a_refresh_fills_the_snapshot() {
             let snap: SharedSnapshot = Default::default();
@@ -821,10 +1330,7 @@ mod tests {
             let s = snap.read().unwrap().clone();
             assert!(s.taken_at.is_some());
             assert_eq!(s.error, None);
-            assert_eq!(
-                s.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
-                vec!["node-1", "node-2"]
-            );
+            assert_eq!(names(&s), vec!["node-1", "node-2"]);
         }
 
         #[tokio::test]
@@ -838,7 +1344,8 @@ mod tests {
             let s = snap.read().unwrap().clone();
             assert_eq!(s.error, None);
             assert!(s.taken_at.is_some());
-            let node = |name: &str| s.nodes.iter().find(|n| n.name == name).unwrap().clone();
+            let nodes = api::node_summaries(s.state.as_deref().unwrap());
+            let node = |name: &str| nodes.iter().find(|n| n.name == name).unwrap().clone();
             // The mock reports no system info, so node-1 is judged on that, not on node-2's error.
             assert!(!node("node-1").message.contains("podman timed out"));
             let failed = node("node-2");
@@ -860,7 +1367,10 @@ mod tests {
             poll_once(&Deps::connecting(false), &config(), None, &snap).await;
             let after = snap.read().unwrap().clone();
             assert_eq!(after.error.as_deref(), Some("no node connected"));
-            assert_eq!(after.nodes, before.nodes);
+            assert!(Arc::ptr_eq(
+                after.state.as_ref().unwrap(),
+                before.state.as_ref().unwrap()
+            ));
             assert_eq!(after.taken_at, before.taken_at);
 
             poll_once(&Deps::connecting(true), &config(), None, &snap).await;

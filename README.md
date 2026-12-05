@@ -412,8 +412,16 @@ link carries a token that changes on every run; anyone with the link can see the
 so don't share it. The UI refreshes the cluster every 15 seconds (`--refresh-interval`),
 and each refresh connects to every node over SSH, as `skate get` does.
 
-It shows each node's status, cordon state, pods, CPU, memory and disk so far. The same data
-is available as JSON at `/api/nodes`.
+The UI has a tab each for nodes, workloads (Deployments, DaemonSets, CronJobs and pods),
+networking (Services and Ingresses), storage (PVCs) and config (ConfigMaps, and Secrets by
+name and key, never their values), with the same columns as `skate get`. A namespace
+filter applies to every tab; like `skate get`, it hides skate's own `skate` namespace
+unless you choose it. The tab and namespace are in the address, so a view can be reloaded
+or bookmarked. Open pages update after each refresh without reloading.
+
+Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
+`daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
+an optional `?namespace=`.
 
 Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
 npm, and the build copies them into the binary (`npm ci` runs on its own if
