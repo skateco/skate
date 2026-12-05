@@ -14,6 +14,7 @@
       pkgs.docker
       pkgs.go
       pkgs.sqlite
+      pkgs.nodejs
     ] ++ lib.optionals pkgs.stdenv.isDarwin [
     ];
 

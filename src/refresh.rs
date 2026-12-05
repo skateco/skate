@@ -92,7 +92,14 @@ impl<D: RefreshDeps> Refresh<D> {
             return Err(SkateError::Multi(errors));
         }
 
-        let mut state = match ClusterState::load(cluster_name) {
+        let mut state = Self::cached_state(cluster_name);
+        let _ = state.reconcile_all_nodes(cluster_name, config, &healthy_host_infos)?;
+        Ok(state)
+    }
+
+    /// The cluster's cached state, or an empty one when there is no readable cache.
+    pub(crate) fn cached_state(cluster_name: &str) -> ClusterState {
+        match ClusterState::load(cluster_name) {
             Ok(state) => state,
             Err(_) => ClusterState {
                 cluster_name: cluster_name.to_string(),
@@ -100,9 +107,6 @@ impl<D: RefreshDeps> Refresh<D> {
                 node_rates: Default::default(),
                 nodes: vec![],
             },
-        };
-
-        let _ = state.reconcile_all_nodes(cluster_name, config, &healthy_host_infos)?;
-        Ok(state)
+        }
     }
 }

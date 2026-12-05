@@ -1,3 +1,4 @@
+use crate::api::NodeSummary;
 use crate::get::GetObjectArgs;
 use crate::get::lister::{Lister, NameFilters};
 use crate::skatelet::database::resource::ResourceType;
@@ -46,26 +47,67 @@ impl Lister<NodeListItem> for NodeLister {
             .iter()
             .filter(|n| filters.id.is_none() || filters.id.clone().unwrap() == n.node_name)
             .map(|n| {
-                let num_pods = match n.host_info.as_ref() {
-                    Some(hi) => match hi.system_info.as_ref() {
-                        Some(si) => match si.pods.as_ref() {
-                            Some(pods) => pods.len(),
-                            _ => 0,
-                        },
-                        _ => 0,
-                    },
-                    _ => 0,
-                };
-
+                let summary = NodeSummary::from(n);
                 let k8s_node: Node = n.into();
                 NodeListItem {
-                    name: n.node_name.clone(),
-                    pods: num_pods.to_string(),
-                    status: n.status.to_string(),
-                    message: n.message.clone().unwrap_or_default(),
+                    name: summary.name,
+                    pods: summary.pods.to_string(),
+                    status: summary.status,
+                    message: summary.message,
                     manifest: serde_yaml::to_value(k8s_node).unwrap_or(serde_yaml::Value::Null),
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skate::ConfigFileArgs;
+    use crate::state::state::NodeStatus;
+    use crate::test_helpers::objects::{WithPod, node_state};
+    use k8s_openapi::api::core::v1::Pod;
+    use tabled::Table;
+    use tabled::settings::Style;
+
+    #[test]
+    fn node_table_columns_are_unchanged() {
+        let mut cordoned = node_state("n2").with_pod(&Pod::default());
+        cordoned.status = NodeStatus::Unhealthy;
+        cordoned.message = Some("Node is cordoned".to_string());
+        let state = ClusterState {
+            cluster_name: "test".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![node_state("n1"), cordoned],
+        };
+        let args = GetObjectArgs {
+            config: ConfigFileArgs {
+                skateconfig: String::new(),
+                context: None,
+            },
+            namespace: None,
+            all_namespaces: false,
+            neat: false,
+            id: None,
+            output: None,
+        };
+        let items = NodeLister {}.list(ResourceType::Node, &args, &state);
+        let mut table = Table::new(&items);
+        table.with(Style::empty());
+        let lines: Vec<String> = table
+            .to_string()
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "NAME PODS STATUS MESSAGE",
+                "n1 0 Healthy",
+                "n2 1 Unhealthy Node is cordoned",
+            ]
+        );
     }
 }

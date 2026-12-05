@@ -160,6 +160,8 @@ mod mock_transport {
         reject_apply: Option<String>,
         /// `remove_resource_by_manifest` fails for manifests containing this text.
         reject_remove: Option<String>,
+        /// `get_node_system_info` fails with this error.
+        system_info_error: Option<String>,
         endpoint: Option<crate::node_client::DeployEndpoint>,
         /// `volume_send` asks the answerer to sign this, then reports this many bytes,
         /// or fails with this error.
@@ -191,6 +193,12 @@ mod mock_transport {
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
             self.admin_transport = Some(t);
+            self
+        }
+
+        /// Fails `get_node_system_info` with `error`.
+        pub fn failing_system_info(mut self, error: &str) -> Self {
+            self.system_info_error = Some(error.to_string());
             self
         }
 
@@ -271,7 +279,13 @@ mod mock_transport {
             {
                 crate::admin_session::admin_system_info_with_secrets(admin, t, &self.name).await?;
             }
-            Ok(HostInfo::default())
+            if let Some(e) = &self.system_info_error {
+                return Err(anyhow::anyhow!("{e}").into());
+            }
+            Ok(HostInfo {
+                node_name: self.name.clone(),
+                ..Default::default()
+            })
         }
         async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
             self.record("get_node_bootstrap_info", "");

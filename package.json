@@ -1,0 +1,9 @@
+{
+  "name": "skate-ui",
+  "private": true,
+  "description": "Frontend dependencies for `skate ui`. build.rs copies them into src/ui/static/, which is generated and gitignored.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "htmx.org": "2.0.11"
+  }
+}

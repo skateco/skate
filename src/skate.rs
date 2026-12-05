@@ -16,6 +16,7 @@ use crate::node_shell::{NodeShell, NodeShellArgs, NodeShellDeps};
 use crate::refresh::{Refresh, RefreshArgs, RefreshDeps};
 use crate::rollout::{Rollout, RolloutArgs, RolloutDeps};
 use crate::skate::Distribution::{Debian, Fedora, FedoraCoreOs, Raspbian, Ubuntu, Unknown};
+use crate::ui::{Ui, UiArgs, UiDeps};
 use crate::upgrade::{Upgrade, UpgradeArgs, UpgradeDeps};
 use crate::util;
 use clap::{Args, Parser, Subcommand};
@@ -76,6 +77,10 @@ enum Commands {
     Rollout(RolloutArgs),
     #[command(long_about = "Upgrade actions")]
     Upgrade(UpgradeArgs),
+    #[command(
+        long_about = "Serve a web UI for the cluster on 127.0.0.1. Prints a link with an access token; anyone with the link can see the cluster."
+    )]
+    Ui(UiArgs),
     #[command(long_about = "Start a shell on a node")]
     NodeShell(NodeShellArgs),
 }
@@ -108,6 +113,8 @@ impl UpgradeDeps for SkateDeps {}
 
 impl NodeShellDeps for SkateDeps {}
 
+impl UiDeps for SkateDeps {}
+
 pub trait AllDeps:
     ApplyDeps
     + ClusterDeps
@@ -121,6 +128,7 @@ pub trait AllDeps:
     + RolloutDeps
     + UpgradeDeps
     + NodeShellDeps
+    + UiDeps
 {
 }
 
@@ -183,6 +191,10 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
         Commands::Upgrade(args) => {
             let upgrade = Upgrade { deps };
             upgrade.upgrade(args).await
+        }
+        Commands::Ui(args) => {
+            let ui = Ui { deps };
+            ui.ui(args).await
         }
         Commands::NodeShell(args) => {
             let node_shell = NodeShell { deps };
@@ -319,6 +331,7 @@ mod tests {
     impl RolloutDeps for TestDeps {}
     impl UpgradeDeps for TestDeps {}
     impl NodeShellDeps for TestDeps {}
+    impl crate::ui::UiDeps for TestDeps {}
 
     impl AllDeps for TestDeps {}
 

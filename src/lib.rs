@@ -1,5 +1,6 @@
 mod admin_session;
 mod admission;
+mod api;
 mod apply;
 mod config;
 mod create;
@@ -40,6 +41,7 @@ pub mod sind;
 pub(crate) mod supported_resources;
 mod test_helpers;
 mod transfer_probe;
+mod ui;
 mod upgrade;
 mod validation;
 mod volume_move;

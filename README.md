@@ -396,6 +396,29 @@ It's refused while a pod mounts the PVC, naming the pod, and while the home node
 node with a stale copy is unreachable. Deleting a namespace
 deletes its PVCs and their volumes.
 
+## Web UI
+
+`skate ui` serves a web UI for the current cluster from the skate binary itself. It uses
+the same config and deploy credentials as the other commands, and runs nothing new on the
+nodes.
+
+```shell
+skate ui            # prints a link to open
+skate ui --open     # also opens it in your browser
+```
+
+The UI is served on `127.0.0.1` only, on a free port unless you pass `--port`. The printed
+link carries a token that changes on every run; anyone with the link can see the cluster,
+so don't share it. The UI refreshes the cluster every 15 seconds (`--refresh-interval`),
+and each refresh connects to every node over SSH, as `skate get` does.
+
+It shows each node's status, cordon state, pods, CPU, memory and disk so far. The same data
+is available as JSON at `/api/nodes`.
+
+Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
+npm, and the build copies them into the binary (`npm ci` runs on its own if
+`node_modules` is missing). The built binary doesn't need them.
+
 ## Exporting resources
 
 `skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
