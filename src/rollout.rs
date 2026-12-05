@@ -340,4 +340,141 @@ mod tests {
             ])
         );
     }
+
+    /// Pins what `skate rollout restart` reschedules (openspec change
+    /// `web-ui-api-actions`, design D5).
+    mod pinned {
+        use super::*;
+        use crate::node_client::HostInfo;
+        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        use crate::test_helpers::objects::stored_record;
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        use crate::test_helpers::tempdir::TempDir;
+
+        fn deployment_yaml(name: &str, namespace: &str) -> String {
+            format!(
+                "apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {name}
+  namespace: {namespace}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{app: {name}}}
+  template:
+    metadata:
+      labels: {{app: {name}}}
+    spec:
+      containers:
+      - name: c
+        image: nginx
+"
+            )
+        }
+
+        /// A host holding Deployments `shop/web`, `shop/api` and `other/web`.
+        fn host() -> HostInfo {
+            let mut host = node_state("n").host_info.unwrap();
+            let resources = &mut host.system_info.as_mut().unwrap().resources;
+            for (name, ns) in [("web", "shop"), ("api", "shop"), ("web", "other")] {
+                resources.push(stored_record(&deployment_yaml(name, ns), |_| {}));
+            }
+            host
+        }
+
+        fn restart_args(dir: &TempDir, resource: &str, dry_run: bool) -> RestartArgs {
+            RestartArgs {
+                config: config_args(dir, None),
+                dry_run,
+                resource: ResourceArg(resource.into()),
+                namespace: "shop".into(),
+                yes: true,
+            }
+        }
+
+        /// The `namespace/name` of each Deployment the nodes were sent, in order.
+        fn applied(nodes: &Nodes) -> Vec<String> {
+            nodes
+                .current
+                .iter()
+                .flat_map(|n| n.calls())
+                .filter(|(op, _)| op == "apply_resource")
+                .filter_map(|(_, manifest)| {
+                    let v: serde_yaml::Value = serde_yaml::from_str(&manifest).ok()?;
+                    (v["kind"].as_str()? == "Deployment").then(|| {
+                        format!(
+                            "{}/{}",
+                            v["metadata"]["namespace"].as_str().unwrap_or_default(),
+                            v["metadata"]["name"].as_str().unwrap_or_default()
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        async fn restart(resource: &str, dry_run: bool) -> (Nodes, Result<(), SkateError>) {
+            let dir = TempDir::new();
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_host_info(host()),
+                MockNodeClient::new("n2"),
+            ]);
+            let rollout = Rollout {
+                deps: nodes.clone(),
+            };
+            let result = rollout.restart(restart_args(&dir, resource, dry_run)).await;
+            (nodes, result)
+        }
+
+        /// The names of Pods the nodes were sent.
+        fn pods(nodes: &Nodes) -> Vec<String> {
+            nodes
+                .current
+                .iter()
+                .flat_map(|n| n.calls())
+                .filter(|(op, m)| op == "apply_resource" && m.starts_with("!Pod"))
+                .map(|(_, m)| {
+                    let v: serde_yaml::Value = serde_yaml::from_str(&m).unwrap();
+                    v["metadata"]["name"].as_str().unwrap().to_string()
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn a_named_restart_reschedules_that_deployment_on_every_node() {
+            let (nodes, result) = restart("deployment/web", false).await;
+            result.unwrap();
+            assert_eq!(applied(&nodes), vec!["shop/web", "shop/web"]);
+            assert_eq!(pods(&nodes), vec!["dpl-web-0.shop"]);
+        }
+
+        #[tokio::test]
+        async fn an_unnamed_restart_reschedules_every_one_in_the_namespace() {
+            let (nodes, result) = restart("deployment", false).await;
+            result.unwrap();
+            let mut applied = applied(&nodes);
+            applied.sort();
+            applied.dedup();
+            assert_eq!(applied, vec!["shop/api", "shop/web"]);
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_sends_nothing() {
+            let (nodes, result) = restart("deployment/web", true).await;
+            result.unwrap();
+            assert!(applied(&nodes).is_empty());
+            assert!(pods(&nodes).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_missing_or_unsupported_resource_fails() {
+            let (nodes, result) = restart("deployment/nope", false).await;
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("No resources found"), "{err}");
+            assert!(applied(&nodes).is_empty());
+            let (_, result) = restart("cronjob/web", false).await;
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("resource type not supported"), "{err}");
+        }
+    }
 }

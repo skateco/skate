@@ -443,4 +443,106 @@ mod tests {
             "{err}"
         );
     }
+
+    /// Pins what `skate delete <kind>` sends each node, and its errors (openspec change
+    /// `web-ui-api-actions`, design D5).
+    mod pinned {
+        use super::*;
+        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        use crate::test_helpers::tempdir::TempDir;
+
+        fn delete_args(
+            dir: &TempDir,
+            command: fn(DeleteResourceArgs) -> DeleteCommands,
+        ) -> DeleteArgs {
+            DeleteArgs {
+                config: config_args(dir, None),
+                command: command(DeleteResourceArgs {
+                    name: "web".into(),
+                    namespace: "shop".into(),
+                    config: config_args(dir, None),
+                }),
+            }
+        }
+
+        #[tokio::test]
+        async fn delete_removes_the_object_on_every_node() {
+            let dir = TempDir::new();
+            let nodes = Nodes::new(vec![MockNodeClient::new("n1"), MockNodeClient::new("n2")]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            for (command, kind) in [
+                (DeleteCommands::Deployment as fn(_) -> _, "deployment"),
+                (DeleteCommands::Daemonset, "daemonset"),
+                (DeleteCommands::Cronjob, "cronjob"),
+                (DeleteCommands::Service, "service"),
+                (DeleteCommands::Ingress, "ingress"),
+                (DeleteCommands::Configmap, "configmap"),
+            ] {
+                delete.delete(delete_args(&dir, command)).await.unwrap();
+                for node in &nodes.current {
+                    let last = node.calls().pop().unwrap();
+                    assert_eq!(last, ("remove_resource".into(), format!("{kind} web shop")));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn delete_fails_when_a_node_fails_but_still_removes_on_the_others() {
+            let dir = TempDir::new();
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").failing_remove("podman exploded"),
+                MockNodeClient::new("n2"),
+            ]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            let err = delete
+                .delete(delete_args(&dir, DeleteCommands::Deployment))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("podman exploded"), "{err}");
+            assert_eq!(
+                nodes.current[1].calls(),
+                vec![(
+                    "remove_resource".to_string(),
+                    "deployment web shop".to_string()
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_mounted_pvc_is_not_removed_anywhere() {
+            let dir = TempDir::new();
+            let host = state_with_pvc(&[("pvc.skate.io/db-data", "true")]).nodes[0]
+                .host_info
+                .clone()
+                .unwrap();
+            let nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host)]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            let args = DeleteArgs {
+                config: config_args(&dir, None),
+                command: DeleteCommands::Pvc(DeleteResourceArgs {
+                    name: "db-data".into(),
+                    namespace: "web".into(),
+                    config: config_args(&dir, None),
+                }),
+            };
+            let err = delete.delete(args).await.unwrap_err().to_string();
+            assert!(err.contains("mounted by pod db.web"), "{err}");
+            assert!(
+                !nodes.current[0]
+                    .calls()
+                    .iter()
+                    .any(|(op, _)| op == "remove_resource"),
+                "{:?}",
+                nodes.current[0].calls()
+            );
+        }
+    }
 }

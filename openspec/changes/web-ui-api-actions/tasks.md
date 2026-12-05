@@ -2,7 +2,7 @@
 
 ## 1. Pin current behaviour
 
-- [ ] 1.1 Add tests with mock nodes that pin, for cordon, uncordon, rollout restart, `create job --from cronjob/…` and `delete <kind>` (including a mounted PVC), what each sends to which node and its errors (design D5). Verify: they pass on the unmodified code
+- [x] 1.1 Add tests with mock nodes that pin, for cordon, uncordon, rollout restart, `create job --from cronjob/…` and `delete <kind>` (including a mounted PVC), what each sends to which node and its errors (design D5). Verify: they pass on the unmodified code
 
 ## 2. Actions in api
 

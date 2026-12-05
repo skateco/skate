@@ -202,3 +202,111 @@ impl<D: CreateDeps> Create<D> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Pins where `skate create job --from cronjob/<name>` starts the job (openspec change
+    //! `web-ui-api-actions`, design D5).
+    use super::*;
+    use crate::node_client::HostInfo;
+    use crate::test_helpers::cli_cluster::{Nodes, config_args};
+    use crate::test_helpers::objects::{node_state, stored_record};
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+    use crate::test_helpers::tempdir::TempDir;
+
+    const CRONJOB: &str = "apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: shop
+spec:
+  schedule: '0 3 * * *'
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: job
+            image: busybox
+";
+
+    /// A host holding the `nightly` CronJob.
+    fn host_with_cronjob() -> HostInfo {
+        let mut host = node_state("n").host_info.unwrap();
+        host.system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push(stored_record(CRONJOB, |_| {}));
+        host
+    }
+
+    fn job_args(dir: &TempDir, from: &str, wait: bool) -> CreateArgs {
+        CreateArgs {
+            config: config_args(dir, None),
+            command: CreateCommands::Job(CreateJobArgs {
+                config: config_args(dir, None),
+                args: JobArgs {
+                    from: from.into(),
+                    name: "nightly-manual".into(),
+                    wait,
+                },
+                namespace: "shop".into(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_job_starts_on_the_node_holding_the_cronjob() {
+        let dir = TempDir::new();
+        let nodes = Nodes::new(vec![
+            MockNodeClient::new("n1"),
+            MockNodeClient::new("n2").with_host_info(host_with_cronjob()),
+        ]);
+        let create = Create {
+            deps: nodes.clone(),
+        };
+        for wait in [false, true] {
+            create
+                .create(job_args(&dir, "cronjob/nightly", wait))
+                .await
+                .unwrap();
+        }
+        let jobs = |node: &MockNodeClient| {
+            node.calls()
+                .into_iter()
+                .filter(|(op, _)| op == "create_job")
+                .map(|(_, arg)| arg)
+                .collect::<Vec<_>>()
+        };
+        assert!(jobs(&nodes.current[0]).is_empty());
+        assert_eq!(
+            jobs(&nodes.current[1]),
+            vec![
+                "shop cronjob/nightly nightly-manual false",
+                "shop cronjob/nightly nightly-manual true"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_cronjob_or_another_kind_fails() {
+        let dir = TempDir::new();
+        let create = Create {
+            deps: Nodes::new(vec![MockNodeClient::new("n1")]),
+        };
+        let err = create
+            .create(job_args(&dir, "cronjob/nightly", false))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no cronjobs found"), "{err}");
+        let err = create
+            .create(job_args(&dir, "deployment/web", false))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only cronjob is supported"), "{err}");
+    }
+}
