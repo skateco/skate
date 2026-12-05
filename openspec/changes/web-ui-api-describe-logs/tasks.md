@@ -16,7 +16,7 @@
 
 ## 4. Describe
 
-- [ ] 4.1 Add `api::describe_node`, `api::describe_pvc` and `api::describe_configmap` (D3), make `skate describe` print from them, and remove the `Describer` trait. Verify with the pinned test from 1.1 and the existing describe tests
+- [x] 4.1 Add `api::describe_node`, `api::describe_pvc` and `api::describe_configmap` (D3), make `skate describe` print from them, and remove the `Describer` trait. Verify with the pinned test from 1.1 and the existing describe tests
 
 ## 5. Checks
 

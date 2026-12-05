@@ -1,19 +1,18 @@
+use crate::api::{self, PvcDescription};
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::refresh;
 use crate::refresh::Refresh;
-use crate::scheduler::{DefaultScheduler, pvc_label};
 use crate::skate::ConfigFileArgs;
-use crate::skatelet::database::resource::ResourceType;
-use crate::state::state::{ClusterState, NodeState};
+use crate::state::state::ClusterState;
 use crate::storage::{
     describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
 };
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
+use k8s_openapi::api::core::v1::ConfigMap;
 use k8s_openapi::api::core::v1::Node as K8sNode;
-use k8s_openapi::api::core::v1::{ConfigMap, PersistentVolumeClaim};
 
 #[derive(Debug, Clone, Args)]
 pub struct DescribeArgs {
@@ -44,52 +43,26 @@ pub enum DescribeCommands {
     Configmap(DescribeObjectArgs),
 }
 
-pub trait Describer<T> {
-    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<T>;
-    fn print(&self, item: T);
+/// What `describe node` prints for the node `args` names.
+fn node_text(state: &ClusterState, args: &DescribeObjectArgs) -> Option<String> {
+    let node = api::describe_node(state, &args.id)?;
+    let k8s_node: K8sNode = (&node).into();
+    Some(format!("{}\n", serde_yaml::to_string(&k8s_node).unwrap()))
 }
 
-struct NodeDescriber {}
-
-impl Describer<NodeState> for NodeDescriber {
-    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<NodeState> {
-        state
-            .nodes
-            .iter()
-            .find(|n| filters.id == n.node_name)
-            .cloned()
-    }
-
-    fn print(&self, item: NodeState) {
-        let k8s_node: K8sNode = (&item).into();
-        println!("{}", serde_yaml::to_string(&k8s_node).unwrap());
-    }
+/// The namespace `args` names, `default` without one.
+fn namespace(args: &DescribeObjectArgs) -> String {
+    args.namespace.clone().unwrap_or("default".to_string())
 }
 
-/// A PVC record and the pods that mount it.
-pub(crate) struct PvcDescription {
-    pvc: PersistentVolumeClaim,
-    pods: Vec<(String, String)>,
+/// What `describe pvc` prints for the PVC `args` names.
+fn pvc_text(state: &ClusterState, args: &DescribeObjectArgs) -> Option<String> {
+    api::describe_pvc(state, &namespace(args), &args.id).map(|d| describe_pvc(&d))
 }
 
-struct PvcDescriber {}
-
-impl Describer<PvcDescription> for PvcDescriber {
-    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<PvcDescription> {
-        let ns = filters.namespace.clone().unwrap_or("default".to_string());
-        let pvc = DefaultScheduler::pvc_record(state, &ns, &filters.id)?;
-        let label = pvc_label(&filters.id);
-        let pods = state
-            .filter_pods(&|p| p.namespace() == ns && p.labels.contains_key(&label))
-            .into_iter()
-            .map(|(p, n)| (p.name, n.node_name.clone()))
-            .collect();
-        Some(PvcDescription { pvc, pods })
-    }
-
-    fn print(&self, item: PvcDescription) {
-        print!("{}", describe_pvc(&item));
-    }
+/// What `describe configmap` prints for the ConfigMap `args` names.
+fn configmap_text(state: &ClusterState, args: &DescribeObjectArgs) -> Option<String> {
+    api::describe_configmap(state, &namespace(args), &args.id).map(|c| describe_configmap(&c))
 }
 
 fn describe_pvc(item: &PvcDescription) -> String {
@@ -123,28 +96,6 @@ fn describe_pvc(item: &PvcDescription) -> String {
     out
 }
 
-struct ConfigMapDescriber {}
-
-impl Describer<ConfigMap> for ConfigMapDescriber {
-    fn find(&self, filters: &DescribeObjectArgs, state: &ClusterState) -> Option<ConfigMap> {
-        let ns = filters.namespace.clone().unwrap_or("default".to_string());
-        state
-            .catalogue(
-                None,
-                &[ResourceType::ConfigMap],
-                Some(&ns),
-                Some(&filters.id),
-            )
-            .first()
-            .and_then(|i| i.object.manifest.clone())
-            .and_then(|m| serde_yaml::from_value(m).ok())
-    }
-
-    fn print(&self, item: ConfigMap) {
-        print!("{}", describe_configmap(&item));
-    }
-}
-
 fn describe_configmap(cm: &ConfigMap) -> String {
     let mut out = format!(
         "Name:        {}\nNamespace:   {}\nData\n====\n",
@@ -173,31 +124,25 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
         match args.commands {
             DescribeCommands::Pod(_p_args) => Ok(()),
             DescribeCommands::Deployment(_d_args) => Ok(()),
-            DescribeCommands::Node(n_args) => self.describe_node(global_args, n_args).await,
+            DescribeCommands::Node(n_args) => {
+                self.describe_object(global_args, n_args, node_text).await
+            }
             DescribeCommands::Pvc(p_args) => {
-                self.describe_object(global_args, p_args, &PvcDescriber {})
-                    .await
+                self.describe_object(global_args, p_args, pvc_text).await
             }
             DescribeCommands::Configmap(c_args) => {
-                self.describe_object(global_args, c_args, &ConfigMapDescriber {})
+                self.describe_object(global_args, c_args, configmap_text)
                     .await
             }
         }
     }
-    async fn describe_node(
-        &self,
-        global_args: DescribeArgs,
-        args: DescribeObjectArgs,
-    ) -> Result<(), SkateError> {
-        let inspector = NodeDescriber {};
-        self.describe_object(global_args, args, &inspector).await
-    }
 
-    async fn describe_object<T>(
+    /// Prints what `text` gives for the refreshed cluster, nothing when it finds nothing.
+    async fn describe_object(
         &self,
         _global_args: DescribeArgs,
         args: DescribeObjectArgs,
-        inspector: &dyn Describer<T>,
+        text: fn(&ClusterState, &DescribeObjectArgs) -> Option<String>,
     ) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
         let cluster = config.active_cluster(args.config.context.clone())?;
@@ -209,10 +154,8 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
 
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns.unwrap(), &config).await?;
 
-        let node = inspector.find(&args, &state);
-
-        if let Some(node) = node {
-            inspector.print(node)
+        if let Some(text) = text(&state, &args) {
+            print!("{}", text)
         };
 
         if errs.is_some() {
@@ -229,8 +172,10 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::pvc_label;
     use crate::test_helpers::objects::{node_state, stored_record};
     use crate::util::SkateLabels;
+    use k8s_openapi::api::core::v1::PersistentVolumeClaim;
     use std::path::PathBuf;
 
     /// What `skate describe <kind> <id> -n <namespace>` prints for `state`, `None` when it
@@ -250,14 +195,9 @@ mod tests {
             id: id.to_string(),
         };
         match kind {
-            "node" => NodeDescriber {}.find(&args, state).map(|n| {
-                let k8s_node: K8sNode = (&n).into();
-                format!("{}\n", serde_yaml::to_string(&k8s_node).unwrap())
-            }),
-            "pvc" => PvcDescriber {}.find(&args, state).map(|d| describe_pvc(&d)),
-            "configmap" => ConfigMapDescriber {}
-                .find(&args, state)
-                .map(|c| describe_configmap(&c)),
+            "node" => node_text(state, &args),
+            "pvc" => pvc_text(state, &args),
+            "configmap" => configmap_text(state, &args),
             _ => unreachable!(),
         }
     }

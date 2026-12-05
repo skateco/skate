@@ -2,6 +2,7 @@
 //! `add-web-ui-shell`, design D1). Functions here return data; printing and rendering stay
 //! with their callers.
 mod config;
+mod describe;
 mod filter;
 mod logs;
 mod network;
@@ -11,6 +12,7 @@ mod storage;
 mod workloads;
 
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
+pub(crate) use describe::{PvcDescription, describe_configmap, describe_node, describe_pvc};
 pub(crate) use filter::Filter;
 pub(crate) use logs::{LogChunk, LogRequest, LogSender, LogStream, logs};
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
