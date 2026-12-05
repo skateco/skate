@@ -5,7 +5,6 @@ use crate::errors::SkateError;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::JobArgs;
-use crate::skatelet::database::resource::ResourceType;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use node::CreateNodeArgs;
@@ -166,35 +165,11 @@ impl<D: CreateDeps> Create<D> {
             .await
             .expect("failed to refresh state");
 
-        let cjobs = state.catalogue(
-            None,
-            &[ResourceType::CronJob],
-            Some(&args.namespace),
-            Some(&from_name),
-        );
-
-        if cjobs.is_empty() {
-            return Err(anyhow!(
-                "no cronjobs found by name of {} in namespace {}",
-                args.args.from,
-                args.namespace
-            )
-            .into());
-        }
-
-        let cjob = cjobs.first().unwrap();
-
-        let node = state
-            .nodes
-            .iter()
-            .find(|n| n.node_name == cjob.nodes.first().unwrap().node_name)
-            .unwrap();
-
-        let conn = conns.find(&node.node_name).unwrap();
-
-        conn.create_job(
+        crate::api::run_cronjob(
+            &conns,
+            state,
             &args.namespace,
-            &args.args.from,
+            from_name,
             &args.args.name,
             args.args.wait,
         )

@@ -153,3 +153,33 @@ pub(crate) fn selected(
         && object.name.namespace == namespace
         && name.is_none_or(|n| object.name.name == n)
 }
+
+/// Starts job `job_name` from CronJob `namespace/name` on the first node holding it, and
+/// returns that node. With `wait`, returns once the job has finished.
+pub(crate) async fn run_cronjob(
+    conns: &NodeClients,
+    state: &ClusterState,
+    namespace: &str,
+    name: &str,
+    job_name: &str,
+    wait: bool,
+) -> Result<String, SkateError> {
+    let cjobs = state.catalogue(None, &[ResourceType::CronJob], Some(namespace), Some(name));
+    let node = cjobs
+        .first()
+        .and_then(|c| c.nodes.first())
+        .map(|n| n.node_name.clone())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no cronjobs found by name of cronjob/{} in namespace {}",
+                name,
+                namespace
+            )
+        })?;
+    let conn = conns
+        .find(&node)
+        .ok_or_else(|| anyhow::anyhow!("node {} is not connected", node))?;
+    conn.create_job(namespace, &format!("cronjob/{name}"), job_name, wait)
+        .await?;
+    Ok(node)
+}

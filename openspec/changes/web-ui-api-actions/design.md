@@ -42,9 +42,9 @@ the prompts. Config loading and `Confirm` stay in the CLI command.
 
 - `cordon` returns `()`.
 - `restart` returns the names it rescheduled, and errors "No resources found" as today.
-- `run_cronjob` returns the node it started the job on. It never waits: the UI can't hold
-  a request for a job's whole run, and the CLI keeps `--wait` by calling the node client
-  as today.
+- `run_cronjob` returns the node it started the job on. It takes `wait`, which the CLI
+  passes from `--wait` and the UI always passes as `false`, since the UI can't hold a
+  request for a job's whole run.
 - `delete` returns a `DeleteOutcome` holding each node's result: its output lines, or its
   error. The CLI prints them exactly as now and errors if any node failed.
 
