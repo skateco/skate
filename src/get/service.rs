@@ -1,7 +1,8 @@
+use crate::api::ServiceSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
-use k8s_openapi::api::core::v1::Service;
+use itertools::Itertools;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -25,30 +26,24 @@ pub struct ServiceListItem {
     pub manifest: serde_yaml::Value,
 }
 
-impl From<ObjectListItem> for ServiceListItem {
-    fn from(item: ObjectListItem) -> Self {
-        let ingress: Service =
-            serde_yaml::from_value(item.manifest.as_ref().unwrap().clone()).unwrap_or_default();
-        let spec = ingress.spec.unwrap_or_default();
-        let ports: Vec<_> = spec
-            .ports
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.port.to_string())
-            .collect();
-
+impl From<ServiceSummary> for ServiceListItem {
+    fn from(s: ServiceSummary) -> Self {
         // TODO get the cluster ip
-
-        let age = age(item.created_at);
         ServiceListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
+            namespace: s.namespace,
+            name: s.name,
             cluster_ip: "-".to_string(),
             external_ip: "-".to_string(),
-            ports: ports.join(","),
-            age,
-            manifest: item.manifest.clone().unwrap_or_default(),
+            ports: s.ports.iter().map(|p| p.to_string()).join(","),
+            age: age(s.created_at),
+            manifest: s.manifest,
         }
+    }
+}
+
+impl From<ObjectListItem> for ServiceListItem {
+    fn from(item: ObjectListItem) -> Self {
+        ServiceSummary::from(&item).into()
     }
 }
 

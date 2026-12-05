@@ -11,7 +11,7 @@
 
 ## 3. Move kinds onto api
 
-- [ ] 3.1 Services and ingresses: add their summaries in `api/network.rs` (D1, D2) and build `ServiceListItem` and `IngressListItem` from them. Verify with the pinned tests from 2.1
+- [x] 3.1 Services and ingresses: add their summaries in `api/network.rs` (D1, D2) and build `ServiceListItem` and `IngressListItem` from them. Verify with the pinned tests from 2.1
 - [ ] 3.2 PVCs: add their summary in `api/storage.rs` and build `PvcListItem` from it. Verify with the pinned tests
 - [ ] 3.3 Secrets and configmaps: add their summaries in `api/config.rs`, with secret keys only and no values. Build the list items from them. Verify with the pinned tests and a test that a secret summary's JSON contains no data values
 - [ ] 3.4 Deployments, daemonsets and cronjobs: add their summaries in `api/workloads.rs` and build the list items from them. Verify with the pinned tests

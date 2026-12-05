@@ -18,6 +18,7 @@ use super::pod::PodLister;
 use super::pvc::PvcListItem;
 use super::secret::SecretListItem;
 use super::service::ServiceListItem;
+use crate::api;
 use crate::object_list_item::ObjectListItem;
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
@@ -232,6 +233,14 @@ fn check(kind: &str, (table, json): (String, String)) {
     }
 }
 
+/// The rows `get` prints for a kind that lists through `api`.
+fn summaries<S, T: From<S>>(list: fn(&ClusterState, &api::Filter) -> Vec<S>) -> Vec<T> {
+    list(&state(), &api::Filter::from(&args()))
+        .into_iter()
+        .map(T::from)
+        .collect()
+}
+
 fn resources<T>(resource_type: ResourceType) -> Vec<T>
 where
     T: Tabled + NameFilters + From<ObjectListItem>,
@@ -269,7 +278,7 @@ fn pods_table_and_live_json() {
 fn services() {
     check(
         "service",
-        printed(resources::<ServiceListItem>(ResourceType::Service)),
+        printed(summaries::<_, ServiceListItem>(api::services)),
     );
 }
 
@@ -277,7 +286,7 @@ fn services() {
 fn ingresses() {
     check(
         "ingress",
-        printed(resources::<IngressListItem>(ResourceType::Ingress)),
+        printed(summaries::<_, IngressListItem>(api::ingresses)),
     );
 }
 

@@ -15,6 +15,7 @@ mod secret;
 mod service;
 
 use crate::admin_session::AdminSession;
+use crate::api;
 use crate::config::Config;
 use crate::node_client::SecretValues;
 use crate::refresh::Refresh;
@@ -281,6 +282,26 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         Ok(())
     }
 
+    /// Prints the rows `list` gives for `args`' filter, each built from an `api` summary.
+    async fn get_summaries<S, T>(
+        &self,
+        args: GetObjectArgs,
+        list: fn(&crate::state::state::ClusterState, &api::Filter) -> Vec<S>,
+    ) -> Result<(), SkateError>
+    where
+        T: From<S> + Tabled + serde::Serialize,
+    {
+        let Some(state) = self.refreshed_state(&args).await? else {
+            return Ok(());
+        };
+        let rows: Vec<T> = list(&state, &api::Filter::from(&args))
+            .into_iter()
+            .map(T::from)
+            .collect();
+        Self::print_objects(rows, &args);
+        Ok(())
+    }
+
     /// The refreshed cluster state for `args`' context, or `None` when no node connects.
     async fn refreshed_state(
         &self,
@@ -373,11 +394,10 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_ingress(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        let lister = ResourceLister::<IngressListItem>::new();
-        self.get_resource_objects(ResourceType::Ingress, global_args, args, lister)
+        self.get_summaries::<_, IngressListItem>(args, api::ingresses)
             .await
     }
 
@@ -454,11 +474,10 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_services(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        let lister = ResourceLister::<ServiceListItem>::new();
-        self.get_resource_objects(ResourceType::Service, global_args, args, lister)
+        self.get_summaries::<_, ServiceListItem>(args, api::services)
             .await
     }
 }

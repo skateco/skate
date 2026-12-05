@@ -2,19 +2,42 @@
 //! `add-web-ui-shell`, design D1). Functions here return data; printing and rendering stay
 //! with their callers.
 mod filter;
+mod network;
 mod nodes;
 
 pub(crate) use filter::Filter;
+pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
 
 use crate::config::Config;
 use crate::deps::SshManager;
 use crate::errors::SkateError;
 use crate::node_client::SecretValues;
+use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
+use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::{ClusterState, NodeStatus};
 use futures::future::join_all;
 use std::collections::{HashMap, HashSet};
+
+/// The stored objects of `resource_type` in `state` that `filter` selects, one per object
+/// across nodes.
+fn catalogued<'a>(
+    state: &'a ClusterState,
+    resource_type: ResourceType,
+    filter: &Filter,
+) -> Vec<&'a ObjectListItem> {
+    state
+        .catalogue(
+            None,
+            &[resource_type],
+            Some(filter.namespace()),
+            Some(filter.name()),
+        )
+        .into_iter()
+        .map(|c| c.object)
+        .collect()
+}
 
 /// The outcome of connecting to a cluster and refreshing its state.
 pub(crate) struct Refreshed {
