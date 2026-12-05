@@ -14,8 +14,7 @@ mod storage;
 mod workloads;
 
 pub(crate) use actions::{
-    DeleteOutcome, check_pvc_deletable, cordon, delete, delete_pvc, restart, restart_targets,
-    restartable, run_cronjob,
+    DeleteOutcome, cordon, delete, delete_pvc, restart, restart_targets, restartable, run_cronjob,
 };
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
 pub(crate) use describe::{PvcDescription, describe_configmap, describe_node, describe_pvc};

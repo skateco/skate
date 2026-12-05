@@ -59,7 +59,7 @@ pub(crate) fn restart_targets(
     let targets = state
         .catalogue_mut(None, &[])
         .iter()
-        .filter(|item| selected(&item.object, kind, namespace, name))
+        .filter(|item| selected(item.object, kind, namespace, name))
         .filter_map(|item| SupportedResources::try_from(item.object.deref()).ok())
         .map(|r| r.name().clone())
         .collect_vec();
@@ -128,17 +128,16 @@ pub(crate) fn taint_pods(
     names: Vec<NamespacedName>,
 ) {
     state.nodes.iter_mut().for_each(|n| {
-        if let Some(hi) = n.host_info.as_mut() {
-            if let Some(si) = hi.system_info.as_mut() {
-                if let Some(v) = &mut si.pods {
-                    v.iter_mut()
-                        .filter(|item| names.contains(&name_selector(item)))
-                        .for_each(|item| {
-                            item.labels
-                                .insert(SkateLabels::Hash.to_string(), "".to_string());
-                        });
-                }
-            };
+        if let Some(hi) = n.host_info.as_mut()
+            && let Some(si) = hi.system_info.as_mut()
+            && let Some(v) = &mut si.pods
+        {
+            v.iter_mut()
+                .filter(|item| names.contains(&name_selector(item)))
+                .for_each(|item| {
+                    item.labels
+                        .insert(SkateLabels::Hash.to_string(), "".to_string());
+                });
         }
     })
 }

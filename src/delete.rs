@@ -273,7 +273,7 @@ impl<D: DeleteDeps> Delete<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::check_pvc_deletable;
+    use crate::api::actions::check_pvc_deletable;
     use crate::state::state::ClusterState;
     use crate::state::state::NodeStatus;
     use crate::supported_resources::SupportedResources;
