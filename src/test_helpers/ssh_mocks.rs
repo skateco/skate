@@ -162,6 +162,8 @@ mod mock_transport {
         reject_remove: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
+        /// `logs` fails with this error.
+        logs_error: Option<String>,
         endpoint: Option<crate::node_client::DeployEndpoint>,
         /// `volume_send` asks the answerer to sign this, then reports this many bytes,
         /// or fails with this error.
@@ -193,6 +195,12 @@ mod mock_transport {
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
             self.admin_transport = Some(t);
+            self
+        }
+
+        /// Fails `logs` with `error`.
+        pub fn failing_logs(mut self, error: &str) -> Self {
+            self.logs_error = Some(error.to_string());
             self
         }
 
@@ -268,7 +276,10 @@ mod mock_transport {
                 "logs",
                 &format!("{} {} {} {} {}", kind, name, namespace, follow, tail),
             );
-            Ok(())
+            match &self.logs_error {
+                Some(e) => Err(anyhow::anyhow!("{e}").into()),
+                None => Ok(()),
+            }
         }
         async fn get_node_system_info(
             &self,

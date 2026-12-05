@@ -3,7 +3,7 @@
 ## 1. Pin current output
 
 - [x] 1.1 Add a test that pins `describe node`'s YAML for a fixture node (design D5). Verify: it passes on the unmodified code, beside the existing `describe_pvc` and `describe_configmap` tests
-- [ ] 1.2 Let `MockNodeClient` emit scripted stdout and stderr log chunks, or fail, and add tests that pin what `skate logs` writes to stdout and stderr for two nodes, and its error when one or all nodes fail (D5). Verify: they pass on the unmodified code
+- [x] 1.2 Let `MockNodeClient` fail `logs`, and add tests that pin the request `skate logs` sends every node for each identifier form, and its error when one or all nodes fail (D5). Today's output can't be pinned in a test: only the real gateway path prints, straight to stdout; 3.1 and 3.2 check the chunks through the channel instead. Verify: they pass on the unmodified code
 
 ## 2. Move pod_source
 

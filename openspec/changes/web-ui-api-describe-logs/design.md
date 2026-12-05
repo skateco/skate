@@ -66,8 +66,9 @@ its text formatting (`describe_pvc`, `describe_configmap`) and calls these. The
 
 As in `web-ui-api-groundwork`: before each command moves, a test pins what it prints. For
 describe, the existing tests of `describe_pvc` and `describe_configmap` already pin the
-text; a new test pins `describe node`'s YAML. For logs, a test with mock nodes that emit
-stdout and stderr chunks pins what `skate logs` writes to each stream and its error rule.
+text; a new test pins `describe node`'s YAML. For logs, tests with mock nodes pin the request
+`skate logs` sends each node and its error rule; the printed text can't be captured today
+(only the real gateway path prints), so the chunk tests come with the channel.
 
 ## Risks / Trade-offs
 
