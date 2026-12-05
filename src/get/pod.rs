@@ -1,15 +1,13 @@
+use crate::api::PodSummary;
 use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters};
-use crate::get::pod_source::{live_pod, neat_pod};
-use crate::skatelet::database::resource::ResourceType;
+use crate::get::lister::NameFilters;
+use crate::get::pod_source::neat_pod;
 use crate::skatelet::system::podman::PodmanPodInfo;
 use crate::state::state::ClusterState;
 use crate::util::{SkateLabels, age};
 use k8s_openapi::api::core::v1::Pod;
 use serde::Serialize;
 use tabled::Tabled;
-
-pub(crate) struct PodLister {}
 
 impl NameFilters for &PodmanPodInfo {
     fn id(&self) -> String {
@@ -50,35 +48,16 @@ pub struct PodListItem {
     pub manifest: serde_yaml::Value,
 }
 
-impl PodListItem {
-    /// A row for `pod`, serializing as `manifest`.
-    pub(crate) fn new(pod: &PodmanPodInfo, manifest: &Pod) -> Self {
-        let num_containers = pod.containers.clone().unwrap_or_default().len();
-        let healthy_containers = pod
-            .containers
-            .clone()
-            .unwrap_or_default()
-            .iter()
-            .filter(|c| matches!(c.status.as_str(), "running"))
-            .collect::<Vec<_>>()
-            .len();
-        let restarts = pod
-            .containers
-            .clone()
-            .unwrap_or_default()
-            .iter()
-            .map(|c| c.restart_count.unwrap_or_default())
-            .reduce(|a, c| a + c)
-            .unwrap_or_default();
-
+impl From<PodSummary> for PodListItem {
+    fn from(p: PodSummary) -> Self {
         PodListItem {
-            namespace: pod.namespace(),
-            name: pod.name(),
-            ready: format!("{}/{}", healthy_containers, num_containers),
-            status: pod.status.to_string(),
-            restarts: restarts.to_string(),
-            age: age(pod.created),
-            manifest: serde_yaml::to_value(manifest).unwrap_or(serde_yaml::Value::Null),
+            namespace: p.namespace,
+            name: p.name,
+            ready: format!("{}/{}", p.ready, p.containers),
+            status: p.status,
+            restarts: p.restarts.to_string(),
+            age: age(p.created),
+            manifest: p.manifest,
         }
     }
 }
@@ -125,25 +104,13 @@ pub(crate) fn neat_pods(args: &GetObjectArgs, state: &ClusterState) -> (Vec<Pod>
     (pods, unavailable)
 }
 
-impl Lister<PodListItem> for PodLister {
-    fn list(
-        &self,
-        _: ResourceType,
-        args: &GetObjectArgs,
-        state: &ClusterState,
-    ) -> Vec<PodListItem> {
-        matching_pods(args, state)
-            .into_iter()
-            .map(|pod| PodListItem::new(pod, &live_pod(state, pod)))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api;
     use crate::object_list_item::ObjectListItem;
     use crate::skate::ConfigFileArgs;
+    use crate::skatelet::database::resource::ResourceType;
     use crate::skatelet::system::podman::{
         ContainerRuntimeSpec, PodmanContainerInfo, PodmanPodStatus,
     };
@@ -234,7 +201,10 @@ mod tests {
         let state = state(vec![pod("a", "nginx:1", true), pod("b", "redis:7", false)]);
         let mut list_args = args(None);
         list_args.neat = false;
-        let rows = PodLister {}.list(ResourceType::Pod, &list_args, &state);
+        let rows: Vec<PodListItem> = api::pods(&state, &api::Filter::from(&list_args))
+            .into_iter()
+            .map(PodListItem::from)
+            .collect();
         assert_eq!(rows.len(), 2);
 
         // the table columns

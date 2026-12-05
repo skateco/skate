@@ -1,7 +1,7 @@
+use crate::api::IngressSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
-use k8s_openapi::api::networking::v1::Ingress;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -27,33 +27,24 @@ pub struct IngressListItem {
     pub manifest: serde_yaml::Value,
 }
 
+impl From<IngressSummary> for IngressListItem {
+    fn from(s: IngressSummary) -> Self {
+        IngressListItem {
+            namespace: s.namespace,
+            name: s.name,
+            class: "external".to_string(),
+            hosts: s.hosts.join(","),
+            address: String::new(),
+            ports: "80,443".to_string(),
+            age: age(s.created_at),
+            manifest: s.manifest,
+        }
+    }
+}
+
 impl From<ObjectListItem> for IngressListItem {
     fn from(item: ObjectListItem) -> Self {
-        let ingress: Ingress =
-            serde_yaml::from_value(item.manifest.as_ref().unwrap().clone()).unwrap_or_default();
-        let spec = ingress.spec.unwrap_or_default();
-
-        let hosts = spec
-            .rules
-            .unwrap_or_default()
-            .iter()
-            .map(|r| r.host.clone().unwrap_or_default())
-            .collect::<Vec<String>>()
-            .join(",");
-        let age = age(item.created_at);
-        let address = "".to_string();
-        let class = "external".to_string();
-        let ports = "80,443".to_string();
-        IngressListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
-            class,
-            hosts,
-            address,
-            ports,
-            age,
-            manifest: item.manifest.clone().unwrap_or_default(),
-        }
+        IngressSummary::from(&item).into()
     }
 }
 

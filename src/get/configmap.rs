@@ -1,7 +1,7 @@
+use crate::api::ConfigMapSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
-use k8s_openapi::api::core::v1::ConfigMap;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -21,22 +21,21 @@ pub struct ConfigMapListItem {
     pub manifest: serde_yaml::Value,
 }
 
+impl From<ConfigMapSummary> for ConfigMapListItem {
+    fn from(s: ConfigMapSummary) -> Self {
+        ConfigMapListItem {
+            namespace: s.namespace,
+            name: s.name,
+            data: s.keys.len(),
+            age: age(s.created_at),
+            manifest: s.manifest,
+        }
+    }
+}
+
 impl From<ObjectListItem> for ConfigMapListItem {
     fn from(item: ObjectListItem) -> Self {
-        let data = item
-            .manifest
-            .as_ref()
-            .and_then(|m| serde_yaml::from_value::<ConfigMap>(m.clone()).ok())
-            .and_then(|c| c.data)
-            .map(|d| d.len())
-            .unwrap_or_default();
-        ConfigMapListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
-            data,
-            age: age(item.created_at),
-            manifest: item.manifest.unwrap_or_default(),
-        }
+        ConfigMapSummary::from(&item).into()
     }
 }
 

@@ -1,0 +1,168 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/daemonset": "agent",
+          "skate.io/name": "agent-node-1",
+          "skate.io/namespace": "default"
+        },
+        "name": "agent-node-1.default",
+        "namespace": "default",
+        "uid": "id-agent-node-1"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/deployment": "api",
+          "skate.io/name": "api-1",
+          "skate.io/namespace": "web"
+        },
+        "name": "api-1.web",
+        "namespace": "web",
+        "uid": "id-api-1"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          },
+          {
+            "image": "busybox:1.36",
+            "name": "app1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/deployment": "api",
+          "skate.io/name": "api-2",
+          "skate.io/namespace": "web"
+        },
+        "name": "api-2.web",
+        "namespace": "web",
+        "uid": "id-api-2"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          },
+          {
+            "image": "busybox:1.36",
+            "name": "app1"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/cronjob": "backup",
+          "skate.io/name": "backup-123",
+          "skate.io/namespace": "web"
+        },
+        "name": "backup-123.web",
+        "namespace": "web",
+        "uid": "id-backup-123"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Succeeded"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/name": "solo",
+          "skate.io/namespace": "web"
+        },
+        "name": "solo.web",
+        "namespace": "web",
+        "uid": "id-solo"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/name": "stray",
+          "skate.io/namespace": "web"
+        },
+        "name": "stray.web",
+        "namespace": "web",
+        "uid": "id-stray"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
+    }
+  ],
+  "kind": "List"
+}

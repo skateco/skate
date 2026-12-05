@@ -1,0 +1,322 @@
+//! Typed views of workloads: Deployments, DaemonSets and CronJobs.
+use super::{Filter, catalogued};
+use crate::object_list_item::ObjectListItem;
+use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::system::podman::{PodParent, PodmanPodInfo, PodmanPodStatus};
+use crate::state::state::ClusterState;
+use crate::util::{NamespacedName, SkateLabels, get_skate_label_value};
+use chrono::{DateTime, Local};
+use k8s_openapi::api::batch::v1::CronJob;
+use serde::Serialize;
+use std::collections::HashMap;
+
+/// How a workload's pods are doing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub(crate) struct PodCounts {
+    /// Pods the workload has, on every node.
+    pub total: usize,
+    /// Of those, the ones podman reports as running.
+    pub running: usize,
+    /// When the oldest of them was created, `None` without pods.
+    pub oldest_created: Option<DateTime<Local>>,
+}
+
+impl PodCounts {
+    fn of(pods: &[&PodmanPodInfo]) -> Self {
+        PodCounts {
+            total: pods.len(),
+            running: pods
+                .iter()
+                .filter(|p| p.status == PodmanPodStatus::Running)
+                .count(),
+            oldest_created: pods.iter().map(|p| p.created).min(),
+        }
+    }
+}
+
+/// Every pod podman reports, across nodes.
+fn all_pods(state: &ClusterState) -> impl Iterator<Item = &PodmanPodInfo> {
+    state
+        .nodes
+        .iter()
+        .filter_map(|n| n.host_info.as_ref()?.system_info.as_ref()?.pods.as_ref())
+        .flatten()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct DeploymentSummary {
+    pub namespace: String,
+    pub name: String,
+    pub pods: PodCounts,
+    /// The stored manifest.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+/// The Deployments in `state` that `filter` selects, with their pods.
+pub(crate) fn deployments(state: &ClusterState, filter: &Filter) -> Vec<DeploymentSummary> {
+    let mut pods: HashMap<NamespacedName, Vec<&PodmanPodInfo>> = HashMap::new();
+    for p in all_pods(state) {
+        let deployment = p.deployment();
+        if deployment.is_empty()
+            || !p.matches_parent_ns_name(PodParent::Deployment, filter.name(), filter.namespace())
+        {
+            continue;
+        }
+        let ns = get_skate_label_value(&Some(p.labels.clone()), &SkateLabels::Namespace)
+            .unwrap_or("default".to_string());
+        pods.entry(NamespacedName::from(format!("{deployment}.{ns}").as_str()))
+            .or_default()
+            .push(p);
+    }
+    catalogued(state, ResourceType::Deployment, filter)
+        .into_iter()
+        .map(|d| DeploymentSummary {
+            namespace: d.name.namespace.clone(),
+            name: d.name.name.clone(),
+            pods: PodCounts::of(pods.get(&d.name).map(Vec::as_slice).unwrap_or_default()),
+            manifest: d.manifest.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct DaemonSetSummary {
+    pub namespace: String,
+    pub name: String,
+    /// Nodes it should run on: every node in the cluster.
+    pub desired: usize,
+    pub pods: PodCounts,
+    /// `spec.selector.nodeSelector` as a string, empty when it isn't one.
+    pub node_selector: String,
+    /// The stored manifest.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+/// The DaemonSets in `state` that `filter` selects, with their pods.
+pub(crate) fn daemonsets(state: &ClusterState, filter: &Filter) -> Vec<DaemonSetSummary> {
+    let mut pods: HashMap<String, Vec<&PodmanPodInfo>> = HashMap::new();
+    for p in all_pods(state) {
+        let daemonset = p.daemonset();
+        // Matches as `get daemonset` always has: by the pod's Deployment label, so a
+        // DaemonSet named in the filter lists no pods.
+        if daemonset.is_empty()
+            || !p.matches_parent_ns_name(PodParent::Deployment, filter.name(), filter.namespace())
+        {
+            continue;
+        }
+        pods.entry(format!("{daemonset}.{}", p.namespace()))
+            .or_default()
+            .push(p);
+    }
+    catalogued(state, ResourceType::DaemonSet, filter)
+        .into_iter()
+        .map(|d| {
+            DaemonSetSummary {
+            namespace: d.name.namespace.clone(),
+            name: d.name.name.clone(),
+            desired: state.nodes.len(),
+            pods: PodCounts::of(
+                pods.get(&d.name.to_string())
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ),
+            node_selector: d.manifest.as_ref().unwrap_or(&serde_yaml::Value::Null)["spec"]
+                ["selector"]["nodeSelector"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            manifest: d.manifest.clone().unwrap_or_default(),
+        }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct CronJobSummary {
+    pub namespace: String,
+    pub name: String,
+    pub schedule: String,
+    pub time_zone: Option<String>,
+    pub created_at: DateTime<Local>,
+    /// The stored manifest.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+impl From<&ObjectListItem> for CronJobSummary {
+    fn from(item: &ObjectListItem) -> Self {
+        let manifest = item.manifest.clone().unwrap_or_default();
+        let spec = serde_yaml::from_value::<CronJob>(manifest.clone())
+            .unwrap_or_default()
+            .spec
+            .unwrap_or_default();
+        CronJobSummary {
+            namespace: item.name.namespace.clone(),
+            name: item.name.name.clone(),
+            schedule: spec.schedule,
+            time_zone: spec.time_zone,
+            created_at: item.created_at,
+            manifest,
+        }
+    }
+}
+
+/// The CronJobs in `state` that `filter` selects.
+pub(crate) fn cronjobs(state: &ClusterState, filter: &Filter) -> Vec<CronJobSummary> {
+    catalogued(state, ResourceType::CronJob, filter)
+        .into_iter()
+        .map(CronJobSummary::from)
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PodSummary {
+    pub namespace: String,
+    pub name: String,
+    /// The node podman runs it on.
+    pub node: String,
+    /// Podman's pod status, eg `Running` or `Degraded`.
+    pub status: String,
+    /// Containers in the pod, as podman reports them.
+    pub containers: usize,
+    /// Of those, the ones running.
+    pub ready: usize,
+    /// Restarts across its containers.
+    pub restarts: usize,
+    pub created: DateTime<Local>,
+    /// The pod as it runs: the runtime's view, with what it doesn't report filled in from
+    /// the pod's source.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+/// The pods in `state` that `filter` selects, matched by podman id or skate name.
+pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
+    state
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let pods = n.host_info.as_ref()?.system_info.as_ref()?.pods.as_ref()?;
+            Some(pods.iter().map(move |p| (n.node_name.as_str(), p)))
+        })
+        .flatten()
+        .filter(|(_, p)| filter.matches(&p.namespace(), &p.id, &p.name()))
+        .map(|(node, p)| {
+            let containers = p.containers.as_deref().unwrap_or_default();
+            let live = crate::get::pod_source::live_pod(state, p);
+            PodSummary {
+                namespace: p.namespace(),
+                name: p.name(),
+                node: node.to_string(),
+                status: p.status.to_string(),
+                containers: containers.len(),
+                ready: containers.iter().filter(|c| c.status == "running").count(),
+                restarts: containers
+                    .iter()
+                    .map(|c| c.restart_count.unwrap_or_default())
+                    .sum(),
+                created: p.created,
+                manifest: serde_yaml::to_value(live).unwrap_or(serde_yaml::Value::Null),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::objects::{node_state, stored_record};
+    use std::collections::BTreeMap;
+
+    fn pod(name: &str, labels: &[(SkateLabels, &str)], status: PodmanPodStatus) -> PodmanPodInfo {
+        let mut l = BTreeMap::from([
+            (SkateLabels::Name.to_string(), name.to_string()),
+            (SkateLabels::Namespace.to_string(), "web".to_string()),
+        ]);
+        l.extend(labels.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        PodmanPodInfo {
+            id: name.into(),
+            name: format!("{name}.web"),
+            status,
+            created: Local::now(),
+            labels: l,
+            containers: None,
+        }
+    }
+
+    fn state() -> ClusterState {
+        let mut node = node_state("node-1");
+        let si = node
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        si.resources = vec![
+            stored_record(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+                |_| {},
+            ),
+            stored_record(
+                "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+                |_| {},
+            ),
+        ];
+        si.pods = Some(vec![
+            pod(
+                "api-1",
+                &[(SkateLabels::Deployment, "api")],
+                PodmanPodStatus::Running,
+            ),
+            pod(
+                "api-2",
+                &[(SkateLabels::Deployment, "api")],
+                PodmanPodStatus::Exited,
+            ),
+            pod(
+                "agent-1",
+                &[(SkateLabels::Daemonset, "agent")],
+                PodmanPodStatus::Running,
+            ),
+        ]);
+        ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![node],
+        }
+    }
+
+    #[test]
+    fn deployments_count_their_pods() {
+        let d = deployments(&state(), &Filter::default());
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].pods.total, d[0].pods.running), (2, 1));
+        assert!(d[0].pods.oldest_created.is_some());
+    }
+
+    #[test]
+    fn pods_name_their_node_and_honour_the_filter() {
+        let p = pods(&state(), &Filter::default());
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|p| p.node == "node-1"));
+        let one = Filter {
+            namespace: None,
+            name: Some("api-2".into()),
+        };
+        let p = pods(&state(), &one);
+        assert_eq!((p.len(), p[0].status.as_str()), (1, "Exited"));
+    }
+
+    #[test]
+    fn daemonsets_count_their_pods_and_nodes() {
+        let d = daemonsets(&state(), &Filter::default());
+        assert_eq!(
+            (d[0].desired, d[0].pods.total, d[0].pods.running),
+            (1, 1, 1)
+        );
+    }
+}

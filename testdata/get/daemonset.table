@@ -1,0 +1,2 @@
+ NAMESPACE  NAME   DESIRED  CURRENT  READY  UPTODATE  AVAILABLE  NODESELECTOR  AGE 
+ default    agent  1        1        1                                         3d  

@@ -1,10 +1,8 @@
+use crate::api::PvcSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
-use crate::storage::{
-    describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
-};
+use crate::storage::describe_stale_copy_map;
 use crate::util::age;
-use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -40,29 +38,30 @@ pub struct PvcListItem {
     pub manifest: serde_yaml::Value,
 }
 
-impl From<ObjectListItem> for PvcListItem {
-    fn from(item: ObjectListItem) -> Self {
-        let pvc = item
-            .manifest
-            .clone()
-            .and_then(|m| serde_yaml::from_value::<PersistentVolumeClaim>(m).ok())
-            .unwrap_or_default();
+impl From<PvcSummary> for PvcListItem {
+    fn from(s: PvcSummary) -> Self {
         let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_string());
         PvcListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
-            class: or_dash(pvc_class(&pvc).map(str::to_string)),
-            home_node: or_dash(pvc_home_node(&pvc).map(str::to_string)),
-            uid_base: or_dash(pvc_uid_base(&pvc).map(|b| b.to_string())),
-            size: or_dash(pvc_size(&pvc)),
-            implicit: pvc_implicit(&pvc),
-            stale_copies: match describe_stale_copies(&pvc) {
+            namespace: s.namespace,
+            name: s.name,
+            class: or_dash(s.storage_class),
+            home_node: or_dash(s.home_node),
+            uid_base: or_dash(s.uid_base.map(|b| b.to_string())),
+            size: or_dash(s.size),
+            implicit: s.implicit,
+            stale_copies: match describe_stale_copy_map(&s.stale_copies) {
                 c if c.is_empty() => "-".to_string(),
                 c => c.join(", "),
             },
-            age: age(item.created_at),
-            manifest: item.manifest.clone().unwrap_or_default(),
+            age: age(s.created_at),
+            manifest: s.manifest,
         }
+    }
+}
+
+impl From<ObjectListItem> for PvcListItem {
+    fn from(item: ObjectListItem) -> Self {
+        PvcSummary::from(&item).into()
     }
 }
 
@@ -86,6 +85,7 @@ mod tests {
     use crate::supported_resources::SupportedResources;
     use crate::test_helpers::objects::node_state;
     use crate::util::hash_k8s_resource;
+    use k8s_openapi::api::core::v1::PersistentVolumeClaim;
 
     fn record(name: &str, home: Option<&str>, implicit: bool) -> ObjectListItem {
         let home = home

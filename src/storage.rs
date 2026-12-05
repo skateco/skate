@@ -382,7 +382,13 @@ pub fn pvc_stale_copies(pvc: &PersistentVolumeClaim) -> BTreeMap<String, String>
 
 /// Stale copies as `node (age)` for display, eg `slop (3d)`.
 pub fn describe_stale_copies(pvc: &PersistentVolumeClaim) -> Vec<String> {
-    pvc_stale_copies(pvc)
+    describe_stale_copy_map(&pvc_stale_copies(pvc))
+}
+
+/// `copies` (node name to the RFC 3339 time it went stale) as `node (age)` for display.
+pub fn describe_stale_copy_map(copies: &BTreeMap<String, String>) -> Vec<String> {
+    copies
+        .clone()
         .into_iter()
         .map(
             |(node, since)| match chrono::DateTime::parse_from_rfc3339(&since) {

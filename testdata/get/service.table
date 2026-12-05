@@ -1,0 +1,2 @@
+ NAMESPACE  NAME  CLUSTERIP  EXTERNALIP  PORTS  AGE 
+ web        api   -          -           80     3d  

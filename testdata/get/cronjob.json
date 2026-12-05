@@ -1,0 +1,53 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "batch/v1",
+      "kind": "CronJob",
+      "metadata": {
+        "annotations": {
+          "io.skate": "true"
+        },
+        "generation": 1,
+        "labels": {
+          "skate.io/hash": "bcdb6090fa4d99c0",
+          "skate.io/name": "backup",
+          "skate.io/namespace": "web"
+        },
+        "name": "backup",
+        "namespace": "web"
+      },
+      "spec": {
+        "jobTemplate": {
+          "spec": {
+            "template": {
+              "metadata": {
+                "annotations": {
+                  "io.skate": "true"
+                },
+                "labels": {
+                  "skate.io/cronjob": "backup",
+                  "skate.io/name": "backup",
+                  "skate.io/namespace": "web"
+                },
+                "name": "backup",
+                "namespace": "web"
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "image": "busybox",
+                    "name": "app"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "schedule": "0 * * * *",
+        "timeZone": "Europe/Dublin"
+      }
+    }
+  ],
+  "kind": "List"
+}

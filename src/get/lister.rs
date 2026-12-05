@@ -1,3 +1,4 @@
+use crate::api::Filter;
 use crate::get::GetObjectArgs;
 use crate::object_list_item::ObjectListItem;
 use crate::skatelet::database::resource::ResourceType;
@@ -14,23 +15,11 @@ pub(crate) trait NameFilters {
     fn namespace(&self) -> String;
 
     fn matches_ns_name(&self, name: &str, ns: &str) -> bool {
-        let ns = match ns.is_empty() {
-            true => "",
-            false => ns,
+        let filter = Filter {
+            namespace: Some(ns.to_string()),
+            name: Some(name.to_string()),
         };
-
-        if !ns.is_empty() && self.namespace() != ns {
-            return false;
-        }
-
-        if !name.is_empty() && (self.id() != name && self.name() != name) {
-            return false;
-        }
-
-        if ns.is_empty() && name.is_empty() && self.namespace() == "skate" {
-            return false;
-        }
-        true
+        filter.matches(&self.namespace(), &self.id(), &self.name())
     }
 }
 
