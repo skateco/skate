@@ -1,8 +1,10 @@
 //! Typed views of a cluster, shared by the CLI and `skate ui` (openspec change
 //! `add-web-ui-shell`, design D1). Functions here return data; printing and rendering stay
 //! with their callers.
+mod filter;
 mod nodes;
 
+pub(crate) use filter::Filter;
 pub(crate) use nodes::{NodeSummary, node_summaries};
 
 use crate::config::Config;

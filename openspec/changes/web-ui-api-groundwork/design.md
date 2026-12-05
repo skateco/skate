@@ -42,9 +42,10 @@ list item's serde form doesn't change.
 
 ### D3. A plain filter replaces `GetObjectArgs`
 
-`api::Filter { namespace: Option<String>, name: Option<String>, all_namespaces: bool }`,
-with `From<&GetObjectArgs>`. The matching rules move unchanged, including hiding the
-`skate` namespace when no namespace or name is given.
+`api::Filter { namespace: Option<String>, name: Option<String> }`, with
+`From<&GetObjectArgs>`. The matching rules move unchanged, including hiding the `skate`
+namespace when no namespace or name is given, and `NameFilters` delegates to it. There is
+no all-namespaces field: `get -A` already lists the same objects as giving no namespace.
 
 ### D4. `api` becomes a directory grouped by UI screen
 
