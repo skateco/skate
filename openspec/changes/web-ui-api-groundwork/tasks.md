@@ -2,7 +2,7 @@
 
 ## 1. Module and filter
 
-- [ ] 1.1 Turn `api.rs` into `api/mod.rs` and move nodes to `api/nodes.rs` (design D4). Verify with `cargo test`: no test changes needed
+- [x] 1.1 Turn `api.rs` into `api/mod.rs` and move nodes to `api/nodes.rs` (design D4). Verify with `cargo test`: no test changes needed
 - [ ] 1.2 Add `api::Filter` with `From<&GetObjectArgs>`, carrying over the `NameFilters` matching rules, including hiding the `skate` namespace (D3). Verify with unit tests for the namespace, name, all-namespaces and no-filter cases
 
 ## 2. Pin current output
