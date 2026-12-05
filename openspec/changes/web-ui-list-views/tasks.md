@@ -18,4 +18,4 @@
 ## 4. Docs and checks
 
 - [x] 4.1 Update the README's Web UI section for the tabs, the namespace filter and the JSON routes. Verify by reading it against the spec
-- [ ] 4.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and open the UI against a test cluster to check tab changes, the filter and pushed updates. Verify they pass and note anything the manual check found
+- [x] 4.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and open the UI against a test cluster to check tab changes, the filter and pushed updates. Verify they pass and note anything the manual check found. Checked read-only against the `home` cluster in a browser: the first refresh and every later one arrived by SSE with no polling; tab links and the namespace form swapped the page and updated the URL without a reload, and the SSE stream kept working after both, with updates keeping the filter; Secrets showed key names only; Ctrl-C with a page open exited in about 100 ms. Nothing else found
