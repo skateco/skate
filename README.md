@@ -431,6 +431,21 @@ The cluster name in the header is a menu of every cluster in your skate config: 
 one switches the running UI, and every open page, to it. Running log streams stay on the
 cluster they started on. It doesn't change your config or the CLI's current context.
 
+The UI can also make everyday changes, each the same as its CLI command:
+
+- **Cordon** or **Uncordon** a node, from the Nodes tab (`skate cordon`/`uncordon`).
+- **Restart** a Deployment or DaemonSet (`skate rollout restart`).
+- **Run now** a CronJob (`skate create job --from cronjob/<name>`). It starts the run
+  and doesn't wait for it to finish.
+- **Delete** a Deployment, DaemonSet, CronJob, Service, Ingress, ConfigMap or PVC
+  (`skate delete`). As with the CLI, a PVC that a pod mounts isn't deleted.
+
+Every action asks you to confirm it first, naming the cluster; a delete also needs the
+object's name typed. An action runs on the cluster its confirm step named, and is refused
+if the UI has switched cluster since. One action runs at a time, and closing the page
+doesn't stop one that has started. A restart's scheduler output prints in the terminal
+running `skate ui`.
+
 Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
 `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
 an optional `?namespace=`.

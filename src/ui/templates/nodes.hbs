@@ -1,7 +1,7 @@
 {{> status}}
 {{#if nodes}}
 <table>
-<thead><tr><th>Node</th><th>Status</th><th class="num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th></tr></thead>
+<thead><tr><th>Node</th><th>Status</th><th class="num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{#each nodes}}
 <tr>
@@ -12,6 +12,7 @@
 <td>{{memory}}</td>
 <td>{{disk}}</td>
 <td>{{skatelet}}</td>
+<td>{{#with action}}<a class="button" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>{{/with}}</td>
 </tr>
 {{/each}}
 </tbody>

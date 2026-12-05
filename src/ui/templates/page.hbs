@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false}'>
+<meta name="htmx-config" content='{"includeIndicatorStyles": false, "allowEval": false, "responseHandling": [{"code": "204", "swap": false}, {"code": "[23]..", "swap": true}, {"code": "[45]..", "swap": true, "error": true}]}'>
 <title>skate · {{cluster}}</title>
 <link rel="stylesheet" href="/static/skate.css">
 <script src="/static/htmx.min.js"></script>
@@ -38,6 +38,10 @@
 </header>
 <main>
 {{#if heading}}<h1>{{heading}}</h1>{{/if}}
+{{#if actions}}<nav class="actions" aria-label="Actions">
+{{#each actions}}<a class="button{{#if destructive}} danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
+{{/each}}</nav>{{/if}}
+<div id="action-panel" aria-live="polite">{{{panel}}}</div>
 <div id="tab" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML">
 {{{body}}}
 </div>

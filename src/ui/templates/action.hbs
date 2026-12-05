@@ -1,0 +1,23 @@
+{{#if outcome}}{{#with outcome}}
+<div class="outcome {{#if ok}}ok{{else}}failed{{/if}}" role="status">
+<p>{{message}}</p>
+{{#if errors}}<ul>
+{{#each errors}}<li>{{this}}</li>
+{{/each}}</ul>{{/if}}
+<p><a href="{{link_url}}">{{link_label}}</a></p>
+</div>
+{{/with}}{{else}}
+<form class="confirm{{#if destructive}} danger{{/if}}" action="{{post_url}}" method="post" hx-post="{{post_url}}" hx-target="#action-panel" hx-disabled-elt="find button" hx-indicator="this">
+<p class="title">{{title}}</p>
+{{#if refused}}<p class="warn" role="alert">{{refused}}</p>{{/if}}
+<input type="hidden" name="cluster" value="{{cluster}}">
+{{#if confirm_name}}<label>Type <code>{{confirm_name}}</code> to confirm
+<input name="confirm" autocomplete="off" spellcheck="false" required>
+</label>{{/if}}
+<div class="buttons">
+<button type="submit"{{#if destructive}} class="danger"{{/if}}>{{button}}</button>
+<a href="{{back_url}}">Cancel</a>
+<span class="spinner" aria-hidden="true"></span><span class="running">Running…</span>
+</div>
+</form>
+{{/if}}
