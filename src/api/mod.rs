@@ -6,12 +6,16 @@ mod filter;
 mod network;
 mod nodes;
 mod storage;
+mod workloads;
 
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
 pub(crate) use filter::Filter;
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
 pub(crate) use storage::{PvcSummary, pvcs};
+pub(crate) use workloads::{
+    CronJobSummary, DaemonSetSummary, DeploymentSummary, cronjobs, daemonsets, deployments,
+};
 
 use crate::config::Config;
 use crate::deps::SshManager;

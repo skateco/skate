@@ -1,7 +1,7 @@
+use crate::api::CronJobSummary;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use crate::util::age;
-use k8s_openapi::api::batch::v1::CronJob;
 use serde::Serialize;
 use tabled::Tabled;
 
@@ -29,26 +29,25 @@ pub struct CronListItem {
     pub manifest: serde_yaml::Value,
 }
 
-impl From<ObjectListItem> for CronListItem {
-    fn from(item: ObjectListItem) -> Self {
-        let cronjob: CronJob =
-            serde_yaml::from_value(item.manifest.as_ref().unwrap().clone()).unwrap_or_default();
-        let spec = cronjob.spec.unwrap_or_default();
-        let schedule = spec.schedule;
-        let timezone = spec.time_zone;
-        let created = item.created_at;
-        let age = age(created);
+impl From<CronJobSummary> for CronListItem {
+    fn from(c: CronJobSummary) -> Self {
         CronListItem {
-            namespace: item.name.namespace.clone(),
-            name: item.name.name.clone(),
-            schedule,
-            timezone: timezone.unwrap_or("<none>".to_string()),
+            namespace: c.namespace,
+            name: c.name,
+            schedule: c.schedule,
+            timezone: c.time_zone.unwrap_or("<none>".to_string()),
             suspend: "False".to_string(),
             active: "-".to_string(),
             last_schedule: "-".to_string(),
-            age,
-            manifest: item.manifest.clone().unwrap_or_default(),
+            age: age(c.created_at),
+            manifest: c.manifest,
         }
+    }
+}
+
+impl From<ObjectListItem> for CronListItem {
+    fn from(item: ObjectListItem) -> Self {
+        CronJobSummary::from(&item).into()
     }
 }
 impl NameFilters for CronListItem {

@@ -43,7 +43,6 @@ use crate::get::pod::{PodListItem, PodLister, neat_pods};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
-use crate::object_list_item::ObjectListItem;
 use crate::refresh;
 use crate::skatelet::database::resource::ResourceType;
 
@@ -252,26 +251,6 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         }
     }
 
-    async fn get_resource_objects<
-        T: Tabled + NameFilters + serde::Serialize + From<ObjectListItem>,
-    >(
-        &self,
-        resource_type: ResourceType,
-        _global_args: GetArgs,
-        args: GetObjectArgs,
-        lister: impl Lister<T>,
-    ) -> Result<(), SkateError> {
-        let Some(state) = self.refreshed_state(&args).await? else {
-            return Ok(());
-        };
-
-        let objects = lister.list(resource_type, &args, &state);
-
-        Self::print_objects(objects, &args);
-
-        Ok(())
-    }
-
     /// Prints the rows `list` gives for `args`' filter, each built from an `api` summary.
     async fn get_summaries<S, T>(
         &self,
@@ -393,11 +372,10 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_cronjobs(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        let lister = ResourceLister::<CronListItem>::new();
-        self.get_resource_objects(ResourceType::CronJob, global_args, args, lister)
+        self.get_summaries::<_, CronListItem>(args, api::cronjobs)
             .await
     }
 

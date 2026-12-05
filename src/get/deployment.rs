@@ -1,12 +1,11 @@
+use crate::api::{self, DeploymentSummary};
 use crate::get::GetObjectArgs;
 use crate::get::lister::{Lister, NameFilters};
 use crate::skatelet::database::resource::ResourceType;
-use crate::skatelet::system::podman::{PodParent, PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
-use crate::util::{NamespacedName, SkateLabels, age, get_skate_label_value};
+use crate::util::age;
 use chrono::Local;
 use serde::Serialize;
-use std::collections::HashMap;
 use tabled::Tabled;
 
 pub(crate) struct DeploymentLister {}
@@ -41,6 +40,20 @@ impl NameFilters for DeploymentListItem {
     }
 }
 
+impl From<DeploymentSummary> for DeploymentListItem {
+    fn from(d: DeploymentSummary) -> Self {
+        DeploymentListItem {
+            namespace: d.namespace,
+            name: d.name,
+            ready: format!("{}/{}", d.pods.running, d.pods.total),
+            up_to_date: d.pods.total.to_string(),
+            available: d.pods.running.to_string(),
+            age: age(d.pods.oldest_created.unwrap_or_else(Local::now)),
+            manifest: d.manifest,
+        }
+    }
+}
+
 impl Lister<DeploymentListItem> for DeploymentLister {
     fn list(
         &self,
@@ -48,89 +61,9 @@ impl Lister<DeploymentListItem> for DeploymentLister {
         args: &GetObjectArgs,
         state: &ClusterState,
     ) -> Vec<DeploymentListItem> {
-        let id = args.id.clone().unwrap_or_default();
-        let ns = args.namespace.clone().unwrap_or_default();
-        let deployments = state.catalogue(None, &[ResourceType::Deployment], Some(&ns), Some(&id));
-
-        let pods = state
-            .nodes
-            .iter()
-            .filter_map(|n| {
-                let items: Vec<_> = n
-                    .host_info
-                    .clone()?
-                    .system_info?
-                    .pods
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|p| {
-                        let pod_deployment = p.deployment();
-                        if pod_deployment.is_empty() {
-                            return None;
-                        }
-
-                        if p.matches_parent_ns_name(PodParent::Deployment, &id, &ns) {
-                            let pod_ns = get_skate_label_value(
-                                &Some(p.labels.clone()),
-                                &SkateLabels::Namespace,
-                            )
-                            .unwrap_or("default".to_string());
-
-                            return Some((
-                                NamespacedName::from(
-                                    format!("{}.{}", pod_deployment, pod_ns).as_str(),
-                                ),
-                                p,
-                            ));
-                        }
-                        None
-                    })
-                    .collect();
-                match items.len() {
-                    0 => None,
-                    _ => Some(items),
-                }
-            })
-            .flatten();
-
-        let deployment_pods = pods.fold(
-            HashMap::<NamespacedName, Vec<PodmanPodInfo>>::new(),
-            |mut acc, (depl, pod)| {
-                acc.entry(depl).or_default().push(pod);
-                acc
-            },
-        );
-
-        deployments
+        api::deployments(state, &api::Filter::from(args))
             .into_iter()
-            .map(|d| {
-                let fallback = vec![];
-                let all_pods = deployment_pods.get(&d.object.name).unwrap_or(&fallback);
-
-                let health_pods = all_pods
-                    .iter()
-                    .filter(|p| PodmanPodStatus::Running == p.status)
-                    .count();
-
-                let created = all_pods.iter().fold(Local::now(), |acc, item| {
-                    if item.created < acc {
-                        return item.created;
-                    }
-                    acc
-                });
-
-                let its_age = age(created);
-                let healthy = format!("{}/{}", health_pods, all_pods.len());
-                DeploymentListItem {
-                    namespace: d.object.name.namespace.clone(),
-                    name: d.object.name.name.clone(),
-                    ready: healthy,
-                    up_to_date: all_pods.len().to_string(),
-                    available: health_pods.to_string(),
-                    age: its_age,
-                    manifest: d.object.manifest.clone().unwrap_or_default(),
-                }
-            })
+            .map(DeploymentListItem::from)
             .collect()
     }
 }

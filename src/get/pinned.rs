@@ -13,7 +13,7 @@ use super::cronjob::CronListItem;
 use super::daemonset::DaemonsetLister;
 use super::deployment::DeploymentLister;
 use super::ingress::IngressListItem;
-use super::lister::{Lister, NameFilters, ResourceLister};
+use super::lister::{Lister, NameFilters};
 use super::pod::PodLister;
 use super::pvc::PvcListItem;
 use super::secret::SecretListItem;
@@ -241,13 +241,6 @@ fn summaries<S, T: From<S>>(list: fn(&ClusterState, &api::Filter) -> Vec<S>) -> 
         .collect()
 }
 
-fn resources<T>(resource_type: ResourceType) -> Vec<T>
-where
-    T: Tabled + NameFilters + From<ObjectListItem>,
-{
-    ResourceLister::<T>::new().list(resource_type, &args(), &state())
-}
-
 #[test]
 fn deployments() {
     let rows = DeploymentLister {}.list(ResourceType::Deployment, &args(), &state());
@@ -264,7 +257,7 @@ fn daemonsets() {
 fn cronjobs() {
     check(
         "cronjob",
-        printed(resources::<CronListItem>(ResourceType::CronJob)),
+        printed(summaries::<_, CronListItem>(api::cronjobs)),
     );
 }
 
