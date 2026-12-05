@@ -10,7 +10,7 @@ shadow-rs = "2.0.0"
 
 [dependencies]
 anyhow = "1.0.101"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json", "form"] }
 async-ssh2-tokio = { version = "0.10.0", features = ["openssl"] }
 async-trait = "0.1.89"
 clap = { version = "4.5.60", features = ["derive", "env", "string"] }

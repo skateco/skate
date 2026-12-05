@@ -134,3 +134,12 @@ body.offline .offline-badge { display: inline; }
   padding: 2px 10px;
 }
 .logs h2 button:hover { border-color: var(--muted); }
+.cluster select {
+  font: inherit;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 2px 4px;
+}
+.cluster select:hover, .cluster select:focus { color: var(--fg); border-color: var(--line); }
