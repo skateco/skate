@@ -213,16 +213,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             }
             GetCommands::Service(args) => self.get_services(global_args, args).await,
             GetCommands::All(args) => self.get_all(args).await,
-            GetCommands::Pvc(args) => {
-                let lister = ResourceLister::<PvcListItem>::new();
-                self.get_resource_objects(
-                    ResourceType::PersistentVolumeClaim,
-                    global_args,
-                    args,
-                    lister,
-                )
-                .await
-            }
+            GetCommands::Pvc(args) => self.get_summaries::<_, PvcListItem>(args, api::pvcs).await,
         }
     }
 

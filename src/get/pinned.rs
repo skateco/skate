@@ -292,12 +292,7 @@ fn ingresses() {
 
 #[test]
 fn pvcs() {
-    check(
-        "pvc",
-        printed(resources::<PvcListItem>(
-            ResourceType::PersistentVolumeClaim,
-        )),
-    );
+    check("pvc", printed(summaries::<_, PvcListItem>(api::pvcs)));
 }
 
 #[test]

@@ -4,10 +4,12 @@
 mod filter;
 mod network;
 mod nodes;
+mod storage;
 
 pub(crate) use filter::Filter;
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
+pub(crate) use storage::{PvcSummary, pvcs};
 
 use crate::config::Config;
 use crate::deps::SshManager;
