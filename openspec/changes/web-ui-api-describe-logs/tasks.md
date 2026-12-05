@@ -7,7 +7,7 @@
 
 ## 2. Move pod_source
 
-- [ ] 2.1 Move `get/pod_source.rs` to `api/pod_source.rs` and update its users (D4). Verify with `cargo test` and that nothing under `src/api/` imports `crate::get`, apart from `api::Filter`'s `From<&GetObjectArgs>`
+- [x] 2.1 Move `get/pod_source.rs` to `api/pod_source.rs` and update its users (D4). Verify with `cargo test` and that nothing under `src/api/` imports `crate::get`, apart from `api::Filter`'s `From<&GetObjectArgs>` and `pod_source`'s tests (which use `get::lister::to_manifest`)
 
 ## 3. Logs
 

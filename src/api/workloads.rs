@@ -205,7 +205,7 @@ pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
         .filter(|(_, p)| filter.matches(&p.namespace(), &p.id, &p.name()))
         .map(|(node, p)| {
             let containers = p.containers.as_deref().unwrap_or_default();
-            let live = crate::get::pod_source::live_pod(state, p);
+            let live = super::pod_source::live_pod(state, p);
             PodSummary {
                 namespace: p.namespace(),
                 name: p.name(),

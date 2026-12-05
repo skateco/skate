@@ -5,6 +5,7 @@ mod config;
 mod filter;
 mod network;
 mod nodes;
+pub(crate) mod pod_source;
 mod storage;
 mod workloads;
 
