@@ -1,14 +1,9 @@
-use crate::api::{self, DaemonSetSummary};
-use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters};
-use crate::skatelet::database::resource::ResourceType;
-use crate::state::state::ClusterState;
+use crate::api::DaemonSetSummary;
+use crate::get::lister::NameFilters;
 use crate::util::age;
 use chrono::Local;
 use serde::Serialize;
 use tabled::Tabled;
-
-pub(crate) struct DaemonsetLister {}
 
 #[derive(Tabled, Serialize)]
 #[tabled(rename_all = "UPPERCASE")]
@@ -63,19 +58,5 @@ impl From<DaemonSetSummary> for DaemonsetListItem {
             age: age(d.pods.oldest_created.unwrap_or_else(Local::now)),
             manifest: d.manifest,
         }
-    }
-}
-
-impl Lister<DaemonsetListItem> for DaemonsetLister {
-    fn list(
-        &self,
-        _: ResourceType,
-        args: &GetObjectArgs,
-        state: &ClusterState,
-    ) -> Vec<DaemonsetListItem> {
-        api::daemonsets(state, &api::Filter::from(args))
-            .into_iter()
-            .map(DaemonsetListItem::from)
-            .collect()
     }
 }

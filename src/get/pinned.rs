@@ -10,10 +10,10 @@ use super::GetListV1;
 use super::GetObjectArgs;
 use super::configmap::ConfigMapListItem;
 use super::cronjob::CronListItem;
-use super::daemonset::DaemonsetLister;
-use super::deployment::DeploymentLister;
+use super::daemonset::DaemonsetListItem;
+use super::deployment::DeploymentListItem;
 use super::ingress::IngressListItem;
-use super::lister::{Lister, NameFilters};
+use super::lister::NameFilters;
 use super::pod::PodListItem;
 use super::pvc::PvcListItem;
 use super::secret::SecretListItem;
@@ -21,7 +21,6 @@ use super::service::ServiceListItem;
 use crate::api;
 use crate::object_list_item::ObjectListItem;
 use crate::skate::ConfigFileArgs;
-use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::{
     ContainerRuntimeSpec, PodmanContainerInfo, PodmanPodInfo, PodmanPodStatus,
 };
@@ -243,14 +242,18 @@ fn summaries<S, T: From<S>>(list: fn(&ClusterState, &api::Filter) -> Vec<S>) -> 
 
 #[test]
 fn deployments() {
-    let rows = DeploymentLister {}.list(ResourceType::Deployment, &args(), &state());
-    check("deployment", printed(rows));
+    check(
+        "deployment",
+        printed(summaries::<_, DeploymentListItem>(api::deployments)),
+    );
 }
 
 #[test]
 fn daemonsets() {
-    let rows = DaemonsetLister {}.list(ResourceType::DaemonSet, &args(), &state());
-    check("daemonset", printed(rows));
+    check(
+        "daemonset",
+        printed(summaries::<_, DaemonsetListItem>(api::daemonsets)),
+    );
 }
 
 #[test]

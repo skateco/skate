@@ -34,8 +34,8 @@ use crate::errors::SkateError;
 pub use crate::get::all::GetAllArgs;
 use crate::get::configmap::ConfigMapListItem;
 use crate::get::cronjob::CronListItem;
-use crate::get::daemonset::DaemonsetLister;
-use crate::get::deployment::DeploymentLister;
+use crate::get::daemonset::DaemonsetListItem;
+use crate::get::deployment::DeploymentListItem;
 use crate::get::ingress::IngressListItem;
 use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
 use crate::get::node::NodeLister;
@@ -306,21 +306,19 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
 
     async fn get_deployment(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        let lister = DeploymentLister {};
-        self.get_objects(ResourceType::Deployment, global_args, args, &lister)
+        self.get_summaries::<_, DeploymentListItem>(args, api::deployments)
             .await
     }
 
     async fn get_daemonsets(
         &self,
-        global_args: GetArgs,
+        _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        let lister = DaemonsetLister {};
-        self.get_objects(ResourceType::DaemonSet, global_args, args, &lister)
+        self.get_summaries::<_, DaemonsetListItem>(args, api::daemonsets)
             .await
     }
 

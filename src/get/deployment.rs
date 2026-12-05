@@ -1,14 +1,9 @@
-use crate::api::{self, DeploymentSummary};
-use crate::get::GetObjectArgs;
-use crate::get::lister::{Lister, NameFilters};
-use crate::skatelet::database::resource::ResourceType;
-use crate::state::state::ClusterState;
+use crate::api::DeploymentSummary;
+use crate::get::lister::NameFilters;
 use crate::util::age;
 use chrono::Local;
 use serde::Serialize;
 use tabled::Tabled;
-
-pub(crate) struct DeploymentLister {}
 
 #[derive(Tabled, Serialize)]
 #[tabled(rename_all = "UPPERCASE")]
@@ -54,24 +49,12 @@ impl From<DeploymentSummary> for DeploymentListItem {
     }
 }
 
-impl Lister<DeploymentListItem> for DeploymentLister {
-    fn list(
-        &self,
-        _: ResourceType,
-        args: &GetObjectArgs,
-        state: &ClusterState,
-    ) -> Vec<DeploymentListItem> {
-        api::deployments(state, &api::Filter::from(args))
-            .into_iter()
-            .map(DeploymentListItem::from)
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::get::GetObjectArgs;
     use crate::skate::ConfigFileArgs;
+    use crate::state::state::ClusterState;
     use crate::test_helpers::objects::{node_state, stored_record};
 
     #[test]
@@ -109,7 +92,11 @@ mod tests {
             id: Some("api".into()),
             output: None,
         };
-        let rows = DeploymentLister {}.list(ResourceType::Deployment, &args, &state);
+        let rows: Vec<DeploymentListItem> =
+            crate::api::deployments(&state, &crate::api::Filter::from(&args))
+                .into_iter()
+                .map(DeploymentListItem::from)
+                .collect();
         assert_eq!(rows.len(), 1);
         // the table columns still read the stored record
         assert_eq!(

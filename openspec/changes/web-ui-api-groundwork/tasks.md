@@ -20,7 +20,7 @@
 ## 4. get all and cleanup
 
 - [x] 4.1 Build `get all` sections from the moved list items. Verify with the existing `get/all.rs` tests unchanged
-- [ ] 4.2 Remove listers and `GetObjectArgs` plumbing that no kind uses any more. Verify that `cargo clippy --all-targets` reports nothing new in the changed files
+- [x] 4.2 Remove listers and `GetObjectArgs` plumbing that no kind uses any more (`PodLister`, `DeploymentLister`, `DaemonsetLister` and `get_resource_objects`; `NodeLister` and `ResourceLister` stay for nodes, StorageClasses, ClusterIssuers and `get secret --show-values`). Verify that `cargo clippy --all-targets` reports nothing new in the changed files
 
 ## 5. Checks
 
