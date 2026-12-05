@@ -83,3 +83,54 @@ header { flex-wrap: wrap; }
 section + section { margin-top: 28px; }
 h2 { font-size: 16px; margin: 0 0 8px; }
 .empty { color: var(--muted); margin: 0; }
+td a { color: inherit; font-weight: 600; text-decoration: none; border-bottom: 1px dotted var(--muted); }
+td a:hover { border-bottom-style: solid; }
+main > h1 { margin-bottom: 16px; }
+table.fields { width: auto; margin-bottom: 24px; }
+table.fields th { padding-right: 32px; }
+pre.manifest {
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--header);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-x: auto;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.offline-badge { display: none; color: var(--bad); font-weight: 600; }
+body.offline .offline-badge { display: inline; }
+.logs { margin-top: 28px; }
+.log-controls { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; color: var(--muted); }
+.log-controls select, .log-controls button {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 10px;
+}
+.log-controls button:hover { border-color: var(--muted); }
+.log-status.problem { color: var(--bad); }
+.log {
+  height: 480px;
+  overflow: auto;
+  padding: 8px 12px;
+  background: var(--header);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.log .node { color: var(--muted); margin-right: 12px; user-select: none; }
+/* the gateway sends many pods' ordinary output on stderr, so it isn't singled out */
+.logs h2 { display: flex; gap: 12px; align-items: center; }
+.logs h2 button {
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 10px;
+}
+.logs h2 button:hover { border-color: var(--muted); }

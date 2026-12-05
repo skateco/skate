@@ -21,21 +21,27 @@ use axum::routing::get;
 use chrono::{DateTime, Local};
 use clap::Args;
 use futures::Stream;
+use futures::future::BoxFuture;
 use handlebars::Handlebars;
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-use tokio::sync::watch;
-use views::Tab;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::{Semaphore, watch};
+use views::{Kind, Tab};
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
 const STATUS_TEMPLATE: &str = include_str!("ui/templates/status.hbs");
 const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
+const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
+const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
+const UI_JS: &str = include_str!("ui/static/ui.js");
+const MORPH_JS: &str = include_str!("ui/static/idiomorph-ext.min.js");
 const SKATE_CSS: &str = include_str!("ui/css/skate.css");
 
 #[derive(Debug, Clone, Args)]
@@ -50,7 +56,7 @@ pub struct UiArgs {
     pub port: u16,
     #[arg(
         long,
-        default_value_t = 15,
+        default_value_t = 5,
         value_parser = clap::value_parser!(u64).range(1..),
         long_help = "Seconds between refreshes of the cluster state. Each refresh connects to every node over SSH."
     )]
@@ -59,7 +65,8 @@ pub struct UiArgs {
     pub open: bool,
 }
 
-pub trait UiDeps: RefreshDeps {}
+/// What `skate ui` needs: the refresh's SSH access, shareable with log streams' tasks.
+pub trait UiDeps: RefreshDeps + Clone + Send + Sync + 'static {}
 
 pub struct Ui<D: UiDeps> {
     pub deps: D,
@@ -77,7 +84,12 @@ impl<D: UiDeps> Ui<D> {
             tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, args.port)))
                 .await?;
         let port = listener.local_addr()?.port();
-        let app = AppState::new(new_token(), port, cluster.clone());
+        let mut app = AppState::new(new_token(), port, cluster.clone());
+        app.log_source = Arc::new(SshLogSource {
+            deps: self.deps.clone(),
+            config: Arc::new(Config::load(Some(args.config.skateconfig.clone()))?),
+            context: args.config.context.clone(),
+        });
         let url = format!("http://127.0.0.1:{port}/?token={}", app.token);
 
         println!("Serving the skate UI for cluster {cluster} at:\n\n    {url}\n");
@@ -223,6 +235,10 @@ pub(crate) struct AppState {
     pub snapshot: SharedSnapshot,
     /// Set on Ctrl-C, ending every event stream (design D4).
     shutdown: Arc<watch::Sender<bool>>,
+    /// Streams logs from the nodes (design D3).
+    log_source: Arc<dyn LogSource>,
+    /// Permits for concurrent log streams (design D3).
+    log_streams: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -233,12 +249,15 @@ impl AppState {
             ("page", PAGE_TEMPLATE),
             ("nodes", NODES_TEMPLATE),
             ("sections", SECTIONS_TEMPLATE),
+            ("detail", DETAIL_TEMPLATE),
         ] {
             hb.register_template_string(name, template)
                 .unwrap_or_else(|e| panic!("{name} template should parse: {e}"));
         }
         hb.register_partial("status", STATUS_TEMPLATE)
             .expect("status partial should parse");
+        hb.register_partial("section", SECTION_TEMPLATE)
+            .expect("section partial should parse");
         AppState {
             token: Arc::new(token),
             port,
@@ -246,6 +265,8 @@ impl AppState {
             templates: Arc::new(hb),
             snapshot: Default::default(),
             shutdown: Arc::new(watch::channel(false).0),
+            log_source: Arc::new(NoLogSource),
+            log_streams: Arc::new(Semaphore::new(MAX_LOG_STREAMS)),
         }
     }
 
@@ -289,7 +310,82 @@ impl AppState {
 
     /// The full page with `tab` showing, filtered to `filter`'s namespace.
     fn page(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
-        let namespace = filter.namespace().to_string();
+        let namespace = filter.namespace();
+        let fragment_url = format!(
+            "/fragments/{}{}",
+            tab.id(),
+            match namespace {
+                "" => String::new(),
+                ns => format!("?namespace={}", views::query_value(ns)),
+            }
+        );
+        let body = self.fragment(tab, filter)?;
+        self.layout(
+            tab,
+            namespace,
+            String::new(),
+            fragment_url,
+            body,
+            String::new(),
+        )
+    }
+
+    /// The refreshing part of `kind` `name`'s detail page (design D1).
+    fn detail_fragment(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<String, handlebars::RenderError> {
+        let snap = self.snapshot.get();
+        let detail = snap
+            .state
+            .as_deref()
+            .map(|s| views::detail(kind, s, namespace, name));
+        self.templates.render(
+            "detail",
+            &DetailView {
+                status: StatusView::from(&snap),
+                detail,
+            },
+        )
+    }
+
+    /// The detail page of `kind` `name` in `namespace`, under its kind's tab.
+    fn detail_page(
+        &self,
+        kind: Kind,
+        namespace: &str,
+        name: &str,
+    ) -> Result<String, handlebars::RenderError> {
+        let path = views::detail_path(kind, namespace, name);
+        let logs_url = match kind.has_logs() {
+            true => format!("/logs/{path}"),
+            false => String::new(),
+        };
+        self.layout(
+            kind.tab(),
+            namespace,
+            format!("{} {namespace}/{name}", kind.label()),
+            format!("/fragments/view/{path}"),
+            self.detail_fragment(kind, namespace, name)?,
+            logs_url,
+        )
+    }
+
+    /// A page: the header with `tab` current and `namespace` chosen, an optional
+    /// `heading`, and `body` in the container that re-fetches `fragment_url` after each
+    /// refresh.
+    fn layout(
+        &self,
+        tab: Tab,
+        namespace: &str,
+        heading: String,
+        fragment_url: String,
+        body: String,
+        logs_url: String,
+    ) -> Result<String, handlebars::RenderError> {
+        let namespace = namespace.to_string();
         let mut namespaces = self
             .snapshot
             .get()
@@ -322,15 +418,10 @@ impl AppState {
                         name: n,
                     })
                     .collect(),
-                fragment_url: format!(
-                    "/fragments/{}{}",
-                    tab.id(),
-                    match namespace.as_str() {
-                        "" => String::new(),
-                        ns => format!("?namespace={}", views::query_value(ns)),
-                    }
-                ),
-                body: self.fragment(tab, filter)?,
+                heading,
+                fragment_url,
+                body,
+                logs_url,
             },
         )
     }
@@ -373,9 +464,13 @@ struct PageView {
     tab: &'static str,
     tabs: Vec<TabLink>,
     namespaces: Vec<NamespaceOption>,
+    /// A detail page's object, as `namespace/name`; empty on a tab.
+    heading: String,
     fragment_url: String,
     /// The tab's rendered fragment, already escaped by its own template.
     body: String,
+    /// Where a detail page streams its object's logs from; empty without logs.
+    logs_url: String,
 }
 
 #[derive(Serialize)]
@@ -416,6 +511,15 @@ struct NodesView {
     #[serde(flatten)]
     status: StatusView,
     nodes: Vec<NodeRow>,
+}
+
+#[derive(Serialize)]
+struct DetailView {
+    #[serde(flatten)]
+    status: StatusView,
+    /// `None` before the first refresh.
+    #[serde(flatten)]
+    detail: Option<views::Detail>,
 }
 
 #[derive(Serialize)]
@@ -481,14 +585,187 @@ struct ListJson {
     items: serde_json::Value,
 }
 
+/// Log streams the server runs at once; each holds SSH sessions to every node.
+const MAX_LOG_STREAMS: usize = 8;
+
+/// Lines a log view starts with unless it asks for another number.
+const DEFAULT_LOG_TAIL: u32 = 100;
+
+/// Where `/logs` gets its streams (design D3): the nodes in `skate ui`, a script in tests.
+pub(crate) trait LogSource: Send + Sync {
+    /// Streams `request` from every node, sending output on `tx`, and returns each node's
+    /// result once all its streams end.
+    fn stream(
+        &self,
+        request: api::LogRequest,
+        tx: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>>;
+}
+
+/// No log source: every stream ends at once with an error.
+struct NoLogSource;
+
+impl LogSource for NoLogSource {
+    fn stream(
+        &self,
+        _: api::LogRequest,
+        _: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+        Box::pin(async { vec![(String::new(), Err("logs aren't available".to_string()))] })
+    }
+}
+
+/// Streams logs over the deploy path of the UI's cluster, as `skate logs -f` does.
+struct SshLogSource<D> {
+    deps: D,
+    config: Arc<Config>,
+    context: Option<String>,
+}
+
+impl<D: UiDeps> LogSource for SshLogSource<D> {
+    fn stream(
+        &self,
+        request: api::LogRequest,
+        tx: api::LogSender,
+    ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+        let (deps, config, context) =
+            (self.deps.clone(), self.config.clone(), self.context.clone());
+        Box::pin(async move {
+            let cluster = match config.active_cluster(context) {
+                Ok(c) => c,
+                Err(e) => return vec![(String::new(), Err(e.to_string()))],
+            };
+            let mgr: Box<dyn crate::deps::SshManager> = deps.get();
+            let (conns, errors) = mgr.cluster_connect(cluster).await;
+            let errors = errors.map(|e| e.to_string());
+            let Some(conns) = conns else {
+                let why = errors.unwrap_or_else(|| "no node connected".to_string());
+                return vec![(String::new(), Err(why))];
+            };
+            let mut results = api::logs(&conns, &request, tx).await;
+            if let Some(e) = errors {
+                results.push((String::new(), Err(e)));
+            }
+            results
+        })
+    }
+}
+
+/// Ends a log stream's task, and frees its permit, when its response is dropped: when
+/// the page closes or navigates away (design D3).
+struct LogStreamGuard {
+    task: tokio::task::AbortHandle,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for LogStreamGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LogParams {
+    tail: Option<u32>,
+}
+
+/// How a log stream ended: each node that failed and why.
+#[derive(Serialize)]
+struct LogEnd {
+    errors: Vec<LogError>,
+}
+
+#[derive(Serialize)]
+struct LogError {
+    node: String,
+    error: String,
+}
+
+/// Streams `kind` `name`'s logs as `log` events, then an `end` event if every node's
+/// stream ends (design D3).
+async fn logs(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+    Query(params): Query<LogParams>,
+) -> Response {
+    let Some(kind) = Kind::parse(&kind).filter(|k| k.has_logs()) else {
+        return (StatusCode::NOT_FOUND, "no logs for this kind").into_response();
+    };
+    let tail = match params.tail.unwrap_or(DEFAULT_LOG_TAIL) {
+        0 => -1,
+        n @ 1..=10_000 => n as i32,
+        _ => {
+            return (StatusCode::BAD_REQUEST, "tail must be 0 (all) to 10000").into_response();
+        }
+    };
+    let Ok(permit) = app.log_streams.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many log streams are open; close one and try again",
+        )
+            .into_response();
+    };
+    let request = api::LogRequest {
+        kind: kind.id().to_string(),
+        name,
+        namespace,
+        follow: true,
+        tail,
+    };
+    let (tx, rx) = unbounded_channel();
+    let task = tokio::spawn(app.log_source.stream(request, tx));
+    let guard = LogStreamGuard {
+        task: task.abort_handle(),
+        _permit: permit,
+    };
+    let state = (rx, Some(task), app.shutdown.subscribe(), guard);
+    let stream = futures::stream::unfold(
+        state,
+        |(mut rx, mut task, mut shutdown, guard)| async move {
+            if *shutdown.borrow() {
+                return None;
+            }
+            let event = tokio::select! {
+                chunk = rx.recv() => match chunk {
+                    Some(chunk) => Event::default().event("log").json_data(chunk).ok()?,
+                    // every node's stream ended: report how, once
+                    None => {
+                        let results = task.take()?.await.unwrap_or_default();
+                        let end = LogEnd {
+                            errors: results
+                                .into_iter()
+                                .filter_map(|(node, r)| Some(LogError { node, error: r.err()? }))
+                                .collect(),
+                        };
+                        Event::default().event("end").json_data(end).ok()?
+                    }
+                },
+                _ = shutdown.changed() => return None,
+            };
+            Some((Ok::<_, Infallible>(event), (rx, task, shutdown, guard)))
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 pub(crate) fn router(app: AppState) -> Router {
     Router::new()
         .route("/", get(page))
         .route("/fragments/{tab}", get(fragment))
+        .route("/view/{kind}/{namespace}/{name}", get(detail_page))
+        .route(
+            "/fragments/view/{kind}/{namespace}/{name}",
+            get(detail_fragment),
+        )
         .route("/api/{kind}", get(list_json))
         .route("/events", get(events))
+        .route("/logs/{kind}/{namespace}/{name}", get(logs))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/sse.min.js", get(sse_js))
+        .route("/static/ui.js", get(ui_js))
+        .route("/static/idiomorph-ext.min.js", get(morph_js))
         .route("/static/skate.css", get(skate_css))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
@@ -513,6 +790,26 @@ async fn fragment(
     match Tab::parse(&tab) {
         Some(tab) => html(app.fragment(tab, &params.filter())),
         None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
+    }
+}
+
+async fn detail_page(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+) -> Response {
+    match Kind::parse(&kind) {
+        Some(kind) => html(app.detail_page(kind, &namespace, &name)),
+        None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
+    }
+}
+
+async fn detail_fragment(
+    State(app): State<AppState>,
+    Path((kind, namespace, name)): Path<(String, String, String)>,
+) -> Response {
+    match Kind::parse(&kind) {
+        Some(kind) => html(app.detail_fragment(kind, &namespace, &name)),
+        None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
     }
 }
 
@@ -569,6 +866,20 @@ async fn sse_js() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
         SSE_JS,
+    )
+}
+
+async fn morph_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        MORPH_JS,
+    )
+}
+
+async fn ui_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        UI_JS,
     )
 }
 
@@ -870,6 +1181,8 @@ mod tests {
             "/fragments/nodes",
             "/fragments/workloads",
             "/events",
+            "/logs/pod/web/api-1",
+            "/view/deployment/web/api",
             "/static/skate.css",
         ] {
             let r = req(Method::GET, path).body(Body::empty()).unwrap();
@@ -967,8 +1280,12 @@ mod tests {
         assert!(body.contains("<title>skate · prod</title>"), "{body}");
         assert!(body.contains(r#"src="/static/htmx.min.js""#));
         assert!(body.contains(r#"src="/static/sse.min.js""#));
-        assert!(body.contains(r#"hx-boost="true" hx-ext="sse" sse-connect="/events""#));
-        assert!(body.contains(r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot""#));
+        assert!(body.contains(r#"src="/static/idiomorph-ext.min.js""#));
+        assert!(body.contains(r#"hx-boost="true" hx-ext="sse, morph" sse-connect="/events""#));
+        // refreshes morph the tab rather than replace it, so a link being clicked survives
+        assert!(body.contains(
+            r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
+        ));
         assert!(!body.contains("every 5s"), "no more polling");
         assert!(body.contains("n1&lt;script&gt;"), "{body}");
         assert!(!body.contains("n1<script>"));
@@ -1014,6 +1331,344 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
+        let body = get_ok(&app(), "/view/deployment/web/api").await;
+        assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+        assert!(
+            body.contains(
+                r#"<a href="/?tab&#x3D;workloads&amp;namespace&#x3D;web" class="active""#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"hx-get="/fragments/view/deployment/web/api" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
+            ),
+            "{body}"
+        );
+        for want in [
+            "<tr><th>READY</th><td>1/2</td></tr>",
+            "<h2>Pods</h2>",
+            r#"<a href="/view/pod/web/api-1">api-1</a>"#,
+            r#"<a href="/view/pod/web/api-2">api-2</a>"#,
+            "<h2>Manifest</h2>",
+            "kind: Deployment",
+            "name: api",
+        ] {
+            assert!(body.contains(want), "missing {want}: {body}");
+        }
+        // as applied: without what `skate apply` added
+        assert!(!body.contains("skate.io/"), "{body}");
+        // the same part refreshes on its own
+        let fragment = get_ok(&app(), "/fragments/view/deployment/web/api").await;
+        assert!(!fragment.contains("<html"));
+        assert!(fragment.contains("kind: Deployment"), "{fragment}");
+    }
+
+    #[tokio::test]
+    async fn pages_load_the_script_and_carry_the_offline_badge() {
+        let body = get_ok(&app(), "/").await;
+        assert!(
+            body.contains(r#"<script src="/static/ui.js" defer></script>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<span class="offline-badge" role="status">"#),
+            "{body}"
+        );
+        assert!(!body.contains("data-logs"), "no logs on a tab: {body}");
+    }
+
+    #[tokio::test]
+    async fn pod_and_workload_pages_have_a_log_view_outside_the_refreshing_part() {
+        for (path, logs) in [
+            ("/view/pod/web/api-1", "/logs/pod/web/api-1"),
+            ("/view/deployment/web/api", "/logs/deployment/web/api"),
+        ] {
+            let body = get_ok(&app(), path).await;
+            let view = body
+                .find(&format!(
+                    r#"<section class="logs" data-logs="{logs}" hidden>"#
+                ))
+                .unwrap_or_else(|| panic!("{path}: {body}"));
+            // after the container that snapshots replace, so a refresh never cuts a stream
+            let tab = body.find(r#"<div id="tab""#).unwrap();
+            let tab_end = tab + body[tab..].find("\n</div>\n").unwrap();
+            assert!(view > tab_end, "{path}: {body}");
+            for control in ["data-tail", "data-pause", "data-download", "data-output"] {
+                assert!(body.contains(control), "{path}: missing {control}");
+            }
+            // nothing streams until the user asks
+            assert!(
+                body.contains(r#"<button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
+                "{path}: {body}"
+            );
+            assert!(
+                body.contains(r#"<div id="log-panel" data-panel hidden>"#),
+                "{path}"
+            );
+        }
+        for path in ["/view/service/web/api", "/view/pvc/web/db-data"] {
+            assert!(!get_ok(&app(), path).await.contains("data-logs"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_kinds_have_detail_pages() {
+        for (path, want) in [
+            ("/view/service/web/api", "kind: Service"),
+            ("/view/ingress/web/api", "example.com"),
+            ("/view/configmap/web/app-config", "LOG_LEVEL: debug"),
+            ("/view/pvc/web/db-data", "No pods mount it."),
+            // no stored source for the fixture's pods, so no original manifest
+            (
+                "/view/pod/web/api-1",
+                "its original manifest is unavailable",
+            ),
+        ] {
+            let body = get_ok(&app(), path).await;
+            assert!(body.contains(want), "{path}: missing {want}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_object_says_so() {
+        let body = get_ok(&app(), "/view/deployment/web/gone").await;
+        assert!(
+            body.contains("Deployment web/gone doesn&#x27;t exist."),
+            "{body}"
+        );
+        assert!(!body.contains("<h2>Manifest</h2>"));
+    }
+
+    #[tokio::test]
+    async fn secrets_and_unknown_kinds_have_no_detail_page() {
+        for path in [
+            "/view/secret/web/db",
+            "/fragments/view/secret/web/db",
+            "/view/nope/web/x",
+        ] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            let (status, _, body) = send(&app(), r).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(
+                !body.contains("hunter2") && !body.contains("password"),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_names_link_to_detail_pages_except_secrets() {
+        let body = get_ok(&app(), "/fragments/workloads").await;
+        assert!(
+            body.contains(r#"<a href="/view/deployment/web/api">api</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a href="/view/pod/web/api-1">api-1</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/networking").await;
+        assert!(
+            body.contains(r#"<a href="/view/service/web/api">api</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a href="/view/ingress/web/api">api</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/storage").await;
+        assert!(
+            body.contains(r#"<a href="/view/pvc/web/db-data">db-data</a>"#),
+            "{body}"
+        );
+        let body = get_ok(&app(), "/fragments/config").await;
+        assert!(
+            body.contains(r#"<a href="/view/configmap/web/app-config">app-config</a>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains("<td>db</td>"),
+            "secret names aren't links: {body}"
+        );
+        assert!(!body.contains("/view/secret/"), "{body}");
+    }
+
+    /// Records each request and sends `chunks`, then returns `results`, or with `hold`
+    /// streams until it is aborted, which sets `dropped`.
+    #[derive(Clone, Default)]
+    struct ScriptedLogs {
+        chunks: Vec<api::LogChunk>,
+        results: Vec<(String, Result<(), String>)>,
+        hold: bool,
+        requests: Arc<std::sync::Mutex<Vec<api::LogRequest>>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LogSource for ScriptedLogs {
+        fn stream(
+            &self,
+            request: api::LogRequest,
+            tx: api::LogSender,
+        ) -> BoxFuture<'static, Vec<(String, Result<(), String>)>> {
+            let me = self.clone();
+            Box::pin(async move {
+                struct OnDrop(Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for OnDrop {
+                    fn drop(&mut self) {
+                        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _on_drop = OnDrop(me.dropped.clone());
+                me.requests.lock().unwrap().push(request);
+                for c in me.chunks {
+                    let _ = tx.send(c);
+                }
+                if me.hold {
+                    std::future::pending::<()>().await;
+                }
+                me.results
+            })
+        }
+    }
+
+    fn app_with_logs(logs: &ScriptedLogs) -> AppState {
+        let mut app = app();
+        app.log_source = Arc::new(logs.clone());
+        app
+    }
+
+    #[tokio::test]
+    async fn logs_stream_each_chunk_then_how_the_nodes_ended() {
+        let chunk = |node: &str, stream, text: &str| api::LogChunk {
+            node: node.into(),
+            stream,
+            text: text.into(),
+        };
+        let logs = ScriptedLogs {
+            chunks: vec![
+                chunk("n1", api::LogStream::Stdout, "a\n"),
+                chunk("n2", api::LogStream::Stderr, "warn\n"),
+            ],
+            results: vec![
+                ("n1".into(), Ok(())),
+                ("n2".into(), Err("no such pod".into())),
+            ],
+            ..Default::default()
+        };
+        let r = authed(Method::GET, "/logs/pod/web/api-1")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app_with_logs(&logs), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/event-stream");
+        let first = body
+            .find(
+                r#"event: log
+data: {"node":"n1","stream":"Stdout","text":"a\n"}"#,
+            )
+            .expect(&body);
+        let second = body
+            .find(
+                r#"event: log
+data: {"node":"n2","stream":"Stderr","text":"warn\n"}"#,
+            )
+            .expect(&body);
+        let end = body
+            .find(
+                r#"event: end
+data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
+            )
+            .expect(&body);
+        assert!(first < second && second < end, "{body}");
+        assert_eq!(
+            logs.requests.lock().unwrap().clone(),
+            vec![api::LogRequest {
+                kind: "pod".into(),
+                name: "api-1".into(),
+                namespace: "web".into(),
+                follow: true,
+                tail: 100,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_take_a_tail_and_only_kinds_with_logs() {
+        let logs = ScriptedLogs::default();
+        let app = app_with_logs(&logs);
+        for (path, want) in [
+            ("/logs/deployment/web/api?tail=0", Some(-1)),
+            ("/logs/cronjob/web/backup?tail=500", Some(500)),
+            ("/logs/daemonset/web/agent?tail=10000", Some(10_000)),
+        ] {
+            let _ = get_ok(&app, path).await;
+            assert_eq!(
+                logs.requests.lock().unwrap().last().map(|r| r.tail),
+                want,
+                "{path}"
+            );
+        }
+        for (path, status) in [
+            ("/logs/pod/web/api-1?tail=10001", StatusCode::BAD_REQUEST),
+            ("/logs/pod/web/api-1?tail=lots", StatusCode::BAD_REQUEST),
+            ("/logs/service/web/api", StatusCode::NOT_FOUND),
+            ("/logs/secret/web/db", StatusCode::NOT_FOUND),
+            ("/logs/configmap/web/app-config", StatusCode::NOT_FOUND),
+        ] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            assert_eq!(send(&app, r).await.0, status, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn log_streams_are_limited_and_end_when_dropped() {
+        let logs = ScriptedLogs {
+            hold: true,
+            ..Default::default()
+        };
+        let app = app_with_logs(&logs);
+        let open = |app: &AppState| {
+            let r = authed(Method::GET, "/logs/pod/web/api-1")
+                .body(Body::empty())
+                .unwrap();
+            router(app.clone()).oneshot(r)
+        };
+        let mut streams = vec![];
+        for _ in 0..MAX_LOG_STREAMS {
+            let res = open(&app).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            streams.push(res);
+        }
+        let res = open(&app).await.unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // let every stream's task start
+        for _ in 0..100 {
+            if logs.requests.lock().unwrap().len() == MAX_LOG_STREAMS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(logs.requests.lock().unwrap().len(), MAX_LOG_STREAMS);
+
+        // leaving a page drops its stream: the task ends and its permit frees
+        assert!(!logs.dropped.load(std::sync::atomic::Ordering::SeqCst));
+        drop(streams.pop());
+        let mut ended = false;
+        for _ in 0..100 {
+            if logs.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ended, "the stream's task wasn't aborted");
+        assert_eq!(open(&app).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn unknown_tabs_and_kinds_are_404() {
         for path in ["/?tab=nope", "/fragments/nope", "/api/nope"] {
             let r = authed(Method::GET, path).body(Body::empty()).unwrap();
@@ -1028,10 +1683,10 @@ mod tests {
         for want in [
             "<h2>Deployments</h2>",
             "<th>READY</th>",
-            "<td>api</td><td>1/2</td>",
+            r#"<a href="/view/deployment/web/api">api</a></td><td>1/2</td>"#,
             "<h2>Pods</h2>",
             "<th>NODE</th>",
-            "<td>api-1</td>",
+            r#"<a href="/view/pod/web/api-1">api-1</a></td>"#,
             "<td>Exited</td>",
             "<td>n1&lt;script&gt;</td>",
             "No DaemonSets.",
@@ -1043,7 +1698,7 @@ mod tests {
         // skate's own pods only with the skate namespace chosen
         assert!(!body.contains("coredns"), "{body}");
         let body = get_ok(&app(), "/fragments/workloads?namespace=skate").await;
-        assert!(body.contains("<td>coredns</td>"), "{body}");
+        assert!(body.contains(r#">coredns</a></td>"#), "{body}");
         assert!(!body.contains("api-1"), "{body}");
     }
 
@@ -1054,11 +1709,11 @@ mod tests {
         assert!(body.contains("<td>example.com</td>"), "{body}");
         let body = get_ok(&app(), "/fragments/storage").await;
         assert!(
-            body.contains("<td>db-data</td><td>skate-local</td>"),
+            body.contains(r#">db-data</a></td><td>skate-local</td>"#),
             "{body}"
         );
         let body = get_ok(&app(), "/fragments/config").await;
-        assert!(body.contains("<td>app-config</td>"), "{body}");
+        assert!(body.contains(r#">app-config</a></td>"#), "{body}");
         assert!(body.contains("<th>KEYS</th>"), "{body}");
         assert!(body.contains("<td>password</td>"), "{body}");
         assert!(!body.contains("hunter2"), "no secret values: {body}");
@@ -1207,6 +1862,23 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
         assert!(body.contains("sse-connect"), "the SSE extension");
+        let r = authed(Method::GET, "/static/ui.js")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(body.contains("class LogView"), "the compiled TypeScript");
+        let r = authed(Method::GET, "/static/idiomorph-ext.min.js")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert!(
+            body.contains(r#"defineExtension("morph""#),
+            "the morph extension"
+        );
     }
 
     mod poll {
@@ -1400,10 +2072,7 @@ mod tests {
         assert_eq!(c.ui.refresh_interval, 5);
         assert!(c.ui.open);
         let c = Cli::try_parse_from(["ui"]).unwrap();
-        assert_eq!(
-            (c.ui.port, c.ui.refresh_interval, c.ui.open),
-            (0, 15, false)
-        );
+        assert_eq!((c.ui.port, c.ui.refresh_interval, c.ui.open), (0, 5, false));
         assert!(Cli::try_parse_from(["ui", "--refresh-interval", "0"]).is_err());
     }
 }

@@ -1,0 +1,13 @@
+{{> status}}
+{{#if taken_at}}
+{{#if missing}}<p class="warn">{{missing}}</p>{{else}}
+<table class="fields">
+{{#each fields}}<tr><th>{{name}}</th><td>{{value}}</td></tr>
+{{/each}}</table>
+{{#if pods}}{{#with pods}}{{> section}}{{/with}}{{/if}}
+<section>
+<h2>Manifest</h2>
+{{#if manifest}}<pre class="manifest">{{manifest}}</pre>{{else}}<p class="empty">{{manifest_error}}</p>{{/if}}
+</section>
+{{/if}}
+{{/if}}

@@ -111,7 +111,7 @@ mod tests {
             "{raw}"
         );
         // with --neat, as the user applied it
-        let yaml = serde_yaml::to_string(&crate::get::lister::export_manifest(
+        let yaml = serde_yaml::to_string(&crate::api::manifest::export_manifest(
             &serde_yaml::to_value(&rows[0]).unwrap(),
         ))
         .unwrap();

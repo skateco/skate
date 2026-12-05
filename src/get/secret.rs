@@ -84,7 +84,7 @@ mod tests {
         // without --neat: the stored record, named `sample.default`
         assert!(output.contains("name: sample.default"), "{output}");
         // with --neat: as applied, still redacted
-        let neat = serde_yaml::to_string(&crate::get::lister::export_manifest(
+        let neat = serde_yaml::to_string(&crate::api::manifest::export_manifest(
             &serde_yaml::to_value(&list_item).unwrap(),
         ))
         .unwrap();

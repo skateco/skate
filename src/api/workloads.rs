@@ -194,6 +194,31 @@ pub(crate) struct PodSummary {
 
 /// The pods in `state` that `filter` selects, matched by podman id or skate name.
 pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
+    pods_where(state, |p| filter.matches(&p.namespace(), &p.id, &p.name()))
+}
+
+/// The pods behind workload `name` in `namespace`: those whose skate label for `kind`
+/// (`deployment`, `daemonset` or `cronjob`) names it. Empty for any other kind.
+pub(crate) fn workload_pods(
+    state: &ClusterState,
+    kind: &str,
+    namespace: &str,
+    name: &str,
+) -> Vec<PodSummary> {
+    let label = match kind {
+        "deployment" => SkateLabels::Deployment,
+        "daemonset" => SkateLabels::Daemonset,
+        "cronjob" => SkateLabels::Cronjob,
+        _ => return vec![],
+    }
+    .to_string();
+    pods_where(state, |p| {
+        p.namespace() == namespace && p.labels.get(&label).map(String::as_str) == Some(name)
+    })
+}
+
+/// Every pod in `state` that `keep` accepts, with the node it runs on.
+fn pods_where(state: &ClusterState, keep: impl Fn(&PodmanPodInfo) -> bool) -> Vec<PodSummary> {
     state
         .nodes
         .iter()
@@ -202,7 +227,7 @@ pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
             Some(pods.iter().map(move |p| (n.node_name.as_str(), p)))
         })
         .flatten()
-        .filter(|(_, p)| filter.matches(&p.namespace(), &p.id, &p.name()))
+        .filter(|(_, p)| keep(p))
         .map(|(node, p)| {
             let containers = p.containers.as_deref().unwrap_or_default();
             let live = super::pod_source::live_pod(state, p);
@@ -317,6 +342,51 @@ mod tests {
         assert_eq!(
             (d[0].desired, d[0].pods.total, d[0].pods.running),
             (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn workload_pods_match_by_kind_label_name_and_namespace() {
+        let mut state = state();
+        let si = state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        let pods = si.pods.as_mut().unwrap();
+        pods.push(pod(
+            "backup-1",
+            &[(SkateLabels::Cronjob, "backup")],
+            PodmanPodStatus::Exited,
+        ));
+        // same Deployment name in another namespace
+        let mut other = pod(
+            "api-9",
+            &[(SkateLabels::Deployment, "api")],
+            PodmanPodStatus::Running,
+        );
+        other
+            .labels
+            .insert(SkateLabels::Namespace.to_string(), "team".to_string());
+        pods.push(other);
+        let names = |kind: &str, name: &str| {
+            let mut n: Vec<String> = workload_pods(&state, kind, "web", name)
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names("deployment", "api"), vec!["api-1", "api-2"]);
+        assert_eq!(names("daemonset", "agent"), vec!["agent-1"]);
+        assert_eq!(names("cronjob", "backup"), vec!["backup-1"]);
+        assert!(names("deployment", "agent").is_empty());
+        assert!(names("service", "api").is_empty());
+        assert_eq!(
+            workload_pods(&state, "deployment", "team", "api")[0].name,
+            "api-9"
         );
     }
 }

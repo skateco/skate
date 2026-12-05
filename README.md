@@ -409,7 +409,7 @@ skate ui --open     # also opens it in your browser
 
 The UI is served on `127.0.0.1` only, on a free port unless you pass `--port`. The printed
 link carries a token that changes on every run; anyone with the link can see the cluster,
-so don't share it. The UI refreshes the cluster every 15 seconds (`--refresh-interval`),
+so don't share it. The UI refreshes the cluster every 5 seconds (`--refresh-interval`),
 and each refresh connects to every node over SSH, as `skate get` does.
 
 The UI has a tab each for nodes, workloads (Deployments, DaemonSets, CronJobs and pods),
@@ -418,6 +418,14 @@ name and key, never their values), with the same columns as `skate get`. A names
 filter applies to every tab; like `skate get`, it hides skate's own `skate` namespace
 unless you choose it. The tab and namespace are in the address, so a view can be reloaded
 or bookmarked. Open pages update after each refresh without reloading.
+
+Each name in a list opens its detail page: its row, its manifest as applied (as
+`skate get -o yaml --neat` prints it), and for a workload or PVC the pods behind it and the
+node each runs on. Secrets have no detail page. Pods, Deployments, DaemonSets and CronJobs
+also show their logs live, like `skate logs -f`, with the node each line came from: pause
+to read, start from more history, or download what's arrived. Leaving the page ends the
+stream on the nodes; up to 8 streams can be open at once. The header shows when a page
+has lost its connection to `skate ui`.
 
 Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
 `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with

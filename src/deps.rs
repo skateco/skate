@@ -25,6 +25,7 @@ pub trait WithRef<'a, T: ?Sized> {
     fn get_ref(&'a self) -> &'a Box<T>;
 }
 
+#[derive(Clone)]
 pub struct SkateDeps {}
 
 // impl<'a> WithRef<'a, dyn Store> for Deps {
@@ -40,7 +41,7 @@ impl With<dyn ShellExec> for SkateDeps {
 }
 
 #[async_trait]
-pub trait SshManager: Sync {
+pub trait SshManager: Send + Sync {
     async fn node_connect(
         &self,
         cluster: &Cluster,

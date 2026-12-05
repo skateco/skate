@@ -5,6 +5,7 @@ mod config;
 mod describe;
 mod filter;
 mod logs;
+pub(crate) mod manifest;
 mod network;
 mod nodes;
 pub(crate) mod pod_source;
@@ -20,7 +21,7 @@ pub(crate) use nodes::{NodeSummary, node_summaries};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use workloads::{
     CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
-    deployments, pods,
+    deployments, pods, workload_pods,
 };
 
 use crate::config::Config;
