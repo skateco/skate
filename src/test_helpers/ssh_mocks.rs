@@ -162,6 +162,10 @@ mod mock_transport {
         reject_remove: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
+        /// `logs` fails with this error.
+        logs_error: Option<String>,
+        /// `logs` sends these chunks before it returns.
+        log_output: Vec<(crate::api::LogStream, String)>,
         endpoint: Option<crate::node_client::DeployEndpoint>,
         /// `volume_send` asks the answerer to sign this, then reports this many bytes,
         /// or fails with this error.
@@ -193,6 +197,18 @@ mod mock_transport {
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
             self.admin_transport = Some(t);
+            self
+        }
+
+        /// Sends `chunks` from `logs`.
+        pub fn with_log_output(mut self, chunks: &[(crate::api::LogStream, &str)]) -> Self {
+            self.log_output = chunks.iter().map(|(s, t)| (*s, t.to_string())).collect();
+            self
+        }
+
+        /// Fails `logs` with `error`.
+        pub fn failing_logs(mut self, error: &str) -> Self {
+            self.logs_error = Some(error.to_string());
             self
         }
 
@@ -258,17 +274,28 @@ mod mock_transport {
         }
         async fn logs(
             &self,
-            kind: &str,
-            name: &str,
-            namespace: &str,
-            follow: bool,
-            tail: i32,
+            request: &crate::api::LogRequest,
+            tx: crate::api::LogSender,
         ) -> Result<(), Box<dyn Error>> {
+            let r = request;
             self.record(
                 "logs",
-                &format!("{} {} {} {} {}", kind, name, namespace, follow, tail),
+                &format!(
+                    "{} {} {} {} {}",
+                    r.kind, r.name, r.namespace, r.follow, r.tail
+                ),
             );
-            Ok(())
+            for (stream, text) in &self.log_output {
+                let _ = tx.send(crate::api::LogChunk {
+                    node: self.name.clone(),
+                    stream: *stream,
+                    text: text.clone(),
+                });
+            }
+            match &self.logs_error {
+                Some(e) => Err(anyhow::anyhow!("{e}").into()),
+                None => Ok(()),
+            }
         }
         async fn get_node_system_info(
             &self,

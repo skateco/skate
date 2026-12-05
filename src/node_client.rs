@@ -88,13 +88,11 @@ pub trait NodeClient: Send + Sync {
         name: &str,
         wait: bool,
     ) -> Result<(), Box<dyn Error>>;
+    /// Streams the logs `request` names, sending output on `tx` as it arrives.
     async fn logs(
         &self,
-        kind: &str,
-        name: &str,
-        namespace: &str,
-        follow: bool,
-        tail: i32,
+        request: &crate::api::LogRequest,
+        tx: crate::api::LogSender,
     ) -> Result<(), Box<dyn Error>>;
     async fn execute_stdout(
         &self,
@@ -414,28 +412,37 @@ pub(crate) async fn gateway_create_job(
         .map_err(|e| anyhow!("{}", e))?;
     Ok(())
 }
+/// Runs the gateway's `Logs` request for `request`, sending its output on `tx` as chunks
+/// from `node`.
 pub(crate) async fn gateway_logs(
     t: &dyn ExecTransport,
     id: &str,
-    kind: &str,
-    name: &str,
-    namespace: &str,
-    follow: bool,
-    tail: i32,
+    node: &str,
+    request: &crate::api::LogRequest,
+    tx: crate::api::LogSender,
 ) -> Result<(), Box<dyn Error>> {
-    let mut callback = |out| match out {
-        crate::gateway_session::GatewayOutput::Stdout(s) => print!("{}", s),
-        crate::gateway_session::GatewayOutput::Stderr(s) => eprint!("{}", s),
-        crate::gateway_session::GatewayOutput::Event(_) => {}
+    use crate::api::{LogChunk, LogStream};
+    let mut callback = |out| {
+        let (stream, text) = match out {
+            crate::gateway_session::GatewayOutput::Stdout(s) => (LogStream::Stdout, s),
+            crate::gateway_session::GatewayOutput::Stderr(s) => (LogStream::Stderr, s),
+            crate::gateway_session::GatewayOutput::Event(_) => return,
+        };
+        // a closed receiver means nobody is reading any more; the stream ends with the request
+        let _ = tx.send(LogChunk {
+            node: node.to_string(),
+            stream,
+            text,
+        });
     };
     GatewaySession::new(t, id)
         .run(
             Request::Logs {
-                kind: kind.into(),
-                name: name.into(),
-                namespace: namespace.into(),
-                follow,
-                tail: (tail > 0).then_some(tail as u32),
+                kind: request.kind.clone(),
+                name: request.name.clone(),
+                namespace: request.namespace.clone(),
+                follow: request.follow,
+                tail: (request.tail > 0).then_some(request.tail as u32),
             },
             &mut callback,
         )
@@ -870,13 +877,10 @@ impl NodeClient for RealSsh {
     }
     async fn logs(
         &self,
-        kind: &str,
-        name: &str,
-        namespace: &str,
-        follow: bool,
-        tail: i32,
+        request: &crate::api::LogRequest,
+        tx: crate::api::LogSender,
     ) -> Result<(), Box<dyn Error>> {
-        gateway_logs(self, &self.user, kind, name, namespace, follow, tail).await
+        gateway_logs(self, &self.user, &self.node_name, request, tx).await
     }
 
     async fn execute_to_sender(
@@ -1308,9 +1312,28 @@ mod tests {
                 },
                 ok(),
             ]);
-            gateway_logs(&t, "deploy", kind, name, "ns", true, 5)
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let request = crate::api::LogRequest {
+                kind: kind.into(),
+                name: name.into(),
+                namespace: "ns".into(),
+                follow: true,
+                tail: 5,
+            };
+            gateway_logs(&t, "deploy", "n1", &request, tx)
                 .await
                 .unwrap();
+            let mut chunks = vec![];
+            while let Some(c) = rx.recv().await {
+                chunks.push((c.node, c.stream, c.text));
+            }
+            assert_eq!(
+                chunks,
+                vec![
+                    ("n1".into(), crate::api::LogStream::Stdout, "line\n".into()),
+                    ("n1".into(), crate::api::LogStream::Stderr, "warn\n".into()),
+                ]
+            );
             assert_eq!(
                 sent_request(&t),
                 Request::Logs {

@@ -1,7 +1,7 @@
 use crate::api::PodSummary;
+use crate::api::pod_source::neat_pod;
 use crate::get::GetObjectArgs;
 use crate::get::lister::NameFilters;
-use crate::get::pod_source::neat_pod;
 use crate::skatelet::system::podman::PodmanPodInfo;
 use crate::state::state::ClusterState;
 use crate::util::{SkateLabels, age};
