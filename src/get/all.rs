@@ -3,12 +3,13 @@
 //! applied again.
 
 use crate::admin_session::AdminSession;
+use crate::api;
 use crate::config::Config;
 use crate::errors::SkateError;
 use crate::get::configmap::ConfigMapListItem;
 use crate::get::cronjob::CronListItem;
-use crate::get::daemonset::DaemonsetLister;
-use crate::get::deployment::DeploymentLister;
+use crate::get::daemonset::DaemonsetListItem;
+use crate::get::deployment::DeploymentListItem;
 use crate::get::ingress::IngressListItem;
 use crate::get::lister::{Lister, NameFilters, ResourceLister, export_manifest};
 use crate::get::pvc::PvcListItem;
@@ -149,13 +150,22 @@ fn apply_rank(t: &ResourceType) -> u8 {
 /// Every non-empty kind in `state` that `args` selects, in apply order. Implicit PVCs are
 /// left out: applying the workload that uses one recreates it. StorageClasses and
 /// ClusterIssuers, recorded under `skate`, are included unless another namespace is given.
+/// The rows `list` gives for `filter`, each built from an `api` summary.
+fn rows<S, T: From<S>>(
+    list: fn(&ClusterState, &api::Filter) -> Vec<S>,
+    state: &ClusterState,
+    filter: &api::Filter,
+) -> Vec<T> {
+    list(state, filter).into_iter().map(T::from).collect()
+}
+
 pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Vec<Section> {
     let args = &GetObjectArgs {
         id: None,
         ..args.clone()
     };
-    let pvcs = ResourceLister::<PvcListItem>::new()
-        .list(ResourceType::PersistentVolumeClaim, args, state)
+    let filter = api::Filter::from(args);
+    let pvcs = rows::<_, PvcListItem>(api::pvcs, state, &filter)
         .into_iter()
         .filter(|p| !p.implicit)
         .collect();
@@ -163,43 +173,43 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
         Section::new(
             "deployments",
             ResourceType::Deployment,
-            DeploymentLister {}.list(ResourceType::Deployment, args, state),
+            rows::<_, DeploymentListItem>(api::deployments, state, &filter),
             args.neat,
         ),
         Section::new(
             "daemonsets",
             ResourceType::DaemonSet,
-            DaemonsetLister {}.list(ResourceType::DaemonSet, args, state),
+            rows::<_, DaemonsetListItem>(api::daemonsets, state, &filter),
             args.neat,
         ),
         Section::new(
             "cronjobs",
             ResourceType::CronJob,
-            ResourceLister::<CronListItem>::new().list(ResourceType::CronJob, args, state),
+            rows::<_, CronListItem>(api::cronjobs, state, &filter),
             args.neat,
         ),
         Section::new(
             "services",
             ResourceType::Service,
-            ResourceLister::<ServiceListItem>::new().list(ResourceType::Service, args, state),
+            rows::<_, ServiceListItem>(api::services, state, &filter),
             args.neat,
         ),
         Section::new(
             "ingresses",
             ResourceType::Ingress,
-            ResourceLister::<IngressListItem>::new().list(ResourceType::Ingress, args, state),
+            rows::<_, IngressListItem>(api::ingresses, state, &filter),
             args.neat,
         ),
         Section::new(
             "secrets",
             ResourceType::Secret,
-            ResourceLister::<SecretListItem>::new().list(ResourceType::Secret, args, state),
+            rows::<_, SecretListItem>(api::secrets, state, &filter),
             args.neat,
         ),
         Section::new(
             "configmaps",
             ResourceType::ConfigMap,
-            ResourceLister::<ConfigMapListItem>::new().list(ResourceType::ConfigMap, args, state),
+            rows::<_, ConfigMapListItem>(api::configmaps, state, &filter),
             args.neat,
         ),
         Section::new(
