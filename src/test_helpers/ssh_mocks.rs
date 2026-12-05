@@ -164,6 +164,11 @@ mod mock_transport {
         system_info_error: Option<String>,
         /// `logs` fails with this error.
         logs_error: Option<String>,
+        /// `get_node_system_info` reports this, renamed to the node, instead of an empty
+        /// host.
+        host_info: Option<HostInfo>,
+        /// `remove_resource` fails with this error.
+        remove_error: Option<String>,
         /// `logs` sends these chunks before it returns.
         log_output: Vec<(crate::api::LogStream, String)>,
         endpoint: Option<crate::node_client::DeployEndpoint>,
@@ -215,6 +220,18 @@ mod mock_transport {
         /// Fails `get_node_system_info` with `error`.
         pub fn failing_system_info(mut self, error: &str) -> Self {
             self.system_info_error = Some(error.to_string());
+            self
+        }
+
+        /// Reports `host_info`, renamed to this node, from `get_node_system_info`.
+        pub fn with_host_info(mut self, host_info: HostInfo) -> Self {
+            self.host_info = Some(host_info);
+            self
+        }
+
+        /// Fails `remove_resource` with `error`.
+        pub fn failing_remove(mut self, error: &str) -> Self {
+            self.remove_error = Some(error.to_string());
             self
         }
 
@@ -309,9 +326,15 @@ mod mock_transport {
             if let Some(e) = &self.system_info_error {
                 return Err(anyhow::anyhow!("{e}").into());
             }
-            Ok(HostInfo {
-                node_name: self.name.clone(),
-                ..Default::default()
+            Ok(match &self.host_info {
+                Some(h) => HostInfo {
+                    node_name: self.name.clone(),
+                    ..h.clone()
+                },
+                None => HostInfo {
+                    node_name: self.name.clone(),
+                    ..Default::default()
+                },
             })
         }
         async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
@@ -365,7 +388,10 @@ mod mock_transport {
                 "remove_resource",
                 &format!("{} {} {}", resource_type, name, namespace),
             );
-            Ok(Default::default())
+            match &self.remove_error {
+                Some(e) => Err(anyhow::anyhow!("{e}").into()),
+                None => Ok((format!("removed {name}\n"), String::new())),
+            }
         }
         async fn remove_resource_by_manifest(
             &self,

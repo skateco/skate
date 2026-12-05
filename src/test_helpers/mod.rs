@@ -1,4 +1,6 @@
 #[cfg(test)]
+pub mod cli_cluster;
+#[cfg(test)]
 pub mod deps;
 #[cfg(test)]
 pub mod exec;
