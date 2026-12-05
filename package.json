@@ -4,6 +4,7 @@
   "description": "Frontend dependencies for `skate ui`. build.rs copies them into src/ui/static/, which is generated and gitignored.",
   "license": "Apache-2.0",
   "dependencies": {
+    "htmx-ext-sse": "2.2.4",
     "htmx.org": "2.0.11"
   }
 }

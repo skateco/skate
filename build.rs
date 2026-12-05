@@ -11,6 +11,8 @@ fn main() {
 const UI_ASSETS: &[(&str, &str)] = &[
     ("node_modules/htmx.org/dist/htmx.min.js", "htmx.min.js"),
     ("node_modules/htmx.org/LICENSE", "htmx.LICENSE"),
+    ("node_modules/htmx-ext-sse/dist/sse.min.js", "sse.min.js"),
+    ("node_modules/htmx-ext-sse/LICENSE", "sse.LICENSE"),
 ];
 
 /// Copies the UI's npm dependencies into `src/ui/static/`, which is gitignored, running

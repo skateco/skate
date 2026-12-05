@@ -1,0 +1,16 @@
+{{> status}}
+{{#if taken_at}}
+{{#each sections}}
+<section>
+<h2>{{title}}</h2>
+{{#if rows}}
+<table>
+<thead><tr>{{#each headers}}<th>{{this}}</th>{{/each}}</tr></thead>
+<tbody>
+{{#each rows}}<tr>{{#each this}}<td>{{this}}</td>{{/each}}</tr>
+{{/each}}</tbody>
+</table>
+{{else}}<p class="empty">{{empty}}</p>{{/if}}
+</section>
+{{/each}}
+{{/if}}

@@ -1,6 +1,4 @@
-<p class="meta">{{#if taken_at}}Updated {{taken_at}}{{else}}{{#if error}}No refresh has succeeded yet.{{else}}Waiting for the first refresh of the cluster…{{/if}}{{/if}}</p>
-{{#if error}}<p class="error">The last refresh failed: {{error}}</p>{{/if}}
-{{#if connect_errors}}<p class="warn">Some nodes didn't connect: {{connect_errors}}</p>{{/if}}
+{{> status}}
 {{#if nodes}}
 <table>
 <thead><tr><th>Node</th><th>Status</th><th class="num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th></tr></thead>
