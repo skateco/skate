@@ -6,14 +6,16 @@ The UI has no single place to see whether a cluster is healthy. Headlamp opens o
 
 ## What Changes
 
-- **Overview at `/`.** `/` becomes an overview page, listed first in the sidebar's Cluster group. Until now `/` redirected to Nodes (`web-ui-layout`).
-- **Usage gauges.** Gauges for CPU, memory and root disk, summed across the reachable nodes from each node's system info.
+- **Overview at `/`.** `/` becomes an overview page, listed first in the sidebar's Cluster group. Until now `/` redirected to Nodes (`web-ui-layout`). `/?tab=` URLs still redirect to their kind page.
+- **Usage gauges.** Gauges for CPU, memory and root disk, summed across the nodes that reported their system info on the latest refresh.
 - **Counts.**
-  - Nodes: ready out of total, plus how many are cordoned or unreachable.
+  - Nodes: healthy out of total, plus how many are cordoned or unhealthy.
   - Pods: by status.
   - Workloads: Deployments, DaemonSets and CronJobs.
-- **"Needs attention" list.** It stands in for events, which skate doesn't have. It lists nodes that are unhealthy or unreachable, the latest refresh error, and pods that have failed or exited. Each item links to its detail page.
+- **"Needs attention" list.** It stands in for events, which skate doesn't have. It lists unhealthy nodes, the latest refresh error and nodes that didn't connect, and pods that have failed, are degraded, or have stopped outside a CronJob. Each item links to its page.
+- **Namespace.** Pod and workload counts, and the pods in the list, follow the namespace filter. Nodes and usage are cluster-wide.
 - **Updates.** The overview updates live from the same snapshot events as the other pages.
+- **JSON.** The overview's figures are served at `/api/overview`, like the kind pages.
 - **Out of scope:**
   - Usage history and sparklines, because the UI keeps only the latest snapshot.
   - Kubernetes-style events.
@@ -27,12 +29,12 @@ None.
 
 ### Modified Capabilities
 
-- `web-ui`: adds the overview page and changes what `/` shows.
+- `web-ui`: adds the overview page and its JSON, changes what `/` shows, and adds Overview to the sidebar.
 
 ## Impact
 
-- **`src/ui.rs` and `src/ui/views.rs`:** an overview view model built from `ClusterState`, the `/` route, and a fragment for the overview.
-- **Templates:** a new overview template.
-- **SCSS:** new `components/_gauge.scss` and `_card.scss` partials.
-- **JSON:** an `/api/overview` JSON endpoint, to match the other pages.
-- **Depends on `web-ui-layout`.**
+- **`src/api/`:** a new `overview` module that computes the figures from `ClusterState`.
+- **`src/ui.rs` and `src/ui/views.rs`:** an `Overview` list page at `/`, its fragment, and `/api/overview`.
+- **Templates:** a new `overview.hbs`.
+- **SCSS:** new `components/_gauge.scss` and `components/_stat.scss` partials.
+- **Depends on `web-ui-layout`**, which has merged.
