@@ -16,6 +16,7 @@ use crate::node_shell::{NodeShell, NodeShellArgs, NodeShellDeps};
 use crate::refresh::{Refresh, RefreshArgs, RefreshDeps};
 use crate::rollout::{Rollout, RolloutArgs, RolloutDeps};
 use crate::skate::Distribution::{Debian, Fedora, FedoraCoreOs, Raspbian, Ubuntu, Unknown};
+use crate::top::{Top, TopArgs, TopDeps};
 use crate::ui::{Ui, UiArgs, UiDeps};
 use crate::upgrade::{Upgrade, UpgradeArgs, UpgradeDeps};
 use crate::util;
@@ -63,6 +64,8 @@ enum Commands {
     Get(GetArgs),
     #[command(long_about = "View a resource")]
     Describe(DescribeArgs),
+    #[command(long_about = "What pods and nodes use: CPU and memory")]
+    Top(TopArgs),
     #[command(long_about = "View resource logs")]
     Logs(LogArgs),
     #[command(long_about = "Configuration actions")]
@@ -109,6 +112,8 @@ impl DescribeDeps for SkateDeps {}
 impl LogsDeps for SkateDeps {}
 impl RolloutDeps for SkateDeps {}
 
+impl TopDeps for SkateDeps {}
+
 impl UpgradeDeps for SkateDeps {}
 
 impl NodeShellDeps for SkateDeps {}
@@ -126,6 +131,7 @@ pub trait AllDeps:
     + DescribeDeps
     + LogsDeps
     + RolloutDeps
+    + TopDeps
     + UpgradeDeps
     + NodeShellDeps
     + UiDeps
@@ -166,6 +172,10 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
         Commands::Describe(args) => {
             let describe = Describe { deps };
             describe.describe(args).await
+        }
+        Commands::Top(args) => {
+            let top = Top { deps };
+            top.top(args).await
         }
         Commands::Logs(args) => {
             let logs = Logs { deps };
@@ -330,6 +340,7 @@ mod tests {
     impl DescribeDeps for TestDeps {}
     impl LogsDeps for TestDeps {}
     impl RolloutDeps for TestDeps {}
+    impl crate::top::TopDeps for TestDeps {}
     impl UpgradeDeps for TestDeps {}
     impl NodeShellDeps for TestDeps {}
     impl crate::ui::UiDeps for TestDeps {}
@@ -403,6 +414,7 @@ mod tests {
         impl DescribeDeps for Recording {}
         impl LogsDeps for Recording {}
         impl RolloutDeps for Recording {}
+        impl crate::top::TopDeps for Recording {}
         impl UpgradeDeps for Recording {}
         impl NodeShellDeps for Recording {}
         impl crate::ui::UiDeps for Recording {}
@@ -448,8 +460,13 @@ mod tests {
             client
                 .calls()
                 .into_iter()
-                .filter(|(op, _)| op == "get_node_system_info")
-                .map(|(_, arg)| arg)
+                .filter_map(|(op, arg)| match op.as_str() {
+                    "get_node_system_info" => Some(arg),
+                    // only `skate ui`'s refresh and `skate top pods` may ask for details
+                    // (openspec change `pod-usage`, design D3)
+                    "get_node_details" => Some("details".to_string()),
+                    _ => None,
+                })
                 .collect()
         }
 
@@ -540,6 +557,21 @@ mod tests {
                 let got = scopes_of(argv, manifest).await;
                 assert_eq!(got, vec![want], "skate {argv:?}");
             }
+            // `top pods` asks for pods and each node's details; `top nodes` only for the
+            // host figures it already has
+            let mut got = scopes_of(&["top", "pods", "-A"], "").await;
+            got.sort();
+            assert_eq!(
+                got,
+                vec![
+                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                    "details".to_string()
+                ]
+            );
+            assert_eq!(
+                scopes_of(&["top", "nodes"], "").await,
+                vec![scope("Some([])", true, true)]
+            );
         }
     }
 

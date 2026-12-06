@@ -197,6 +197,8 @@ pub(crate) struct Section {
     pub headers: Vec<String>,
     pub rows: Vec<Row>,
     pub empty: String,
+    /// A line under the table, such as a workload's total usage; empty for none.
+    pub note: String,
     /// Whether it's a list page's table, which can be searched and sorted (openspec change
     /// `web-ui-detail-cards`, design D4).
     pub list: bool,
@@ -351,24 +353,22 @@ pub(crate) fn detail_path(kind: Kind, namespace: &str, name: &str) -> String {
 /// each summary.
 type ExtraColumn<S> = (&'static str, fn(&S) -> String);
 
-/// A section of `items`, each shown as the `skate get` row `T` makes of it, plus an
-/// `extra` column computed from the summary when given. With `link`, each row's name (its
-/// second column, after the namespace) links to its detail page.
+/// A section of `items`, each shown as the `skate get` row `T` makes of it, plus the
+/// `extra` columns computed from the summary. With `link`, each row's name (its second
+/// column, after the namespace) links to its detail page.
 fn section<S, T: From<S> + Tabled>(
     title: &'static str,
     items: Vec<S>,
     filter: &Filter,
-    extra: Option<ExtraColumn<S>>,
+    extra: &[ExtraColumn<S>],
     link: Option<Kind>,
 ) -> Section {
     let mut headers: Vec<String> = T::headers().into_iter().map(|h| h.to_string()).collect();
-    if let Some((h, _)) = extra {
-        headers.push(h.to_string());
-    }
+    headers.extend(extra.iter().map(|(h, _)| h.to_string()));
     let mut rows: Vec<Row> = items
         .into_iter()
         .map(|s| {
-            let more = extra.map(|(_, f)| f(&s));
+            let more: Vec<String> = extra.iter().map(|(_, f)| f(&s)).collect();
             let mut texts: Vec<String> = T::from(s)
                 .fields()
                 .into_iter()
@@ -405,68 +405,125 @@ fn section<S, T: From<S> + Tabled>(
         headers,
         rows,
         empty,
+        note: String::new(),
         list: false,
     }
 }
 
-fn pods_section(title: &'static str, pods: Vec<api::PodSummary>, filter: &Filter) -> Section {
+/// Every pod's usage from the latest refresh, by node, namespace and name (openspec
+/// change `pod-usage`, design D5).
+pub(crate) type Usage = std::collections::HashMap<api::PodKey, api::PodUsage>;
+
+/// Cores to two decimals, eg `0.25`: one unit, so the column sorts by value.
+pub(crate) fn cores(c: f64) -> String {
+    format!("{c:.2}")
+}
+
+/// Memory always in MiB, eg `64 MiB`: one unit, so the column sorts by value.
+pub(crate) fn mib(bytes: u64) -> String {
+    format!(
+        "{} MiB",
+        (bytes as f64 / (1u64 << 20) as f64).round() as u64
+    )
+}
+
+fn pods_section(
+    title: &'static str,
+    pods: Vec<api::PodSummary>,
+    filter: &Filter,
+    usage: &Usage,
+) -> Section {
     section::<_, PodListItem>(
         title,
-        pods,
+        api::with_usage(pods, usage),
         filter,
-        Some(("NODE", |p| p.node.clone())),
+        &[
+            ("NODE", |p| p.node.clone()),
+            ("CPU", |p| {
+                p.usage
+                    .as_ref()
+                    .map_or(UNKNOWN.to_string(), |u| cores(u.cpu_cores))
+            }),
+            ("MEMORY", |p| {
+                p.usage
+                    .as_ref()
+                    .map_or(UNKNOWN.to_string(), |u| mib(u.memory_bytes))
+            }),
+        ],
         Some(Kind::Pod),
     )
 }
 
+/// The total a workload's pods use, eg `Total: 0.75 cores, 192 MiB`, noting pods whose
+/// usage is unknown; empty without pods.
+fn usage_total(pods: &[api::PodSummary], usage: &Usage) -> String {
+    let known: Vec<&api::PodUsage> = pods
+        .iter()
+        .filter_map(|p| usage.get(&(p.node.clone(), p.namespace.clone(), p.name.clone())))
+        .collect();
+    if pods.is_empty() {
+        return String::new();
+    }
+    let total = format!(
+        "Total: {} cores, {}",
+        cores(known.iter().map(|u| u.cpu_cores).sum()),
+        mib(known.iter().map(|u| u.memory_bytes).sum())
+    );
+    match pods.len() - known.len() {
+        0 => total,
+        1 => format!("{total} (1 pod's usage unknown)"),
+        n => format!("{total} ({n} pods' usage unknown)"),
+    }
+}
+
 /// The `skate get` table of `kind` for `filter`.
-fn kind_section(kind: Kind, state: &ClusterState, filter: &Filter) -> Section {
+fn kind_section(kind: Kind, state: &ClusterState, filter: &Filter, usage: &Usage) -> Section {
     let link = Some(kind);
     match kind {
         Kind::Deployment => section::<_, DeploymentListItem>(
             "Deployments",
             api::deployments(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
         Kind::DaemonSet => section::<_, DaemonsetListItem>(
             "DaemonSets",
             api::daemonsets(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
         Kind::CronJob => {
-            section::<_, CronListItem>("CronJobs", api::cronjobs(state, filter), filter, None, link)
+            section::<_, CronListItem>("CronJobs", api::cronjobs(state, filter), filter, &[], link)
         }
-        Kind::Pod => pods_section("Pods", api::pods(state, filter), filter),
+        Kind::Pod => pods_section("Pods", api::pods(state, filter), filter, usage),
         Kind::Service => section::<_, ServiceListItem>(
             "Services",
             api::services(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
         Kind::Ingress => section::<_, IngressListItem>(
             "Ingresses",
             api::ingresses(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
         Kind::Pvc => section::<_, PvcListItem>(
             "PersistentVolumeClaims",
             api::pvcs(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
         Kind::ConfigMap => section::<_, ConfigMapListItem>(
             "ConfigMaps",
             api::configmaps(state, filter),
             filter,
-            None,
+            &[],
             link,
         ),
     }
@@ -477,6 +534,7 @@ pub(crate) fn listing_section(
     listing: Listing,
     state: &ClusterState,
     filter: &Filter,
+    usage: &Usage,
 ) -> Option<Section> {
     let kind = match listing {
         Listing::Overview | Listing::Nodes => return None,
@@ -487,7 +545,7 @@ pub(crate) fn listing_section(
                     "Secrets",
                     api::secrets(state, filter),
                     filter,
-                    Some(("KEYS", |s| s.keys.join(", "))),
+                    &[("KEYS", |s| s.keys.join(", "))],
                     None,
                 )
             });
@@ -503,7 +561,7 @@ pub(crate) fn listing_section(
     };
     Some(Section {
         list: true,
-        ..kind_section(kind, state, filter)
+        ..kind_section(kind, state, filter, usage)
     })
 }
 
@@ -540,12 +598,18 @@ pub(crate) struct Detail {
 }
 
 /// The detail of `kind` `name` in `namespace` from `state`.
-pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &str) -> Detail {
+pub(crate) fn detail(
+    kind: Kind,
+    state: &ClusterState,
+    namespace: &str,
+    name: &str,
+    usage: &Usage,
+) -> Detail {
     let filter = Filter {
         namespace: Some(namespace.to_string()),
         name: Some(name.to_string()),
     };
-    let table = kind_section(kind, state, &filter);
+    let table = kind_section(kind, state, &filter, usage);
     // the filter matches ids too; the page is for the object with this name
     let row = table
         .rows
@@ -577,6 +641,28 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
             tone: cell.tone,
         })
         .collect();
+    if kind == Kind::Pod {
+        // usage: by namespace and name, as the page doesn't name the node
+        let u = usage
+            .iter()
+            .find(|((_, ns, n), _)| ns == namespace && n == name)
+            .map(|(_, u)| u);
+        fields.push(Field {
+            name: "CPU".to_string(),
+            value: u.map_or(UNKNOWN.to_string(), |u| {
+                format!("{} cores", cores(u.cpu_cores))
+            }),
+            tone: None,
+        });
+        fields.push(Field {
+            name: "MEMORY".to_string(),
+            value: u.map_or(UNKNOWN.to_string(), |u| match u.memory_limit_bytes {
+                Some(limit) => format!("{} of {}", mib(u.memory_bytes), mib(limit)),
+                None => mib(u.memory_bytes),
+            }),
+            tone: None,
+        });
+    }
     if let (Kind::Service, Ok(m)) = (kind, &manifest) {
         let selector = parts::service_selector(m);
         if !selector.is_empty() {
@@ -592,11 +678,14 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
         name: None,
     };
     let pods = match kind {
-        Kind::Deployment | Kind::DaemonSet | Kind::CronJob => Some(pods_section(
-            "Pods",
-            api::workload_pods(state, kind.id(), namespace, name),
-            &in_ns,
-        )),
+        Kind::Deployment | Kind::DaemonSet | Kind::CronJob => {
+            let pods = api::workload_pods(state, kind.id(), namespace, name);
+            let note = usage_total(&pods, usage);
+            Some(Section {
+                note,
+                ..pods_section("Pods", pods, &in_ns, usage)
+            })
+        }
         Kind::Pvc => api::describe_pvc(state, namespace, name).map(|d| Section {
             title: "Mounted by",
             headers: vec!["POD".to_string(), "NODE".to_string()],
@@ -619,6 +708,7 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
                 })
                 .collect(),
             empty: "No pods mount it.".to_string(),
+            note: String::new(),
             list: false,
         }),
         _ => None,
@@ -685,10 +775,11 @@ pub(crate) fn items_json(
     kind: &str,
     state: &ClusterState,
     filter: &Filter,
+    usage: &Usage,
 ) -> Option<serde_json::Value> {
     let v = match kind {
         "nodes" => serde_json::to_value(api::node_summaries(state)),
-        "pods" => serde_json::to_value(api::pods(state, filter)),
+        "pods" => serde_json::to_value(api::with_usage(api::pods(state, filter), usage)),
         "deployments" => serde_json::to_value(api::deployments(state, filter)),
         "daemonsets" => serde_json::to_value(api::daemonsets(state, filter)),
         "cronjobs" => serde_json::to_value(api::cronjobs(state, filter)),
@@ -974,7 +1065,7 @@ pub(crate) fn uptime(secs: u64) -> String {
     }
 }
 
-pub(crate) fn node_page(d: &api::NodeDetail) -> NodePage {
+pub(crate) fn node_page(d: &api::NodeDetail, usage: &Usage) -> NodePage {
     let n = &d.summary;
     let field = |name: &str, value: String| Field {
         name: name.to_string(),
@@ -1040,7 +1131,7 @@ pub(crate) fn node_page(d: &api::NodeDetail) -> NodePage {
         field("PODMAN", or_unknown(d.podman_version.clone())),
         field("OVS", or_unknown(d.ovs_version.clone())),
     ];
-    let mut pods = pods_section("Pods", d.pods.clone(), &Filter::default());
+    let mut pods = pods_section("Pods", d.pods.clone(), &Filter::default(), usage);
     pods.empty = "No pods run on this node.".to_string();
     NodePage {
         name: n.name.clone(),

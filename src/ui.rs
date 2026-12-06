@@ -239,7 +239,9 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
     cluster: &str,
     snapshot: &SharedSnapshot,
 ) {
-    let result = api::refreshed_state_per_node(deps, config, Some(cluster.to_string())).await;
+    let everything = crate::skatelet::protocol::InfoScope::everything();
+    let result =
+        api::refreshed_with_details(deps, config, Some(cluster.to_string()), &everything).await;
     {
         let mut snap = snapshot.write().expect("snapshot lock poisoned");
         if snap.cluster != cluster {
@@ -397,7 +399,10 @@ impl AppState {
                     sections: snap
                         .state
                         .as_deref()
-                        .and_then(|s| views::listing_section(listing, s, filter))
+                        .and_then(|s| {
+                            let usage = api::pod_usage(s, &snap.node_details);
+                            views::listing_section(listing, s, filter, &usage)
+                        })
                         .into_iter()
                         .collect(),
                 },
@@ -438,10 +443,15 @@ impl AppState {
         name: &str,
     ) -> Result<String, handlebars::RenderError> {
         let snap = self.snapshot.get();
-        let detail = snap
-            .state
-            .as_deref()
-            .map(|s| views::detail(kind, s, namespace, name));
+        let detail = snap.state.as_deref().map(|s| {
+            views::detail(
+                kind,
+                s,
+                namespace,
+                name,
+                &api::pod_usage(s, &snap.node_details),
+            )
+        });
         self.templates.render(
             "detail",
             &DetailView {
@@ -471,7 +481,10 @@ impl AppState {
                 action: detail
                     .as_ref()
                     .map(|d| node_action(name, d.summary.cordoned)),
-                node: detail.as_ref().map(views::node_page),
+                node: detail
+                    .as_ref()
+                    .zip(snap.state.as_deref())
+                    .map(|(d, s)| views::node_page(d, &api::pod_usage(s, &snap.node_details))),
             },
         )
     }
@@ -1150,7 +1163,8 @@ async fn list_json(
     let snap = app.snapshot.get();
     let empty = ClusterState::default();
     let state = snap.state.as_deref().unwrap_or(&empty);
-    let Some(items) = views::items_json(&kind, state, &params.filter()) else {
+    let usage = api::pod_usage(state, &snap.node_details);
+    let Some(items) = views::items_json(&kind, state, &params.filter(), &usage) else {
         return (StatusCode::NOT_FOUND, "no such kind").into_response();
     };
     Json(ListJson {
@@ -1708,6 +1722,111 @@ mod tests {
         );
     }
 
+    /// [`app`] with usage for `api-1`'s one container, and none for `api-2` (openspec change
+    /// `pod-usage`).
+    fn app_with_usage() -> AppState {
+        use crate::skatelet::system::podman::PodmanContainerInfo;
+        use crate::skatelet::system::usage::ContainerUsage;
+        let mut st = state();
+        let si = st.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        for p in si.pods.as_mut().unwrap() {
+            p.containers = Some(vec![PodmanContainerInfo {
+                id: format!("c-{}", p.name()),
+                names: format!("{}-app", p.name),
+                status: "running".to_string(),
+                restart_count: None,
+                runtime: None,
+            }]);
+        }
+        let app = app();
+        {
+            let mut s = app.snapshot.write().unwrap();
+            s.state = Some(Arc::new(st));
+            s.node_details = Arc::new(HashMap::from([(
+                "n1<script>".to_string(),
+                crate::skatelet::system::NodeDetails {
+                    containers: vec![ContainerUsage {
+                        id: "c-api-1".to_string(),
+                        cpu_cores: 0.25,
+                        memory_bytes: 64 << 20,
+                        memory_limit_bytes: Some(256 << 20),
+                    }],
+                    ..Default::default()
+                },
+            )]));
+        }
+        app
+    }
+
+    #[tokio::test]
+    async fn pods_show_their_usage_or_that_it_is_unknown() {
+        let app = app_with_usage();
+        let body = get_ok(&app, "/fragments/pods?namespace=web").await;
+        assert!(
+            body.contains("<th>NODE</th><th>CPU</th><th>MEMORY</th>"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<td>n1&lt;script&gt;</td><td>0.25</td><td>64 MiB</td>"),
+            "{body}"
+        );
+        // api-2's container isn't in the node's usage
+        assert!(
+            body.contains("<td>n1&lt;script&gt;</td><td>–</td><td>–</td>"),
+            "{body}"
+        );
+
+        let body = get_ok(&app, "/fragments/view/pod/web/api-1").await;
+        assert!(
+            body.contains(r#"<dt class="kv__key">CPU</dt><dd class="kv__value">0.25 cores</dd>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"<dt class="kv__key">MEMORY</dt><dd class="kv__value">64 MiB of 256 MiB</dd>"#
+            ),
+            "{body}"
+        );
+
+        // the Deployment's total counts only what's known, and says so
+        let body = get_ok(&app, "/fragments/view/deployment/web/api").await;
+        assert!(
+            body.contains(
+                r#"<p class="card__body table__note">Total: 0.25 cores, 64 MiB (1 pod&#x27;s usage unknown)</p>"#
+            ),
+            "{body}"
+        );
+
+        let v: serde_json::Value =
+            serde_json::from_str(&get_ok(&app, "/api/pods?namespace=web").await).unwrap();
+        let items = v["items"].as_array().unwrap();
+        let api1 = items.iter().find(|p| p["name"] == "api-1").unwrap();
+        assert_eq!(api1["usage"]["cpu_cores"], 0.25);
+        assert_eq!(api1["usage"]["memory_limit_bytes"], 256 << 20);
+        assert_eq!(api1["usage"]["containers"][0]["name"], "app");
+        let api2 = items.iter().find(|p| p["name"] == "api-2").unwrap();
+        assert!(api2["usage"].is_null());
+
+        // without any details, every pod's usage is unknown
+        let body = get_ok(&super::tests::app(), "/fragments/pods?namespace=web").await;
+        assert!(!body.contains("<td>0.25</td>"), "{body}");
+        assert_eq!(body.matches("<td>–</td><td>–</td>").count(), 2, "{body}");
+    }
+
+    #[test]
+    fn usage_figures_use_one_unit_so_they_sort() {
+        assert_eq!(views::cores(0.25), "0.25");
+        assert_eq!(views::cores(2.0), "2.00");
+        assert_eq!(views::mib(64 << 20), "64 MiB");
+        assert_eq!(views::mib(3 << 30), "3072 MiB");
+    }
+
     #[tokio::test]
     async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
         let body = get_ok(&app(), "/view/deployment/web/api").await;
@@ -1931,6 +2050,7 @@ mod tests {
                 },
                 uptime_secs: 3 * 86400 + 4 * 3600,
                 kernel_version: Some("6.8.0-51-generic".to_string()),
+                containers: vec![],
             },
         )]));
         let body = get_ok(&app, "/cluster/nodes/n1%3Cscript%3E").await;

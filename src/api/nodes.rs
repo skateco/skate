@@ -196,6 +196,7 @@ mod tests {
                 },
                 uptime_secs: 3 * 86400,
                 kernel_version: Some("6.8.0".to_string()),
+                containers: vec![],
             },
         )])
     }

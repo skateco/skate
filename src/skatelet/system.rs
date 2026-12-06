@@ -1,4 +1,5 @@
 pub(crate) mod podman;
+pub(crate) mod usage;
 
 use std::collections::BTreeMap;
 use std::env::consts::ARCH;
@@ -77,11 +78,30 @@ pub struct NodeDetails {
     pub load_average: LoadAverage,
     pub uptime_secs: u64,
     pub kernel_version: Option<String>,
+    /// What each running container uses, from `podman stats` (openspec change `pod-usage`,
+    /// design D1). Empty when podman couldn't report it, or from an older skatelet.
+    #[serde(default)]
+    pub containers: Vec<usage::ContainerUsage>,
 }
 
-/// This node's [`NodeDetails`]. Each comes from a static `sysinfo` call, with no refresh.
-pub(crate) fn node_details() -> NodeDetails {
+/// This node's [`NodeDetails`]: static `sysinfo` calls, and one `podman stats`.
+pub(crate) fn node_details(execer: &dyn ShellExec) -> NodeDetails {
     let load = System::load_average();
+    let host_memory = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    )
+    .total_memory();
+    let containers = match execer.exec(
+        "sudo",
+        &["podman", "stats", "--no-stream", "--format", "json"],
+        None,
+    ) {
+        Ok(json) => usage::parse_stats(&json, host_memory),
+        Err(e) => {
+            eprintln!("failed to read container usage: {e}");
+            vec![]
+        }
+    };
     NodeDetails {
         load_average: LoadAverage {
             one: load.one,
@@ -90,6 +110,7 @@ pub(crate) fn node_details() -> NodeDetails {
         },
         uptime_secs: System::uptime(),
         kernel_version: System::kernel_version(),
+        containers,
     }
 }
 
