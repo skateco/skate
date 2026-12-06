@@ -7,7 +7,7 @@ use crate::github;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
 use crate::skatelet::database::resource::ResourceType;
-use crate::skatelet::protocol::{HOST_FACTS_EVENT, HostFacts, Request};
+use crate::skatelet::protocol::{HOST_FACTS_EVENT, HostFacts, InfoScope, Request};
 use crate::skatelet::system::NodeDetails;
 use crate::state::state::{NodeState, NodeStatus};
 use anyhow::anyhow;
@@ -162,10 +162,11 @@ impl DeployEndpoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub enum SecretValues<'a> {
-    #[default]
-    Redacted,
+    /// Deploy path: Secret values are redacted, and the node gathers only what `scope`
+    /// asks for (openspec change `scoped-refresh`, D4).
+    Redacted(&'a InfoScope),
     /// Admin path: Secret values are included, elevating with this session.
     Include(ClusterAdmin<'a>),
 }
@@ -352,9 +353,12 @@ pub(crate) async fn gateway_host_info(
     transport: &dyn ExecTransport,
     deployer_id: &str,
     node_name: &str,
+    scope: &InfoScope,
 ) -> Result<HostInfo, Box<dyn Error>> {
     let out = GatewaySession::new(transport, deployer_id)
-        .collect(Request::GetInfo {})
+        .collect(Request::GetInfo {
+            scope: scope.clone(),
+        })
         .await
         .map_err(|e| anyhow!("failed to get system info: {}", e))?;
     let facts: HostFacts = out
@@ -832,7 +836,9 @@ impl NodeClient for RealSsh {
         secret_values: SecretValues<'_>,
     ) -> Result<HostInfo, Box<dyn Error>> {
         match secret_values {
-            SecretValues::Redacted => gateway_host_info(self, &self.user, &self.node_name).await,
+            SecretValues::Redacted(scope) => {
+                gateway_host_info(self, &self.user, &self.node_name, scope).await
+            }
             SecretValues::Include(admin) => {
                 self.admin_transport()
                     .admin_host_info_with_secret_values(admin)
@@ -1508,8 +1514,15 @@ mod tests {
             },
             ok(),
         ]);
-        let info = gateway_host_info(&t, "deploy", "n1").await.unwrap();
-        assert_eq!(sent_request(&t), Request::GetInfo {});
+        let info = gateway_host_info(&t, "deploy", "n1", &InfoScope::everything())
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_request(&t),
+            Request::GetInfo {
+                scope: crate::skatelet::protocol::InfoScope::everything()
+            }
+        );
         assert_eq!(info.node_name, "n1");
         assert_eq!(info.hostname, "host-1");
         assert_eq!(info.platform.arch, "aarch64");
@@ -1528,7 +1541,9 @@ mod tests {
     #[tokio::test]
     async fn info_failed_status_is_an_error() {
         let t = MockTransport::with_responses(&[failed("database locked")]);
-        let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
+        let err = gateway_host_info(&t, "deploy", "n1", &InfoScope::everything())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("database locked"));
     }
 
@@ -1563,9 +1578,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn info_asks_only_for_its_scope_and_returns_a_rejection() {
+        let scope = InfoScope::listing(ResourceType::Secret);
+        let t = MockTransport::with_responses(&[
+            facts_event(),
+            Response::Stdout {
+                data: format!(
+                    "{}\n",
+                    serde_json::to_string(&SystemInfo::default()).unwrap()
+                ),
+            },
+            ok(),
+        ]);
+        gateway_host_info(&t, "deploy", "n1", &scope).await.unwrap();
+        assert_eq!(
+            sent_request(&t),
+            Request::GetInfo {
+                scope: scope.clone()
+            }
+        );
+
+        // an older gateway refuses the scoped request: the error is returned, once
+        let t = MockTransport::with_responses(&[Response::Status {
+            success: false,
+            error: Some("unknown field `scope`".to_string()),
+        }]);
+        let err = gateway_host_info(&t, "deploy", "n1", &scope)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+        assert_eq!(t.calls().len(), 1, "no retry");
+    }
+
+    #[tokio::test]
     async fn info_without_host_facts_is_an_error() {
         let t = MockTransport::with_responses(&[Response::Stdout { data: "{}".into() }, ok()]);
-        let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
+        let err = gateway_host_info(&t, "deploy", "n1", &InfoScope::everything())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("host facts"));
     }
 }

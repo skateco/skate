@@ -21,6 +21,7 @@ use crate::node_client::SecretValues;
 use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::state::state::ClusterState;
 use crate::storage::{SKATE_LOCAL_CLASS, SKATE_MOVABLE_CLASS};
 use crate::supported_resources::{STORAGE_CLASS_NAMESPACE, SupportedResources};
@@ -350,7 +351,7 @@ impl<D: GetDeps + RefreshDeps> Get<D> {
         let conns = conns.ok_or_else(|| anyhow!("failed to connect to any node"))?;
         let secret_values = match args.show_values {
             true => SecretValues::Include(session.cluster(&cluster.name)),
-            false => SecretValues::Redacted,
+            false => SecretValues::Redacted(&InfoScope::everything()),
         };
         let state = Refresh::<D>::refreshed_state_with_secret_values(
             &cluster.name,

@@ -357,6 +357,192 @@ mod tests {
         .await;
     }
 
+    /// What each command asks the nodes for (openspec change `scoped-refresh`).
+    mod command_scopes {
+        use super::*;
+        use crate::config::{Cluster as ClusterConfig, Config, Node as NodeConfig};
+        use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors, NodeClients};
+        use crate::test_helpers::ssh_mocks::MockNodeClient;
+        use crate::test_helpers::tempdir::TempDir;
+        use clap::Parser;
+
+        /// Connects to `0` as the cluster's only node, so its calls can be read.
+        #[derive(Clone)]
+        struct Recording(MockNodeClient);
+
+        #[async_trait::async_trait]
+        impl SshManager for Recording {
+            async fn node_connect(
+                &self,
+                _: &ClusterConfig,
+                _: &NodeConfig,
+            ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+                Ok(Box::new(self.0.clone()))
+            }
+            async fn cluster_connect(
+                &self,
+                _: &ClusterConfig,
+            ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+                let clients = vec![Box::new(self.0.clone()) as Box<dyn NodeClient>];
+                (Some(NodeClients { clients }), None)
+            }
+        }
+
+        impl With<dyn SshManager> for Recording {
+            fn get(&self) -> Box<dyn SshManager> {
+                Box::new(self.clone())
+            }
+        }
+        impl ApplyDeps for Recording {}
+        impl RefreshDeps for Recording {}
+        impl ClusterDeps for Recording {}
+        impl CreateDeps for Recording {}
+        impl DeleteDeps for Recording {}
+        impl CordonDeps for Recording {}
+        impl GetDeps for Recording {}
+        impl DescribeDeps for Recording {}
+        impl LogsDeps for Recording {}
+        impl RolloutDeps for Recording {}
+        impl UpgradeDeps for Recording {}
+        impl NodeShellDeps for Recording {}
+        impl crate::ui::UiDeps for Recording {}
+        impl AllDeps for Recording {}
+
+        const DEPLOYMENT: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {matchLabels: {app: api}}\n  template:\n    metadata: {labels: {app: api}}\n    spec:\n      containers: [{name: app, image: busybox}]\n";
+        const SECRET: &str = "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: x}\n";
+
+        /// The scopes `skate <argv>` refreshed with, as the mock node recorded them. A
+        /// `{manifest}` in `argv` is replaced by a file holding `manifest`.
+        async fn scopes_of(argv: &[&str], manifest: &str) -> Vec<String> {
+            let dir = TempDir::new();
+            let config_path = dir.path().join("config.yaml");
+            Config {
+                current_context: Some("test".to_string()),
+                clusters: vec![ClusterConfig {
+                    name: "test".to_string(),
+                    nodes: vec![NodeConfig {
+                        name: "node-1".to_string(),
+                        host: "127.0.0.1".to_string(),
+                        subnet_cidr: "20.1.0.0/16".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .persist(Some(config_path.to_string_lossy().to_string()))
+            .unwrap();
+            let manifest_path = dir.path().join("manifest.yaml");
+            std::fs::write(&manifest_path, manifest).unwrap();
+            let manifest_path = manifest_path.to_string_lossy().to_string();
+            let config_path = config_path.to_string_lossy().to_string();
+            let mut full = vec!["skate"];
+            full.extend(argv.iter().map(|a| match *a {
+                "{manifest}" => manifest_path.as_str(),
+                a => a,
+            }));
+            full.extend(["--skateconfig", config_path.as_str()]);
+            let cli = Cli::try_parse_from(&full).unwrap_or_else(|e| panic!("{full:?}: {e}"));
+            let client = MockNodeClient::new("node-1");
+            // what happens after the refresh doesn't matter here
+            let _ = skate_with_args(Recording(client.clone()), cli).await;
+            client
+                .calls()
+                .into_iter()
+                .filter(|(op, _)| op == "get_node_system_info")
+                .map(|(_, arg)| arg)
+                .collect()
+        }
+
+        fn scope(kinds: &str, pods: bool, host: bool) -> String {
+            format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+        }
+
+        #[tokio::test]
+        async fn each_command_asks_only_for_what_it_uses() {
+            let cases: Vec<(&[&str], &str, String)> = vec![
+                (
+                    &["get", "pods"],
+                    "",
+                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                ),
+                (
+                    &["get", "secrets"],
+                    "",
+                    scope("Some([Secret])", false, false),
+                ),
+                (
+                    &["get", "deployments"],
+                    "",
+                    scope("Some([Deployment])", true, false),
+                ),
+                (
+                    &["get", "service"],
+                    "",
+                    scope("Some([Service])", false, false),
+                ),
+                (&["get", "node"], "", scope("Some([])", true, true)),
+                (
+                    &["describe", "pvc", "data", "-n", "web"],
+                    "",
+                    scope("Some([PersistentVolumeClaim])", true, false),
+                ),
+                (
+                    &["apply", "-f", "{manifest}", "--dry-run"],
+                    DEPLOYMENT,
+                    scope(
+                        "Some([Deployment, PersistentVolumeClaim, StorageClass])",
+                        true,
+                        true,
+                    ),
+                ),
+                (
+                    &["apply", "-f", "{manifest}", "--dry-run"],
+                    SECRET,
+                    scope("Some([Secret])", false, false),
+                ),
+                (
+                    &[
+                        "rollout",
+                        "restart",
+                        "deployment/api",
+                        "-n",
+                        "web",
+                        "--dry-run",
+                        "-y",
+                    ],
+                    "",
+                    scope(
+                        "Some([Deployment, PersistentVolumeClaim, StorageClass])",
+                        true,
+                        true,
+                    ),
+                ),
+                (
+                    &["delete", "pvc", "data", "--namespace", "web"],
+                    "",
+                    scope("Some([PersistentVolumeClaim])", true, false),
+                ),
+                (
+                    &[
+                        "create",
+                        "job",
+                        "--from",
+                        "cronjob/backup",
+                        "backup-now",
+                        "-n",
+                        "web",
+                    ],
+                    "",
+                    scope("Some([CronJob])", false, false),
+                ),
+            ];
+            for (argv, manifest, want) in cases {
+                let got = scopes_of(argv, manifest).await;
+                assert_eq!(got, vec![want], "skate {argv:?}");
+            }
+        }
+    }
+
     #[test]
     fn sudo_password_stdin_is_an_opt_in_on_every_admin_command() {
         use clap::Parser;

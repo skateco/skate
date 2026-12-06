@@ -2368,6 +2368,139 @@ mod tests {
     use std::cmp::max;
     use std::collections::BTreeMap;
 
+    /// A scoped refresh plans what a full one does (openspec change `scoped-refresh`, D5).
+    mod scoped_refresh {
+        use super::*;
+        use crate::skatelet::protocol::InfoScope;
+        use crate::test_helpers::objects::{node_state, stored_record};
+        use k8s_openapi::api::core::v1::Pod;
+
+        const STORED: [&str; 8] = [
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  replicas: 2\n  selector: {matchLabels: {app: api}}\n  template:\n    metadata: {labels: {app: api}}\n    spec:\n      containers: [{name: app, image: nginx:1}]\n",
+            "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports: [{port: 80}]\n",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules: [{host: example.com, http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: api, port: {number: 80}}}}]}}]\n",
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: one}\n",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: web}\ndata: {LEVEL: info}\n",
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: '0 * * * *'\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers: [{name: job, image: busybox}]\n          restartPolicy: OnFailure\n",
+            "apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata: {name: skate-local}\nprovisioner: skate.io/local\n",
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: data, namespace: web}\nspec:\n  storageClassName: skate-local\n  accessModes: [ReadWriteOnce]\n  resources: {requests: {storage: 1Gi}}\n",
+        ];
+
+        /// Two nodes of different sizes holding every kind, with one of `api`'s pods on
+        /// each and an unrelated pod on the bigger one.
+        fn cluster() -> ClusterState {
+            let pod = |name: &str, app: &str| {
+                let mut meta: ObjectMeta =
+                    NamespacedName::from(format!("{name}.web").as_str()).into();
+                let labels = meta.labels.get_or_insert_default();
+                labels.insert(SkateLabels::Deployment.to_string(), app.to_string());
+                labels.insert("app".to_string(), app.to_string());
+                Pod {
+                    metadata: meta,
+                    ..Default::default()
+                }
+            };
+            let node = |name: &str, cpus: usize, mib: u64| {
+                let mut n = node_state(name);
+                let si = n.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+                si.num_cpus = cpus;
+                si.total_memory_mib = mib;
+                si.used_memory_mib = mib / 4;
+                si.resources = STORED.iter().map(|y| stored_record(y, |_| {})).collect();
+                n
+            };
+            ClusterState {
+                cluster_name: "test".to_string(),
+                pinned_region: None,
+                node_rates: Default::default(),
+                nodes: vec![
+                    node("n1", 8, 16384)
+                        .with_pod(&pod("dpl-api-0", "api"))
+                        .with_pod(&pod("dpl-other-0", "other")),
+                    node("n2", 2, 4096).with_pod(&pod("dpl-api-1", "api")),
+                ],
+            }
+        }
+
+        /// What applying each object plans: changes to what's stored, and new objects.
+        const APPLIED: [&str; 9] = [
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  replicas: 3\n  selector: {matchLabels: {app: api}}\n  template:\n    metadata: {labels: {app: api}}\n    spec:\n      containers: [{name: app, image: nginx:2}]\n      volumes: [{name: data, persistentVolumeClaim: {claimName: data}}]\n",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: web}\nspec:\n  replicas: 2\n  selector: {matchLabels: {app: web}}\n  template:\n    metadata: {labels: {app: web}}\n    spec:\n      containers: [{name: app, image: nginx:1}]\n",
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {matchLabels: {app: agent}}\n  template:\n    metadata: {labels: {app: agent}}\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: '30 * * * *'\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers: [{name: job, image: busybox}]\n          restartPolicy: OnFailure\n",
+            "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports: [{port: 8080}]\n",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules: [{host: other.example.com, http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: api, port: {number: 80}}}}]}}]\n",
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: two}\n",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: web}\ndata: {LEVEL: debug}\n",
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: logs, namespace: web}\nspec:\n  storageClassName: skate-local\n  accessModes: [ReadWriteOnce]\n  resources: {requests: {storage: 1Gi}}\n",
+        ];
+
+        /// A plan, or its error, in a form two runs can be compared by.
+        fn plan_of(mut state: ClusterState, object: &SupportedResources) -> String {
+            let placing = state.clone();
+            // where `schedule_one` would place a pod the plan leaves unplaced
+            let placed = |op: &ScheduledOperation| match (&op.node, &op.resource) {
+                (None, SupportedResources::Pod(pod)) => {
+                    let home =
+                        DefaultScheduler::pvc_home(&placing, pod).map(|h| h.map(|n| n.node_name));
+                    // every node's score: the choice itself breaks ties at random
+                    let (selection, scores) =
+                        PodScheduler::new().choose_node_scored(&placing.nodes, pod, &[]);
+                    let rejected: Vec<_> = selection
+                        .rejected
+                        .iter()
+                        .map(|r| format!("{} {}", r.node_name, r.reason))
+                        .collect();
+                    format!(" placed {home:?} {scores:?} {rejected:?}")
+                }
+                _ => String::new(),
+            };
+            match DefaultScheduler::plan(&mut state, object) {
+                Ok(plan) => {
+                    // each operation carries its node's whole state, which a scope trims
+                    // by design: compare the node by name, and everything else in full
+                    let mut actions: Vec<_> = plan
+                        .actions
+                        .into_iter()
+                        .map(|(k, ops)| {
+                            // a Recreate plan merges its operations from a HashMap, so
+                            // their order varies between any two runs
+                            let ops: Vec<String> = ops
+                                .into_iter()
+                                .map(|op| {
+                                    let node = op.node.as_ref().map(|n| n.node_name.clone());
+                                    let placed = placed(&op);
+                                    let op = ScheduledOperation { node: None, ..op };
+                                    format!("{node:?}{placed} {op:?}")
+                                })
+                                .sorted()
+                                .collect();
+                            format!("{k}: {ops:?}")
+                        })
+                        .collect();
+                    actions.sort();
+                    actions.join("\n")
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
+
+        #[test]
+        fn placing_plans_what_a_full_refresh_plans() {
+            let full = cluster();
+            for yaml in APPLIED {
+                let object = fixed_up(yaml).remove(0);
+                let kind: ResourceType = (&object).into();
+                let scoped = full.scoped(&InfoScope::placing(std::slice::from_ref(&kind)));
+                assert_eq!(
+                    plan_of(scoped, &object),
+                    plan_of(full.clone(), &object),
+                    "{kind}"
+                );
+            }
+        }
+    }
+
     fn fixed_up(yaml: &str) -> Vec<SupportedResources> {
         serde_yaml::Deserializer::from_str(yaml)
             .filter_map(|doc| {

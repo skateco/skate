@@ -520,7 +520,11 @@ async fn get_node_details_returns_load_uptime_and_kernel_without_commands() {
 #[tokio::test]
 async fn get_info_returns_system_info() {
     let h = Harness::new().await;
-    let s = h.run(&Request::GetInfo {}).await;
+    let s = h
+        .run(&Request::GetInfo {
+            scope: crate::skatelet::protocol::InfoScope::everything(),
+        })
+        .await;
     s.assert_ok();
     assert_eq!(s.audit().operation, "get-info");
     let info: SystemInfo = serde_json::from_str(s.stdout().trim()).unwrap();
@@ -548,6 +552,109 @@ async fn get_info_returns_system_info() {
         calls.contains(&"ovs-vsctl --version".to_string()),
         "{:?}",
         calls
+    );
+}
+
+/// The commands a `GetInfo` limited to `scope` runs, and the info it reports (openspec
+/// change `scoped-refresh`, D2).
+async fn scoped_info(
+    scope: crate::skatelet::protocol::InfoScope,
+) -> (Vec<String>, SystemInfo, HostFacts) {
+    let h = Harness::new().await;
+    let s = h.run(&Request::GetInfo { scope }).await;
+    s.assert_ok();
+    let info: SystemInfo = serde_json::from_str(s.stdout().trim()).unwrap();
+    let facts = s
+        .frames
+        .iter()
+        .find_map(|f| match f {
+            Response::Event { data } => data.get(protocol::HOST_FACTS_EVENT).cloned(),
+            _ => None,
+        })
+        .expect("host facts event");
+    (
+        h.deps.exec.calls(),
+        info,
+        serde_json::from_value(facts).unwrap(),
+    )
+}
+
+fn ran(calls: &[String], prefix: &str) -> bool {
+    calls.iter().any(|c| c.starts_with(prefix))
+}
+
+#[tokio::test]
+async fn a_scoped_get_info_runs_only_what_it_asks_for() {
+    use crate::skatelet::protocol::InfoScope;
+    let (calls, info, facts) = scoped_info(InfoScope {
+        kinds: Some(vec![]),
+        pods: true,
+        host: false,
+    })
+    .await;
+    assert!(ran(&calls, "sudo podman pod ps"), "{calls:?}");
+    assert!(!ran(&calls, "podman secret"), "{calls:?}");
+    assert!(!ran(&calls, "podman --version"), "{calls:?}");
+    assert!(!ran(&calls, "which"), "no IP lookup: {calls:?}");
+    assert_eq!(info.pods, Some(vec![]));
+    assert_eq!((info.num_cpus, info.root_disk), (0, None));
+    assert_eq!(facts.podman_version, None);
+
+    let (calls, info, _) = scoped_info(InfoScope {
+        kinds: Some(vec![ResourceType::Secret]),
+        pods: false,
+        host: false,
+    })
+    .await;
+    assert!(ran(&calls, "podman secret ls"), "{calls:?}");
+    assert!(!ran(&calls, "sudo podman pod ps"), "{calls:?}");
+    assert_eq!(info.pods, None);
+
+    let (calls, info, _) = scoped_info(InfoScope {
+        kinds: Some(vec![ResourceType::Deployment]),
+        pods: false,
+        host: true,
+    })
+    .await;
+    assert!(ran(&calls, "podman --version"), "{calls:?}");
+    assert!(ran(&calls, "ovs-vsctl --version"), "{calls:?}");
+    assert!(!ran(&calls, "podman secret"), "{calls:?}");
+    assert!(!ran(&calls, "sudo podman pod ps"), "{calls:?}");
+    assert!(info.num_cpus > 0);
+
+    // everything: every part, as before
+    let (calls, info, _) = scoped_info(InfoScope::everything()).await;
+    for prefix in ["sudo podman pod ps", "podman secret ls", "podman --version"] {
+        assert!(ran(&calls, prefix), "{prefix}: {calls:?}");
+    }
+    assert!(info.pods.is_some() && info.num_cpus > 0);
+}
+
+#[tokio::test]
+async fn a_scoped_get_info_reports_only_the_kinds_it_asks_for() {
+    use crate::skatelet::protocol::InfoScope;
+    let deps = SecretStoreDeps {
+        db: test_db().await,
+    };
+    let h = Harness::new().await;
+    let scope = InfoScope::of(&[ResourceType::ConfigMap]);
+    let s = run_with(
+        &deps,
+        &h.config,
+        &session_bytes("ci", &Request::GetInfo { scope }),
+    )
+    .await;
+    s.assert_ok();
+    let info: SystemInfo = serde_json::from_str(s.stdout().trim()).unwrap();
+    assert!(
+        info.resources
+            .iter()
+            .all(|r| r.resource_type == ResourceType::ConfigMap),
+        "{:?}",
+        info.resources
+            .iter()
+            .map(|r| &r.resource_type)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -627,7 +734,17 @@ async fn get_info_never_returns_secret_values() {
         db: test_db().await,
     };
     let h = Harness::new().await;
-    let s = run_with(&deps, &h.config, &session_bytes("ci", &Request::GetInfo {})).await;
+    let s = run_with(
+        &deps,
+        &h.config,
+        &session_bytes(
+            "ci",
+            &Request::GetInfo {
+                scope: crate::skatelet::protocol::InfoScope::everything(),
+            },
+        ),
+    )
+    .await;
     s.assert_ok();
     let out = s.stdout();
     assert!(!out.contains("hunter2"), "{}", out);

@@ -5,6 +5,8 @@ use crate::errors::SkateError;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::JobArgs;
+use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use node::CreateNodeArgs;
@@ -161,9 +163,14 @@ impl<D: CreateDeps> Create<D> {
             Some(c) => c,
         };
 
-        let state = &Refresh::<D>::refreshed_state(&cluster.name, &conns, &config)
-            .await
-            .expect("failed to refresh state");
+        let state = &Refresh::<D>::refreshed_state(
+            &cluster.name,
+            &conns,
+            &config,
+            &InfoScope::of(&[ResourceType::CronJob]),
+        )
+        .await
+        .expect("failed to refresh state");
 
         crate::api::run_cronjob(
             &conns,

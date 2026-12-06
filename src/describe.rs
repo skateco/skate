@@ -5,6 +5,8 @@ use crate::errors::SkateError;
 use crate::refresh;
 use crate::refresh::Refresh;
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::state::state::ClusterState;
 use crate::storage::{
     describe_stale_copies, pvc_class, pvc_home_node, pvc_implicit, pvc_size, pvc_uid_base,
@@ -125,13 +127,20 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
             DescribeCommands::Pod(_p_args) => Ok(()),
             DescribeCommands::Deployment(_d_args) => Ok(()),
             DescribeCommands::Node(n_args) => {
-                self.describe_object(global_args, n_args, node_text).await
+                self.describe_object(global_args, n_args, ResourceType::Node, node_text)
+                    .await
             }
             DescribeCommands::Pvc(p_args) => {
-                self.describe_object(global_args, p_args, pvc_text).await
+                self.describe_object(
+                    global_args,
+                    p_args,
+                    ResourceType::PersistentVolumeClaim,
+                    pvc_text,
+                )
+                .await
             }
             DescribeCommands::Configmap(c_args) => {
-                self.describe_object(global_args, c_args, configmap_text)
+                self.describe_object(global_args, c_args, ResourceType::ConfigMap, configmap_text)
                     .await
             }
         }
@@ -142,6 +151,7 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
         &self,
         _global_args: DescribeArgs,
         args: DescribeObjectArgs,
+        kind: ResourceType,
         text: fn(&ClusterState, &DescribeObjectArgs) -> Option<String>,
     ) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
@@ -152,7 +162,13 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
             return Err(anyhow!("failed to connect to any hosts: {}", errs.unwrap()).into());
         }
 
-        let state = Refresh::<D>::refreshed_state(&cluster.name, &conns.unwrap(), &config).await?;
+        let state = Refresh::<D>::refreshed_state(
+            &cluster.name,
+            &conns.unwrap(),
+            &config,
+            &InfoScope::listing(kind),
+        )
+        .await?;
 
         if let Some(text) = text(&state, &args) {
             print!("{}", text)

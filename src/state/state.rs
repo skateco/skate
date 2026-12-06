@@ -1,4 +1,4 @@
-use crate::config::{Config, cache_dir};
+use crate::config::Config;
 use crate::get::lister::NameFilters;
 use crate::object_list_item::ObjectListItem;
 use anyhow::anyhow;
@@ -13,8 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Display;
-use std::fs::File;
-use std::path::Path;
 use strum_macros::Display;
 use tabled::Tabled;
 
@@ -25,7 +23,7 @@ use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::NodeStatus::{Healthy, Unhealthy, Unknown};
 use crate::storage::PinnedRegion;
 use crate::supported_resources::SupportedResources;
-use crate::util::{SkateLabels, metadata_name, slugify, tabled_display_option};
+use crate::util::{SkateLabels, metadata_name, tabled_display_option};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Display, PartialEq, Default)]
 pub enum NodeStatus {
@@ -348,42 +346,46 @@ macro_rules! unwrap_or_continue {
     };
 }
 
+#[cfg(test)]
 impl ClusterState {
-    fn path(cluster_name: &str) -> String {
-        format!("{}/{}.state", cache_dir(), slugify(cluster_name))
-    }
-    #[allow(unused)]
-    pub fn persist(&self) -> Result<(), Box<dyn Error>> {
-        let state_file = File::create(Path::new(
-            ClusterState::path(&self.cluster_name.clone()).as_str(),
-        ))
-        .map_err(|e| anyhow!("failed to open or create state file").context(e))?;
-        serde_json::to_writer(state_file, self)
-            .map_err(|e| anyhow!("failed to serialize state").context(e))?;
-        Ok(())
-    }
-
-    pub fn load(cluster_name: &str) -> Result<Self, Box<dyn Error>> {
-        let file = File::create(ClusterState::path(cluster_name))
-            .map_err(|e| anyhow!("failed to open or create state file").context(e))?;
-
-        let result = serde_json::from_reader::<_, ClusterState>(file)
-            .map_err(|e| anyhow!("failed to parse cluster state").context(e));
-
-        match result {
-            Ok(state) => Ok(state),
-            Err(_e) => {
-                let state = ClusterState {
-                    cluster_name: cluster_name.to_string(),
-                    pinned_region: None,
-                    node_rates: Default::default(),
-                    nodes: vec![],
-                };
-                Ok(state)
+    /// This state as a refresh limited to `scope` would report it: what the skatelet
+    /// leaves out is dropped (openspec change `scoped-refresh`, D5).
+    pub(crate) fn scoped(&self, scope: &crate::skatelet::protocol::InfoScope) -> ClusterState {
+        let mut state = self.clone();
+        for node in &mut state.nodes {
+            let Some(host) = node.host_info.as_mut() else {
+                continue;
+            };
+            if !scope.host {
+                host.podman_version = None;
+                host.ovs_version = None;
+            }
+            let Some(si) = host.system_info.as_mut() else {
+                continue;
+            };
+            si.resources.retain(|r| scope.includes(&r.resource_type));
+            if !scope.pods {
+                si.pods = None;
+            }
+            if !scope.host {
+                si.total_memory_mib = 0;
+                si.used_memory_mib = 0;
+                si.total_swap_mib = 0;
+                si.used_swap_mib = 0;
+                si.num_cpus = 0;
+                si.cpu_freq_mhz = 0;
+                si.cpu_usage = 0.0;
+                si.cpu_brand = String::new();
+                si.cpu_vendor_id = String::new();
+                si.root_disk = None;
+                si.internal_ip_address = None;
             }
         }
+        state
     }
+}
 
+impl ClusterState {
     #[allow(unused)]
     pub fn reconcile_node(&mut self, node: &HostInfo) -> Result<ReconciledResult, Box<dyn Error>> {
         let pos = self

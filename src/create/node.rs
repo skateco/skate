@@ -8,6 +8,7 @@ use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::state::state::ClusterState;
 use crate::storage::choose_pinned_region;
 use crate::supported_resources::SupportedResources;
@@ -489,7 +490,9 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
     }
     let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
 
-    let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+    let mut state =
+        Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
+            .await?;
     scheduler
         .schedule(&conns, &mut state, resources, false)
         .await?

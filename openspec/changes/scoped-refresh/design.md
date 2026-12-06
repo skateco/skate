@@ -30,7 +30,7 @@
 
 ### D1. `GetInfo` names its scope
 
-- **Request:** `GetInfo {}` becomes `GetInfo { kinds: Vec<String>, pods: bool, host: bool }`, with no defaults. `kinds` holds `ResourceType` names, and `Secret` among them means read Secrets. It stays a node action, allowed for the deploy user.
+- **Request:** `GetInfo {}` becomes `GetInfo { scope: InfoScope }`, with `InfoScope { kinds: Option<Vec<ResourceType>>, pods: bool, host: bool }` and no defaults. `kinds: None` means every kind, so a kind added later is part of a full refresh without changes here. `Secret` among the kinds means read Secrets. It stays a node action, allowed for the deploy user.
 - **Response:** the same `HostFacts` event and `SystemInfo` JSON as today, with what wasn't asked for left empty:
   - `resources` holds only the listed kinds.
   - `pods` is `None` without `pods`.
@@ -51,7 +51,7 @@
 
 ### D3. One table of scopes
 
-- A `Scope` type (`kinds: BTreeSet<ResourceType>`, `pods`, `host`, `all`) lives in `src/refresh.rs`.
+- The protocol's `InfoScope` is the scope type. `InfoScope::everything()` is in the protocol, and the builders are in `src/refresh.rs`.
 - One function per need builds it:
   - `Scope::listing(kind)` for `get` and `describe`: the kind, plus pods for Deployments, DaemonSets, CronJobs, Pods and PVCs, and host for nodes
   - `Scope::placing(kinds)` for `apply`, `rollout` and `create job`: the kinds, plus, when any is a workload or PVC, pods, host, PVCs and StorageClasses
@@ -62,13 +62,19 @@
 
 ### D4. The node client sends the scope
 
-- `gateway_host_info` takes the `Scope` and sends it in `GetInfo`. A full scope sets every kind, `pods` and `host`.
-- `get_node_system_info(Redacted)` gains the scope. The admin path with Secret values isn't scoped.
+- `gateway_host_info` takes the scope and sends it in `GetInfo`.
+- `SecretValues::Redacted` carries the scope, so `get_node_system_info(Redacted(&scope))` is scoped. The admin path with Secret values isn't.
 - Gateway errors are returned as today. There's no retry.
 
 ### D5. Proving results match
 
-- For each `Scope` builder there are tests that run the command's real logic (the scheduler's plan, the `get` rows, the delete targets) on a fixture cluster twice: once with the full state, and once with the state filtered to the scope. The results must be equal.
+- For each builder there are tests that run the command's real logic on a fixture cluster twice: once with the full state, and once with the state filtered to the scope. The results must be equal. The logic covered is:
+  - the scheduler's plan, plus each new pod's placement scores
+  - the `get` rows
+  - the PVC mounts a delete checks
+  - restart targets
+- Two things vary between any two runs, scoped or not, so they're left out of the comparison: the order of a Recreate plan's operations (they're merged from a `HashMap`), and the random choice between nodes with equal scores. The tests compare operations as a set, and compare scores rather than the chosen node.
+- Each operation embeds its node's whole state, which a scope trims by design, so operations are compared with the node by name.
 - A filter helper in tests (`ClusterState::scoped(&Scope)`) does what the skatelet would leave out.
 - The fixtures cover a Deployment with a PVC, a DaemonSet, a CronJob, a Service with an Ingress, a Secret and a ConfigMap.
 

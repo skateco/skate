@@ -5,6 +5,8 @@ use crate::node_client::NodeClients;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
 use crate::validation::validate_resource_names;
@@ -98,7 +100,14 @@ impl<D: ApplyDeps> Apply<D> {
 
         let conns = conns.ok_or("no clients".to_string())?;
 
-        let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config).await?;
+        let kinds: Vec<ResourceType> = objects.iter().map(Into::into).collect();
+        let mut state = Refresh::<D>::refreshed_state(
+            &cluster.name,
+            &conns,
+            config,
+            &InfoScope::placing(&kinds),
+        )
+        .await?;
 
         let scheduler = DefaultScheduler::new();
         schedule_resources(&scheduler, &conns, &mut state, objects, dry_run).await

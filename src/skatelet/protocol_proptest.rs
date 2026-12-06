@@ -22,7 +22,20 @@ fn request() -> impl Strategy<Value = Request> {
                 name,
                 namespace
             }),
-        Just(Request::GetInfo {}),
+        (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(all, pods, host)| {
+            Request::GetInfo {
+                scope: crate::skatelet::protocol::InfoScope {
+                    kinds: (!all).then(|| {
+                        vec![
+                            crate::skatelet::database::resource::ResourceType::Deployment,
+                            crate::skatelet::database::resource::ResourceType::Secret,
+                        ]
+                    }),
+                    pods,
+                    host,
+                },
+            }
+        }),
         Just(Request::GetNodeDetails {}),
         (text(), text(), text(), any::<bool>()).prop_map(|(kind, name, namespace, follow)| {
             Request::Logs {

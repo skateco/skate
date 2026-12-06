@@ -18,6 +18,7 @@ use crate::api;
 use crate::config::Config;
 use crate::node_client::SecretValues;
 use crate::refresh::Refresh;
+use crate::skatelet::protocol::InfoScope;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use serde::ser::SerializeStruct;
@@ -206,12 +207,23 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,
             GetCommands::Configmap(args) => {
-                self.get_summaries::<_, ConfigMapListItem>(args, api::configmaps)
-                    .await
+                self.get_summaries::<_, ConfigMapListItem>(
+                    args,
+                    ResourceType::ConfigMap,
+                    api::configmaps,
+                )
+                .await
             }
             GetCommands::Service(args) => self.get_services(global_args, args).await,
             GetCommands::All(args) => self.get_all(args).await,
-            GetCommands::Pvc(args) => self.get_summaries::<_, PvcListItem>(args, api::pvcs).await,
+            GetCommands::Pvc(args) => {
+                self.get_summaries::<_, PvcListItem>(
+                    args,
+                    ResourceType::PersistentVolumeClaim,
+                    api::pvcs,
+                )
+                .await
+            }
         }
     }
 
@@ -255,12 +267,16 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
     async fn get_summaries<S, T>(
         &self,
         args: GetObjectArgs,
+        kind: ResourceType,
         list: fn(&crate::state::state::ClusterState, &api::Filter) -> Vec<S>,
     ) -> Result<(), SkateError>
     where
         T: From<S> + Tabled + serde::Serialize,
     {
-        let Some(state) = self.refreshed_state(&args).await? else {
+        let Some(state) = self
+            .refreshed_state(&args, &InfoScope::listing(kind))
+            .await?
+        else {
             return Ok(());
         };
         let rows: Vec<T> = list(&state, &api::Filter::from(&args))
@@ -275,10 +291,12 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
     async fn refreshed_state(
         &self,
         args: &GetObjectArgs,
+        scope: &InfoScope,
     ) -> Result<Option<crate::state::state::ClusterState>, SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
         let refreshed =
-            crate::api::refreshed_state(&self.deps, &config, args.config.context.clone()).await?;
+            crate::api::refreshed_state(&self.deps, &config, args.config.context.clone(), scope)
+                .await?;
         if let Some(errors) = refreshed.connect_errors {
             eprintln!("{}", errors)
         }
@@ -293,7 +311,10 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         args: GetObjectArgs,
         lister: &dyn Lister<T>,
     ) -> Result<(), SkateError> {
-        let Some(state) = self.refreshed_state(&args).await? else {
+        let Some(state) = self
+            .refreshed_state(&args, &InfoScope::listing(resource_type.clone()))
+            .await?
+        else {
             return Ok(());
         };
 
@@ -309,8 +330,12 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        self.get_summaries::<_, DeploymentListItem>(args, api::deployments)
-            .await
+        self.get_summaries::<_, DeploymentListItem>(
+            args,
+            ResourceType::Deployment,
+            api::deployments,
+        )
+        .await
     }
 
     async fn get_daemonsets(
@@ -318,7 +343,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        self.get_summaries::<_, DaemonsetListItem>(args, api::daemonsets)
+        self.get_summaries::<_, DaemonsetListItem>(args, ResourceType::DaemonSet, api::daemonsets)
             .await
     }
 
@@ -331,11 +356,16 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         if !(args.neat && structured) {
             // the live view: runtime data filled out from the pod's source
             args.neat = false;
-            return self.get_summaries::<_, PodListItem>(args, api::pods).await;
+            return self
+                .get_summaries::<_, PodListItem>(args, ResourceType::Pod, api::pods)
+                .await;
         }
 
         // --neat: the original manifest of each pod, never its live view in its place
-        let Some(state) = self.refreshed_state(&args).await? else {
+        let Some(state) = self
+            .refreshed_state(&args, &InfoScope::listing(ResourceType::Pod))
+            .await?
+        else {
             return Ok(());
         };
         let (pods, unavailable) = neat_pods(&args, &state);
@@ -361,7 +391,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        self.get_summaries::<_, IngressListItem>(args, api::ingresses)
+        self.get_summaries::<_, IngressListItem>(args, ResourceType::Ingress, api::ingresses)
             .await
     }
 
@@ -370,7 +400,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        self.get_summaries::<_, CronListItem>(args, api::cronjobs)
+        self.get_summaries::<_, CronListItem>(args, ResourceType::CronJob, api::cronjobs)
             .await
     }
 
@@ -392,7 +422,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
     ) -> Result<(), SkateError> {
         if !args.show_values {
             return self
-                .get_summaries::<_, SecretListItem>(args.object, api::secrets)
+                .get_summaries::<_, SecretListItem>(args.object, ResourceType::Secret, api::secrets)
                 .await;
         }
         let config = Config::load(Some(args.object.config.skateconfig.clone()))?;
@@ -439,7 +469,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         _global_args: GetArgs,
         args: GetObjectArgs,
     ) -> Result<(), SkateError> {
-        self.get_summaries::<_, ServiceListItem>(args, api::services)
+        self.get_summaries::<_, ServiceListItem>(args, ResourceType::Service, api::services)
             .await
     }
 }

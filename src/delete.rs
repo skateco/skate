@@ -5,6 +5,7 @@ use crate::node_client::NodeClients;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::util::CHECKBOX_EMOJI;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
@@ -193,7 +194,8 @@ impl<D: DeleteDeps> Delete<D> {
             eprintln!("{}", errors)
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
-        let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+        let scope = InfoScope::removing(&[ResourceType::PersistentVolumeClaim]);
+        let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
         let outcome = crate::api::delete_pvc(&conns, &state, &args.namespace, &args.name).await?;
         self.report(&ResourceType::PersistentVolumeClaim, &args, outcome)
     }
@@ -207,7 +209,10 @@ impl<D: DeleteDeps> Delete<D> {
             eprintln!("{}", errors)
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
-        let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+        // a move's stale copy involves volumes, pods and node rates: everything
+        let mut state =
+            Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
+                .await?;
         let admin = crate::admin_session::AdminSession::for_cli();
         crate::volume_move::remove_stale_copy(
             &conns,
