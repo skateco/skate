@@ -1,0 +1,29 @@
+// The overview page's grid: usage across the top, three counts, then what needs attention
+// (openspec change web-ui-overview, D4).
+@use "../abstracts" as *;
+
+.overview {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: space(4);
+
+  // the grid's gap spaces the cards
+  > .card { margin: 0; }
+
+  &__usage,
+  &__attention { grid-column: 1 / -1; }
+
+  &__gauges {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(size("gauge"), 1fr));
+    gap: space(4) space(6);
+  }
+
+  &__note {
+    color: var(--muted);
+    font-size: font-size("xs");
+    margin: space(3) 0 0;
+  }
+
+  @include below("md") { grid-template-columns: minmax(0, 1fr); }
+}

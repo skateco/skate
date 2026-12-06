@@ -36,5 +36,5 @@ None.
 - **`src/api/`:** a new `overview` module that computes the figures from `ClusterState`.
 - **`src/ui.rs` and `src/ui/views.rs`:** an `Overview` list page at `/`, its fragment, and `/api/overview`.
 - **Templates:** a new `overview.hbs`.
-- **SCSS:** new `components/_gauge.scss` and `components/_stat.scss` partials.
+- **SCSS:** new `components/_overview.scss`, `_gauge.scss`, `_stat.scss` and `_attention.scss` partials.
 - **Depends on `web-ui-layout`**, which has merged.

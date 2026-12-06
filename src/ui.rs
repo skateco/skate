@@ -37,6 +37,7 @@ const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
 const STATUS_TEMPLATE: &str = include_str!("ui/templates/status.hbs");
 const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
+const OVERVIEW_TEMPLATE: &str = include_str!("ui/templates/overview.hbs");
 const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
 const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const ACTION_TEMPLATE: &str = include_str!("ui/templates/action.hbs");
@@ -293,6 +294,7 @@ impl AppState {
             ("page", PAGE_TEMPLATE),
             ("nodes", NODES_TEMPLATE),
             ("sections", SECTIONS_TEMPLATE),
+            ("overview", OVERVIEW_TEMPLATE),
             ("detail", DETAIL_TEMPLATE),
             ("action", ACTION_TEMPLATE),
         ] {
@@ -352,6 +354,14 @@ impl AppState {
         let snap = self.snapshot.get();
         let status = StatusView::from(&snap);
         match listing {
+            Listing::Overview => self.templates.render(
+                "overview",
+                &OverviewPageView {
+                    status,
+                    overview: overview_of(&snap, filter)
+                        .map(|o| views::overview_view(&o, filter.namespace())),
+                },
+            ),
             Listing::Nodes => self.templates.render(
                 "nodes",
                 &NodesView {
@@ -667,6 +677,25 @@ impl From<&Snapshot> for StatusView {
 }
 
 #[derive(Serialize)]
+struct OverviewPageView {
+    #[serde(flatten)]
+    status: StatusView,
+    /// `None` before the first refresh.
+    overview: Option<views::OverviewView>,
+}
+
+/// The overview of `snap`'s cluster for `filter`, `None` before the first refresh
+/// (openspec change `web-ui-overview`, design D2).
+fn overview_of(snap: &Snapshot, filter: &Filter) -> Option<api::Overview> {
+    let state = snap.state.as_deref()?;
+    let refresh = api::RefreshOutcome {
+        error: snap.error.as_deref(),
+        connect_errors: snap.connect_errors.as_deref(),
+    };
+    Some(api::overview(state, filter, refresh))
+}
+
+#[derive(Serialize)]
 struct NodesView {
     #[serde(flatten)]
     status: StatusView,
@@ -761,6 +790,17 @@ struct ListJson {
     error: Option<String>,
     connect_errors: Option<String>,
     items: serde_json::Value,
+}
+
+/// The overview as JSON, with the snapshot's time; `overview` is `null` before the first
+/// refresh.
+#[derive(Serialize)]
+struct OverviewJson {
+    cluster: String,
+    taken_at: Option<String>,
+    error: Option<String>,
+    connect_errors: Option<String>,
+    overview: Option<api::Overview>,
 }
 
 /// Log streams the server runs at once; each holds SSH sessions to every node.
@@ -941,6 +981,7 @@ pub(crate) fn router(app: AppState) -> Router {
             "/fragments/view/{kind}/{namespace}/{name}",
             get(detail_fragment),
         )
+        .route("/api/overview", get(overview_json))
         .route("/api/{kind}", get(list_json))
         .route("/events", get(events))
         .route("/cluster", axum::routing::post(switch_cluster))
@@ -962,12 +1003,13 @@ pub(crate) fn router(app: AppState) -> Router {
         .with_state(app)
 }
 
-/// Sends `/` to the Nodes page, and a former `/?tab=` URL permanently to its tab's first
-/// kind, keeping the namespace (design D1).
-async fn root(Query(params): Query<ViewParams>) -> Response {
-    let namespace = params.filter().namespace().to_string();
+/// Shows the overview at `/` (openspec change `web-ui-overview`, design D1), and sends a
+/// former `/?tab=` URL permanently to its tab's first kind, keeping the namespace.
+async fn root(State(app): State<AppState>, Query(params): Query<ViewParams>) -> Response {
+    let filter = params.filter();
+    let namespace = filter.namespace().to_string();
     match params.tab.as_deref() {
-        None | Some("") => Redirect::temporary(&Listing::Nodes.url(&namespace)).into_response(),
+        None | Some("") => html(app.page(Listing::Overview, &filter)),
         Some(tab) => match Listing::from_tab(tab) {
             Some(listing) => Redirect::permanent(&listing.url(&namespace)).into_response(),
             None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
@@ -1017,6 +1059,18 @@ async fn detail_fragment(
     }
 }
 
+async fn overview_json(State(app): State<AppState>, Query(params): Query<ViewParams>) -> Response {
+    let snap = app.snapshot.get();
+    Json(OverviewJson {
+        overview: overview_of(&snap, &params.filter()),
+        cluster: snap.cluster.clone(),
+        taken_at: snap.taken_at.map(|t| t.to_rfc3339()),
+        error: snap.error,
+        connect_errors: snap.connect_errors,
+    })
+    .into_response()
+}
+
 async fn list_json(
     State(app): State<AppState>,
     Path(kind): Path<String>,
@@ -1060,7 +1114,7 @@ async fn switch_cluster(
         .listing
         .as_deref()
         .and_then(Listing::parse_id)
-        .unwrap_or(Listing::Nodes)
+        .unwrap_or(Listing::Overview)
         .path();
     match headers.contains_key("hx-request") {
         true => (StatusCode::OK, [("HX-Redirect", location)]).into_response(),
@@ -1262,6 +1316,7 @@ mod tests {
     use super::*;
     use crate::skatelet::system::DiskInfo;
     use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
+    use crate::state::state::NodeStatus;
     use crate::test_helpers::objects::{node_state, stored_record};
     use crate::util::SkateLabels;
     use axum::body::{Body, to_bytes};
@@ -2001,7 +2056,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         let r = switch_request(Some(&origin), false, "name=prod");
         let (status, h, _) = send(&app, r).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(h[header::LOCATION], "/cluster/nodes");
+        assert_eq!(h[header::LOCATION], "/");
         assert_eq!(app.snapshot.get().cluster, "prod");
     }
 
@@ -2070,14 +2125,8 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
     }
 
     #[tokio::test]
-    async fn the_root_and_former_tab_urls_redirect_to_list_pages() {
+    async fn former_tab_urls_redirect_to_list_pages() {
         for (path, status, location) in [
-            ("/", StatusCode::TEMPORARY_REDIRECT, "/cluster/nodes"),
-            (
-                "/?namespace=web",
-                StatusCode::TEMPORARY_REDIRECT,
-                "/cluster/nodes?namespace=web",
-            ),
             (
                 "/?tab=nodes",
                 StatusCode::PERMANENT_REDIRECT,
@@ -2125,6 +2174,8 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             match listing {
                 // the nodes page is one table with no heading of its own
                 Listing::Nodes => assert_eq!(headings, 0, "{body}"),
+                // usage, three counts and the needs-attention list
+                Listing::Overview => assert_eq!(headings, 5, "{body}"),
                 _ => assert_eq!(headings, 1, "{listing:?}: {body}"),
             }
         }
@@ -2238,6 +2289,118 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             body.contains("The last refresh failed: ssh &lt;timeout&gt;"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_root_is_the_overview() {
+        let body = get_ok(&app(), "/").await;
+        assert!(
+            body.contains(r#"<a class="sidebar__link" href="/" aria-current="page">Overview</a>"#),
+            "{body}"
+        );
+        assert!(body.contains(r#"hx-get="/fragments/overview""#), "{body}");
+        // one healthy, cordoned node using 1 of 4 GiB, 10 of 40 GiB of disk and 12% CPU
+        assert!(body.contains(r#"<meter class="gauge__meter" min="0" max="100" value="12""#));
+        assert!(body.contains("12% of 4 CPUs"), "{body}");
+        assert!(body.contains("1.0 GiB of 4.0 GiB"), "{body}");
+        assert!(body.contains("10.0 GiB of 40.0 GiB"), "{body}");
+        assert!(body.contains("From 1 of 1 nodes"), "{body}");
+        assert!(body.contains(r#"<a class="stat__link" href="/cluster/nodes">Nodes</a>"#));
+        assert!(body.contains(r#"<span class="chip chip--warn">Cordoned</span>"#));
+        // skate's DNS pod is left out without a namespace, as on the Pods page
+        assert!(body.contains(r#"<a class="stat__link" href="/workloads/pods">Pods</a>"#));
+        assert!(
+            body.contains(r#"<a class="stat__part-link" href="/workloads/deployments">Deployments</a> <span class="stat__count">1</span>"#),
+            "{body}"
+        );
+        // the Deployment's exited pod needs attention, and links to its page
+        assert!(
+            body.contains(r#"<a class="attention__title" href="/view/pod/web/api-2">Pod web/api-2</a> <span class="attention__detail">Exited</span>"#),
+            "{body}"
+        );
+        assert!(!body.contains("Nothing needs attention"), "{body}");
+        // the sidebar marks no other page
+        assert_eq!(body.matches(r#"aria-current="page""#).count(), 1, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_overview_follows_the_namespace_but_nodes_do_not() {
+        let body = get_ok(&app(), "/?namespace=skate").await;
+        assert!(
+            body.contains(r#"hx-get="/fragments/overview?namespace&#x3D;skate""#),
+            "{body}"
+        );
+        assert!(body.contains(
+            r#"<a class="stat__link" href="/workloads/pods?namespace&#x3D;skate">Pods</a>"#
+        ));
+        assert!(body.contains("Nothing needs attention"), "{body}");
+        assert!(body.contains("From 1 of 1 nodes"), "{body}");
+        assert!(
+            body.contains(
+                r#"<a class="sidebar__link" href="/workloads/pods?namespace&#x3D;skate">Pods</a>"#
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_overview_before_the_first_refresh_and_with_problems() {
+        let app = AppState::new(TOKEN.to_string(), PORT, "prod".to_string());
+        let body = get_ok(&app, "/fragments/overview").await;
+        assert!(body.contains("Waiting for the first refresh"), "{body}");
+        assert!(!body.contains("gauge"), "no zeros before a refresh: {body}");
+
+        let mut n2 = node_state("n2");
+        n2.status = NodeStatus::Unhealthy;
+        n2.message = Some("no <system> info".to_string());
+        n2.host_info = None;
+        let mut st = state();
+        st.nodes.push(n2);
+        {
+            let mut s = app.snapshot.write().unwrap();
+            s.taken_at = Some(Local::now());
+            s.state = Some(Arc::new(st));
+            s.error = Some("ssh timeout".to_string());
+        }
+        let body = get_ok(&app, "/fragments/overview").await;
+        assert!(body.contains("From 1 of 2 nodes"), "{body}");
+        assert!(
+            body.contains(r#"<span class="attention__title">The last refresh failed</span> <span class="attention__detail">ssh timeout</span>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<a class="attention__title" href="/cluster/nodes">Node n2 is unhealthy</a> <span class="attention__detail">no &lt;system&gt; info</span>"#),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_overview_is_json_filtered_by_namespace() {
+        let json = |body: String| serde_json::from_str::<serde_json::Value>(&body).unwrap();
+        let v = json(get_ok(&app(), "/api/overview?namespace=web").await);
+        assert_eq!(v["cluster"], "prod");
+        assert!(v["taken_at"].is_string());
+        let o = &v["overview"];
+        assert_eq!(o["usage"]["memory_total_mib"], 4096);
+        assert_eq!(o["nodes"]["cordoned"], 1);
+        assert_eq!(o["pods"]["total"], 2);
+        assert_eq!(o["workloads"]["deployments"], 1);
+        assert_eq!(o["attention"][0]["kind"], "pod");
+        assert_eq!(o["attention"][0]["name"], "api-2");
+        let v = json(get_ok(&app(), "/api/overview?namespace=skate").await);
+        assert_eq!(v["overview"]["pods"]["total"], 1);
+        assert_eq!(v["overview"]["workloads"]["deployments"], 0);
+
+        let empty = AppState::new(TOKEN.to_string(), PORT, "prod".to_string());
+        let v = json(get_ok(&empty, "/api/overview").await);
+        assert!(v["overview"].is_null());
+
+        let r = req(Method::GET, "/api/overview")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&app(), r).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!body.contains("api-2"));
     }
 
     #[tokio::test]

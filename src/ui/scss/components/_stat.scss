@@ -1,0 +1,47 @@
+// A count on the overview, with its breakdown (web-ui-overview D4).
+@use "../abstracts" as *;
+
+.stat {
+  &__link {
+    color: inherit;
+    text-decoration: none;
+
+    &:hover { color: var(--accent); }
+  }
+
+  &__total {
+    margin: 0 0 space(2);
+    font-size: font-size("display");
+    font-weight: 600;
+    line-height: line-height("tight");
+    font-variant-numeric: tabular-nums;
+  }
+
+  &__parts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: space(2) space(4);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  &__part {
+    display: inline-flex;
+    align-items: center;
+    gap: space(1.5);
+    font-size: font-size("sm");
+  }
+
+  &__part-link {
+    color: var(--accent);
+    text-decoration: none;
+
+    &:hover { text-decoration: underline; }
+  }
+
+  &__count {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+}

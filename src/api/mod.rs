@@ -9,6 +9,7 @@ mod logs;
 pub(crate) mod manifest;
 mod network;
 mod nodes;
+pub(crate) mod overview;
 pub(crate) mod pod_source;
 mod storage;
 mod workloads;
@@ -22,6 +23,7 @@ pub(crate) use filter::Filter;
 pub(crate) use logs::{LogChunk, LogRequest, LogSender, LogStream, logs};
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeSummary, node_summaries};
+pub(crate) use overview::{Attention, Overview, RefreshOutcome, overview};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use workloads::{
     CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,

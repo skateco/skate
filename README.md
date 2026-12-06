@@ -412,11 +412,16 @@ link carries a token that changes on every run; anyone with the link can see the
 so don't share it. The UI refreshes the cluster every 5 seconds (`--refresh-interval`),
 and each refresh connects to every node over SSH, as `skate get` does.
 
-Each kind has its own page, reached from the sidebar's groups: Cluster (Nodes), Workloads
+The UI opens on an overview of the cluster: CPU, memory and disk use summed across the
+nodes, counts of nodes, pods by status and workloads, and a list of what needs attention:
+unhealthy nodes, a failed refresh, and pods that have failed or stopped (other than a
+CronJob's finished runs), each linking to its page.
+
+Each kind has its own page, reached from the sidebar's groups: Cluster (Overview, Nodes), Workloads
 (Deployments, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs)
 and Config (ConfigMaps, and Secrets by name and key, never their values). Each shows the
 same columns as `skate get`, with statuses as coloured chips. A namespace filter in the
-header applies to every page; like `skate get`, it hides skate's own `skate` namespace
+header applies to every page (on the overview, to the pod and workload counts); like `skate get`, it hides skate's own `skate` namespace
 unless you choose it. The page and namespace are in the address (`/workloads/pods?namespace=web`),
 so a view can be reloaded or bookmarked; links to the old `/?tab=` addresses redirect.
 Open pages update after each refresh without reloading. On a narrow screen the sidebar
@@ -451,7 +456,7 @@ running `skate ui`.
 
 Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
 `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
-an optional `?namespace=`.
+an optional `?namespace=`, and the overview's figures at `/api/overview`.
 
 Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
 npm, and the build copies them into the binary (`npm ci` runs on its own if

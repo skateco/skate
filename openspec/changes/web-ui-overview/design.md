@@ -58,7 +58,7 @@
 ### D4. Layout of the page
 
 - A responsive grid of cards: the three gauges in a row, then Nodes, Pods and Workloads as stat cards, then Needs attention across the full width. Cards stack below the `md` breakpoint.
-- New partials: `components/_gauge.scss` and `components/_stat.scss`, following the layout change's D4 rules.
+- New partials, one block each, following the layout change's D4 rules: `components/_overview.scss` (the grid), `_gauge.scss`, `_stat.scss` and `_attention.scss`. New tokens: the `display` font size and the `meter` and `gauge` sizes.
 - The overview has no actions.
 
 ## Risks / Trade-offs

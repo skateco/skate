@@ -1,0 +1,40 @@
+// The overview's needs-attention list; each item's tone comes from the server
+// (web-ui-overview D2).
+@use "../abstracts" as *;
+
+.attention {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+
+  &__item {
+    --tone: var(--warn);
+
+    @include hairline(bottom);
+
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: space(1) space(3);
+    padding: space(2) space(4);
+    border-left: size("marker") solid var(--tone);
+
+    &:last-child { border-bottom: 0; }
+    &[data-tone="bad"] { --tone: var(--bad); }
+  }
+
+  &__title {
+    color: var(--fg);
+    font-weight: 600;
+    text-decoration: none;
+
+    &[href] { color: var(--accent); }
+    &[href]:hover { text-decoration: underline; }
+  }
+
+  &__detail {
+    color: var(--muted);
+    font-size: font-size("sm");
+    white-space: pre-line;
+  }
+}
