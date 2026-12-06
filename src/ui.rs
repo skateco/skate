@@ -388,7 +388,11 @@ impl AppState {
                         .map(api::node_summaries)
                         .unwrap_or_default()
                         .iter()
-                        .map(NodeRow::from)
+                        .map(|n| NodeRow {
+                            // a node's page keeps the picker's namespace
+                            href: views::node_url(&n.name, filter.namespace()),
+                            ..NodeRow::from(n)
+                        })
                         .collect(),
                 },
             ),
@@ -435,12 +439,14 @@ impl AppState {
         })
     }
 
-    /// The refreshing part of `kind` `name`'s detail page (design D1).
+    /// The refreshing part of `kind` `name`'s detail page (design D1), its links keeping the
+    /// picker's `selected` namespace.
     fn detail_fragment(
         &self,
         kind: Kind,
         namespace: &str,
         name: &str,
+        selected: &str,
     ) -> Result<String, handlebars::RenderError> {
         let snap = self.snapshot.get();
         let detail = snap.state.as_deref().map(|s| {
@@ -450,6 +456,7 @@ impl AppState {
                 namespace,
                 name,
                 &api::pod_usage(s, &snap.node_details),
+                selected,
             )
         });
         self.templates.render(
@@ -462,8 +469,9 @@ impl AppState {
         )
     }
 
-    /// The refreshing part of node `name`'s page.
-    fn node_fragment(&self, name: &str) -> Result<String, handlebars::RenderError> {
+    /// The refreshing part of node `name`'s page, its links keeping the picker's
+    /// `selected` namespace.
+    fn node_fragment(&self, name: &str, selected: &str) -> Result<String, handlebars::RenderError> {
         let snap = self.snapshot.get();
         let detail = snap
             .state
@@ -481,34 +489,45 @@ impl AppState {
                 action: detail
                     .as_ref()
                     .map(|d| node_action(name, d.summary.cordoned)),
-                node: detail
-                    .as_ref()
-                    .zip(snap.state.as_deref())
-                    .map(|(d, s)| views::node_page(d, &api::pod_usage(s, &snap.node_details))),
+                node: detail.as_ref().zip(snap.state.as_deref()).map(|(d, s)| {
+                    views::node_page(d, &api::pod_usage(s, &snap.node_details), selected)
+                }),
             },
         )
     }
 
-    /// Node `name`'s page, under the Nodes page, with `panel` in its action panel.
-    fn node_page(&self, name: &str, panel: String) -> Result<String, handlebars::RenderError> {
+    /// Node `name`'s page, under the Nodes page, with the picker on `selected` and `panel`
+    /// in its action panel.
+    fn node_page(
+        &self,
+        name: &str,
+        selected: &str,
+        panel: String,
+    ) -> Result<String, handlebars::RenderError> {
         self.layout(Layout {
             listing: Listing::Nodes,
-            namespace: "",
-            fragment_url: views::node_fragment_path(name),
-            body: self.node_fragment(name)?,
+            namespace: selected,
+            fragment_url: format!(
+                "{}{}",
+                views::node_fragment_path(name),
+                views::namespace_query(selected)
+            ),
+            body: self.node_fragment(name, selected)?,
             logs_url: String::new(),
             panel,
         })
     }
 
-    /// The detail page of `kind` `name` in `namespace`, under its kind's list page.
+    /// The detail page of `kind` `name` in `namespace`, under its kind's list page, with
+    /// the picker on `selected`: opening an object doesn't change it.
     fn detail_page(
         &self,
         kind: Kind,
         namespace: &str,
         name: &str,
+        selected: &str,
     ) -> Result<String, handlebars::RenderError> {
-        self.detail_page_with(kind, namespace, name, String::new())
+        self.detail_page_with(kind, namespace, name, selected, String::new())
     }
 
     /// The detail page of `kind` `name`, with `panel` in its action panel.
@@ -517,6 +536,7 @@ impl AppState {
         kind: Kind,
         namespace: &str,
         name: &str,
+        selected: &str,
         panel: String,
     ) -> Result<String, handlebars::RenderError> {
         let path = views::detail_path(kind, namespace, name);
@@ -526,9 +546,9 @@ impl AppState {
         };
         self.layout(Layout {
             listing: kind.listing(),
-            namespace,
-            fragment_url: format!("/fragments/view/{path}"),
-            body: self.detail_fragment(kind, namespace, name)?,
+            namespace: selected,
+            fragment_url: format!("/fragments/view/{path}{}", views::namespace_query(selected)),
+            body: self.detail_fragment(kind, namespace, name, selected)?,
             logs_url,
             panel,
         })
@@ -1115,20 +1135,29 @@ async fn fragment(
     }
 }
 
-async fn node_page(State(app): State<AppState>, Path(name): Path<String>) -> Response {
-    html(app.node_page(&name, String::new()))
+async fn node_page(
+    State(app): State<AppState>,
+    Path(name): Path<String>,
+    Query(params): Query<ViewParams>,
+) -> Response {
+    html(app.node_page(&name, params.filter().namespace(), String::new()))
 }
 
-async fn node_fragment(State(app): State<AppState>, Path(name): Path<String>) -> Response {
-    html(app.node_fragment(&name))
+async fn node_fragment(
+    State(app): State<AppState>,
+    Path(name): Path<String>,
+    Query(params): Query<ViewParams>,
+) -> Response {
+    html(app.node_fragment(&name, params.filter().namespace()))
 }
 
 async fn detail_page(
     State(app): State<AppState>,
     Path((kind, namespace, name)): Path<(String, String, String)>,
+    Query(params): Query<ViewParams>,
 ) -> Response {
     match Kind::parse(&kind) {
-        Some(kind) => html(app.detail_page(kind, &namespace, &name)),
+        Some(kind) => html(app.detail_page(kind, &namespace, &name, params.filter().namespace())),
         None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
     }
 }
@@ -1136,9 +1165,12 @@ async fn detail_page(
 async fn detail_fragment(
     State(app): State<AppState>,
     Path((kind, namespace, name)): Path<(String, String, String)>,
+    Query(params): Query<ViewParams>,
 ) -> Response {
     match Kind::parse(&kind) {
-        Some(kind) => html(app.detail_fragment(kind, &namespace, &name)),
+        Some(kind) => {
+            html(app.detail_fragment(kind, &namespace, &name, params.filter().namespace()))
+        }
         None => (StatusCode::NOT_FOUND, "no detail page for this kind").into_response(),
     }
 }
@@ -1828,6 +1860,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_an_object_keeps_the_selected_namespace() {
+        // from the Pods page filtered to `skate`, a link to a `web` object keeps `skate`
+        let list = get_ok(&app(), "/workloads/deployments?namespace=web").await;
+        assert!(
+            list.contains(r#"<a class="table__link" href="/view/deployment/web/api?namespace&#x3D;web">api</a>"#),
+            "{list}"
+        );
+        let body = get_ok(&app(), "/view/deployment/web/api?namespace=skate").await;
+        assert!(
+            body.contains(r#"<option value="skate" selected>skate</option>"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                r#"<a class="sidebar__link" href="/workloads/deployments?namespace&#x3D;skate" aria-current="page">"#
+            ),
+            "{body}"
+        );
+        // its refresh and its links to pods keep it too
+        assert!(
+            body.contains(r#"hx-get="/fragments/view/deployment/web/api?namespace&#x3D;skate""#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"href="/view/pod/web/api-1?namespace&#x3D;skate""#),
+            "{body}"
+        );
+        // and so do node pages, from the Nodes table
+        let nodes = get_ok(&app(), "/cluster/nodes?namespace=web").await;
+        assert!(
+            nodes.contains(r#"href="/cluster/nodes/n1%3Cscript%3E?namespace&#x3D;web""#),
+            "{nodes}"
+        );
+        let node = get_ok(&app(), "/cluster/nodes/n1%3Cscript%3E?namespace=web").await;
+        assert!(
+            node.contains(r#"<option value="web" selected>web</option>"#),
+            "{node}"
+        );
+        assert!(
+            node.contains(r#"href="/view/pod/web/api-1?namespace&#x3D;web""#),
+            "{node}"
+        );
+    }
+
+    #[tokio::test]
     async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
         let body = get_ok(&app(), "/view/deployment/web/api").await;
         // the card names the object and holds its actions (openspec change
@@ -1854,12 +1931,14 @@ mod tests {
             body.contains(r#"<dialog class="dialog" id="action-dialog">"#),
             "{body}"
         );
+        // opening an object leaves the picker as it was: here, every namespace
         assert!(
             body.contains(
-                r#"<a class="sidebar__link" href="/workloads/deployments?namespace&#x3D;web" aria-current="page">"#
+                r#"<a class="sidebar__link" href="/workloads/deployments" aria-current="page">"#
             ),
             "{body}"
         );
+        assert!(!body.contains(r#"<option value="web" selected>"#), "{body}");
         assert!(
             body.contains(
                 r#"hx-get="/fragments/view/deployment/web/api" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
