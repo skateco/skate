@@ -1,0 +1,16 @@
+@use "../abstracts" as *;
+
+.spinner {
+  width: size("spinner");
+  height: size("spinner");
+  border: size("ring") solid var(--line);
+  border-top-color: var(--muted);
+  border-radius: radius("round");
+  animation: spin 0.8s linear infinite;
+
+  @media (prefers-reduced-motion: reduce) { animation: none; }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}

@@ -31,7 +31,7 @@ use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::{Notify, Semaphore, watch};
-use views::{Kind, Tab};
+use views::{Group, Kind, Listing};
 
 const PAGE_TEMPLATE: &str = include_str!("ui/templates/page.hbs");
 const STATUS_TEMPLATE: &str = include_str!("ui/templates/status.hbs");
@@ -44,7 +44,7 @@ const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const UI_JS: &str = include_str!("ui/static/ui.js");
 const MORPH_JS: &str = include_str!("ui/static/idiomorph-ext.min.js");
-const SKATE_CSS: &str = include_str!("ui/css/skate.css");
+const SKATE_CSS: &str = include_str!("ui/static/skate.css");
 
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {
@@ -343,12 +343,16 @@ impl AppState {
         format!("skate_ui_{}", self.port)
     }
 
-    /// `tab`'s body for `filter` from the current snapshot.
-    fn fragment(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
+    /// `listing`'s body for `filter` from the current snapshot.
+    fn fragment(
+        &self,
+        listing: Listing,
+        filter: &Filter,
+    ) -> Result<String, handlebars::RenderError> {
         let snap = self.snapshot.get();
         let status = StatusView::from(&snap);
-        match tab {
-            Tab::Nodes => self.templates.render(
+        match listing {
+            Listing::Nodes => self.templates.render(
                 "nodes",
                 &NodesView {
                     status,
@@ -369,37 +373,31 @@ impl AppState {
                     sections: snap
                         .state
                         .as_deref()
-                        .map(|s| views::sections(tab, s, filter))
-                        .unwrap_or_default(),
+                        .and_then(|s| views::listing_section(listing, s, filter))
+                        .into_iter()
+                        .collect(),
                 },
             ),
         }
     }
 
-    /// The full page with `tab` showing, filtered to `filter`'s namespace.
-    fn page(&self, tab: Tab, filter: &Filter) -> Result<String, handlebars::RenderError> {
-        self.page_with(tab, filter, String::new())
+    /// `listing`'s page, filtered to `filter`'s namespace.
+    fn page(&self, listing: Listing, filter: &Filter) -> Result<String, handlebars::RenderError> {
+        self.page_with(listing, filter, String::new())
     }
 
-    /// The full page with `tab` showing, and `panel` in its action panel.
+    /// `listing`'s page, with `panel` in its action panel.
     fn page_with(
         &self,
-        tab: Tab,
+        listing: Listing,
         filter: &Filter,
         panel: String,
     ) -> Result<String, handlebars::RenderError> {
         let namespace = filter.namespace();
-        let fragment_url = format!(
-            "/fragments/{}{}",
-            tab.id(),
-            match namespace {
-                "" => String::new(),
-                ns => format!("?namespace={}", views::query_value(ns)),
-            }
-        );
-        let body = self.fragment(tab, filter)?;
+        let fragment_url = listing.fragment_url(namespace);
+        let body = self.fragment(listing, filter)?;
         self.layout(Layout {
-            tab,
+            listing,
             namespace,
             heading: String::new(),
             fragment_url,
@@ -431,7 +429,7 @@ impl AppState {
         )
     }
 
-    /// The detail page of `kind` `name` in `namespace`, under its kind's tab.
+    /// The detail page of `kind` `name` in `namespace`, under its kind's list page.
     fn detail_page(
         &self,
         kind: Kind,
@@ -473,7 +471,7 @@ impl AppState {
             })
             .collect();
         self.layout(Layout {
-            tab: kind.tab(),
+            listing: kind.listing(),
             namespace,
             heading: format!("{} {namespace}/{name}", kind.label()),
             fragment_url: format!("/fragments/view/{path}"),
@@ -484,7 +482,8 @@ impl AppState {
         })
     }
 
-    /// A page: the header with `tab` current and `namespace` chosen, an optional heading
+    /// A page: the header with `namespace` chosen, the sidebar with `listing` current, an
+    /// optional heading
     /// and actions, the action panel, and `body` in the container that re-fetches
     /// `fragment_url` after each refresh.
     fn layout(&self, l: Layout) -> Result<String, handlebars::RenderError> {
@@ -512,13 +511,20 @@ impl AppState {
                     })
                     .collect(),
                 cluster: snap.cluster,
-                tab: l.tab.id(),
-                tabs: Tab::ALL
-                    .iter()
-                    .map(|t| TabLink {
-                        label: t.label(),
-                        href: format!("/?{}", views::view_query(*t, &namespace)),
-                        active: *t == l.tab,
+                listing: l.listing.id(),
+                listing_path: l.listing.path(),
+                sidebar: Group::ALL
+                    .into_iter()
+                    .map(|g| NavGroup {
+                        label: g.label(),
+                        links: g
+                            .listings()
+                            .map(|listing| NavLink {
+                                label: listing.label(),
+                                href: listing.url(&namespace),
+                                current: listing == l.listing,
+                            })
+                            .collect(),
                     })
                     .collect(),
                 namespaces: namespaces
@@ -541,7 +547,8 @@ impl AppState {
 
 /// What [`AppState::layout`] puts on a page.
 struct Layout<'a> {
-    tab: Tab,
+    /// The list page the page is, or is under: current in the sidebar.
+    listing: Listing,
     namespace: &'a str,
     heading: String,
     fragment_url: String,
@@ -574,7 +581,8 @@ fn html(rendered: Result<String, handlebars::RenderError>) -> Response {
     }
 }
 
-/// The tab and namespace a page or fragment shows, from its query string.
+/// The namespace a page or fragment shows, from its query string, and the former `tab`
+/// that `/` redirects from.
 #[derive(Debug, Default, Deserialize)]
 struct ViewParams {
     tab: Option<String>,
@@ -597,27 +605,37 @@ struct PageView {
     cluster: String,
     /// Every cluster in the config, for the switcher.
     clusters: Vec<NamespaceOption>,
-    tab: &'static str,
-    tabs: Vec<TabLink>,
+    /// The current list page's id, which a cluster switch returns to.
+    listing: &'static str,
+    /// The current list page's path, which the namespace filter loads.
+    listing_path: String,
+    sidebar: Vec<NavGroup>,
     namespaces: Vec<NamespaceOption>,
-    /// A detail page's object, as `namespace/name`; empty on a tab.
+    /// A detail page's object, as `namespace/name`; empty on a list page.
     heading: String,
     /// A detail page's actions.
     actions: Vec<ActionLink>,
     /// The action panel's content, already escaped by its own template.
     panel: String,
     fragment_url: String,
-    /// The tab's rendered fragment, already escaped by its own template.
+    /// The page's rendered fragment, already escaped by its own template.
     body: String,
     /// Where a detail page streams its object's logs from; empty without logs.
     logs_url: String,
 }
 
+/// A sidebar group and its list pages.
 #[derive(Serialize)]
-struct TabLink {
+struct NavGroup {
+    label: &'static str,
+    links: Vec<NavLink>,
+}
+
+#[derive(Serialize)]
+struct NavLink {
     label: &'static str,
     href: String,
-    active: bool,
+    current: bool,
 }
 
 #[derive(Serialize)]
@@ -675,7 +693,8 @@ struct SectionsView {
 struct NodeRow {
     name: String,
     status: String,
-    status_class: String,
+    /// How the status reads, as a chip tone (design D6).
+    tone: &'static str,
     message: String,
     cordoned: bool,
     pods: usize,
@@ -698,7 +717,7 @@ impl From<&NodeSummary> for NodeRow {
         NodeRow {
             name: n.name.clone(),
             status: n.status.clone(),
-            status_class: n.status.to_lowercase(),
+            tone: views::status_tone(&n.status),
             message: n.message.clone(),
             cordoned: n.cordoned,
             pods: n.pods,
@@ -914,8 +933,9 @@ async fn logs(
 
 pub(crate) fn router(app: AppState) -> Router {
     Router::new()
-        .route("/", get(page))
-        .route("/fragments/{tab}", get(fragment))
+        .route("/", get(root))
+        .route("/{group}/{listing}", get(page))
+        .route("/fragments/{listing}", get(fragment))
         .route("/view/{kind}/{namespace}/{name}", get(detail_page))
         .route(
             "/fragments/view/{kind}/{namespace}/{name}",
@@ -942,25 +962,38 @@ pub(crate) fn router(app: AppState) -> Router {
         .with_state(app)
 }
 
-async fn page(State(app): State<AppState>, Query(params): Query<ViewParams>) -> Response {
-    let tab = match params.tab.as_deref() {
-        None | Some("") => Tab::Nodes,
-        Some(id) => match Tab::parse(id) {
-            Some(t) => t,
-            None => return (StatusCode::NOT_FOUND, "no such tab").into_response(),
+/// Sends `/` to the Nodes page, and a former `/?tab=` URL permanently to its tab's first
+/// kind, keeping the namespace (design D1).
+async fn root(Query(params): Query<ViewParams>) -> Response {
+    let namespace = params.filter().namespace().to_string();
+    match params.tab.as_deref() {
+        None | Some("") => Redirect::temporary(&Listing::Nodes.url(&namespace)).into_response(),
+        Some(tab) => match Listing::from_tab(tab) {
+            Some(listing) => Redirect::permanent(&listing.url(&namespace)).into_response(),
+            None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
         },
-    };
-    html(app.page(tab, &params.filter()))
+    }
+}
+
+async fn page(
+    State(app): State<AppState>,
+    Path((group, listing)): Path<(String, String)>,
+    Query(params): Query<ViewParams>,
+) -> Response {
+    match Listing::parse(&group, &listing) {
+        Some(listing) => html(app.page(listing, &params.filter())),
+        None => (StatusCode::NOT_FOUND, "no such page").into_response(),
+    }
 }
 
 async fn fragment(
     State(app): State<AppState>,
-    Path(tab): Path<String>,
+    Path(listing): Path<String>,
     Query(params): Query<ViewParams>,
 ) -> Response {
-    match Tab::parse(&tab) {
-        Some(tab) => html(app.fragment(tab, &params.filter())),
-        None => (StatusCode::NOT_FOUND, "no such tab").into_response(),
+    match Listing::parse_id(&listing) {
+        Some(listing) => html(app.fragment(listing, &params.filter())),
+        None => (StatusCode::NOT_FOUND, "no such page").into_response(),
     }
 }
 
@@ -1005,14 +1038,15 @@ async fn list_json(
     .into_response()
 }
 
-/// The cluster to switch to, and the tab to show after.
+/// The cluster to switch to, and the list page to show after.
 #[derive(Debug, Deserialize)]
 struct SwitchForm {
     name: String,
-    tab: Option<String>,
+    listing: Option<String>,
 }
 
-/// Switches the UI to another cluster in the config, then shows `tab` of it (design D3).
+/// Switches the UI to another cluster in the config, then shows `listing` of it
+/// (openspec change `web-ui-cluster-switcher`, design D3).
 async fn switch_cluster(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -1021,13 +1055,13 @@ async fn switch_cluster(
     if !app.switch(&form.name) {
         return (StatusCode::NOT_FOUND, "no such cluster in the config").into_response();
     }
-    // the namespace belongs to the old cluster, so only the tab carries over
-    let tab = form
-        .tab
+    // the namespace belongs to the old cluster, so only the list page carries over
+    let location = form
+        .listing
         .as_deref()
-        .and_then(Tab::parse)
-        .unwrap_or(Tab::Nodes);
-    let location = format!("/?tab={}", tab.id());
+        .and_then(Listing::parse_id)
+        .unwrap_or(Listing::Nodes)
+        .path();
     match headers.contains_key("hx-request") {
         true => (StatusCode::OK, [("HX-Redirect", location)]).into_response(),
         false => Redirect::to(&location).into_response(),
@@ -1476,27 +1510,33 @@ mod tests {
 
     #[tokio::test]
     async fn page_renders_the_shell_and_escapes_node_names() {
-        let body = get_ok(&app(), "/").await;
+        let body = get_ok(&app(), "/cluster/nodes").await;
         assert!(body.contains("<title>skate · prod</title>"), "{body}");
         assert!(body.contains(r#"src="/static/htmx.min.js""#));
         assert!(body.contains(r#"src="/static/sse.min.js""#));
         assert!(body.contains(r#"src="/static/idiomorph-ext.min.js""#));
         assert!(body.contains(r#"hx-boost="true" hx-ext="sse, morph" sse-connect="/events""#));
-        // refreshes morph the tab rather than replace it, so a link being clicked survives
+        // refreshes morph the page rather than replace it, so a link being clicked survives
         assert!(body.contains(
             r#"hx-get="/fragments/nodes" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML""#
         ));
         assert!(!body.contains("every 5s"), "no more polling");
         assert!(body.contains("n1&lt;script&gt;"), "{body}");
         assert!(!body.contains("n1<script>"));
-        // a link per tab, the nodes tab current (handlebars escapes `=`; browsers decode it)
+        // a sidebar link per list page, Nodes current, under its group
         assert!(
             body.contains(
-                r#"<a href="/?tab&#x3D;nodes" class="active" aria-current="page">Nodes</a>"#
+                r#"<a class="sidebar__link" href="/cluster/nodes" aria-current="page">Nodes</a>"#
             ),
             "{body}"
         );
-        assert!(body.contains(r#"<a href="/?tab&#x3D;workloads">Workloads</a>"#));
+        assert!(
+            body.contains(
+                r#"<a class="sidebar__link" href="/workloads/deployments">Deployments</a>"#
+            )
+        );
+        assert_eq!(body.matches(r#"aria-current="page""#).count(), 1, "{body}");
+        assert!(body.contains(r#"<summary class="sidebar__heading">Workloads</summary>"#));
         // every namespace in the snapshot is an option, none chosen
         assert!(body.contains(r#"<option value="">All</option>"#));
         assert!(body.contains(r#"<option value="skate">skate</option>"#));
@@ -1504,25 +1544,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn page_keeps_the_tab_and_namespace_in_its_links_and_form() {
-        let body = get_ok(&app(), "/?tab=workloads&namespace=web").await;
+    async fn page_keeps_the_namespace_in_its_links_and_forms() {
+        let body = get_ok(&app(), "/workloads/deployments?namespace=web").await;
         assert!(
             body.contains(
-                r#"<a href="/?tab&#x3D;workloads&amp;namespace&#x3D;web" class="active""#
+                r#"<a class="sidebar__link" href="/workloads/deployments?namespace&#x3D;web" aria-current="page">"#
             ),
             "{body}"
         );
-        assert!(body.contains(r#"<a href="/?tab&#x3D;config&amp;namespace&#x3D;web">Config</a>"#));
-        assert!(body.contains(r#"<input type="hidden" name="tab" value="workloads">"#));
+        assert!(body.contains(
+            r#"<a class="sidebar__link" href="/config/configmaps?namespace&#x3D;web">ConfigMaps</a>"#
+        ));
+        assert!(body.contains(r#"<input type="hidden" name="listing" value="deployments">"#));
+        assert!(body.contains(
+            r#"action="/workloads/deployments" method="get" hx-get="/workloads/deployments""#
+        ));
         assert!(body.contains(r#"<option value="web" selected>web</option>"#));
         assert!(
-            body.contains(r#"hx-get="/fragments/workloads?namespace&#x3D;web""#),
+            body.contains(r#"hx-get="/fragments/deployments?namespace&#x3D;web""#),
             "{body}"
         );
-        // the tab's body is inline
-        assert!(body.contains("<h2>Deployments</h2>"), "{body}");
+        // the page's table is inline, and only its own kind
+        assert!(
+            body.contains(r#"<h2 class="card__title">Deployments</h2>"#),
+            "{body}"
+        );
+        assert!(
+            !body.contains(r#"<h2 class="card__title">Pods</h2>"#),
+            "{body}"
+        );
         // a chosen namespace with nothing in it stays selectable
-        let body = get_ok(&app(), "/?tab=storage&namespace=empty").await;
+        let body = get_ok(&app(), "/storage/pvcs?namespace=empty").await;
         assert!(body.contains(r#"<option value="empty" selected>empty</option>"#));
         assert!(
             body.contains("No PersistentVolumeClaims in empty."),
@@ -1533,10 +1585,18 @@ mod tests {
     #[tokio::test]
     async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
         let body = get_ok(&app(), "/view/deployment/web/api").await;
-        assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+        assert!(
+            body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+            "{body}"
+        );
+        // no action is open, so neither is the dialog
+        assert!(
+            body.contains(r#"<dialog class="dialog" id="action-dialog">"#),
+            "{body}"
+        );
         assert!(
             body.contains(
-                r#"<a href="/?tab&#x3D;workloads&amp;namespace&#x3D;web" class="active""#
+                r#"<a class="sidebar__link" href="/workloads/deployments?namespace&#x3D;web" aria-current="page">"#
             ),
             "{body}"
         );
@@ -1548,10 +1608,10 @@ mod tests {
         );
         for want in [
             "<tr><th>READY</th><td>1/2</td></tr>",
-            "<h2>Pods</h2>",
-            r#"<a href="/view/pod/web/api-1">api-1</a>"#,
-            r#"<a href="/view/pod/web/api-2">api-2</a>"#,
-            "<h2>Manifest</h2>",
+            r#"<h2 class="card__title">Pods</h2>"#,
+            r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
+            r#"<a class="table__link" href="/view/pod/web/api-2">api-2</a>"#,
+            r#"<h2 class="card__title">Manifest</h2>"#,
             "kind: Deployment",
             "name: api",
         ] {
@@ -1567,16 +1627,19 @@ mod tests {
 
     #[tokio::test]
     async fn pages_load_the_script_and_carry_the_offline_badge() {
-        let body = get_ok(&app(), "/").await;
+        let body = get_ok(&app(), "/cluster/nodes").await;
         assert!(
             body.contains(r#"<script src="/static/ui.js" defer></script>"#),
             "{body}"
         );
         assert!(
-            body.contains(r#"<span class="offline-badge" role="status">"#),
+            body.contains(r#"<span class="app-bar__offline" role="status">"#),
             "{body}"
         );
-        assert!(!body.contains("data-logs"), "no logs on a tab: {body}");
+        assert!(
+            !body.contains("data-logs"),
+            "no logs on a list page: {body}"
+        );
     }
 
     #[tokio::test]
@@ -1588,23 +1651,23 @@ mod tests {
             let body = get_ok(&app(), path).await;
             let view = body
                 .find(&format!(
-                    r#"<section class="logs" data-logs="{logs}" hidden>"#
+                    r#"<section class="logs card" data-logs="{logs}" hidden>"#
                 ))
                 .unwrap_or_else(|| panic!("{path}: {body}"));
             // after the container that snapshots replace, so a refresh never cuts a stream
-            let tab = body.find(r#"<div id="tab""#).unwrap();
-            let tab_end = tab + body[tab..].find("\n</div>\n").unwrap();
-            assert!(view > tab_end, "{path}: {body}");
+            let part = body.find(r#"<div id="view""#).unwrap();
+            let part_end = part + body[part..].find("\n</div>\n").unwrap();
+            assert!(view > part_end, "{path}: {body}");
             for control in ["data-tail", "data-pause", "data-download", "data-output"] {
                 assert!(body.contains(control), "{path}: missing {control}");
             }
             // nothing streams until the user asks
             assert!(
-                body.contains(r#"<button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
+                body.contains(r#"<button type="button" class="button button--small" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
                 "{path}: {body}"
             );
             assert!(
-                body.contains(r#"<div id="log-panel" data-panel hidden>"#),
+                body.contains(r#"<div class="logs__panel" id="log-panel" data-panel hidden>"#),
                 "{path}"
             );
         }
@@ -1638,7 +1701,7 @@ mod tests {
             body.contains("Deployment web/gone doesn&#x27;t exist."),
             "{body}"
         );
-        assert!(!body.contains("<h2>Manifest</h2>"));
+        assert!(!body.contains(r#"<h2 class="card__title">Manifest</h2>"#));
     }
 
     #[tokio::test]
@@ -1660,34 +1723,36 @@ mod tests {
 
     #[tokio::test]
     async fn list_names_link_to_detail_pages_except_secrets() {
-        let body = get_ok(&app(), "/fragments/workloads").await;
-        assert!(
-            body.contains(r#"<a href="/view/deployment/web/api">api</a>"#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"<a href="/view/pod/web/api-1">api-1</a>"#),
-            "{body}"
-        );
-        let body = get_ok(&app(), "/fragments/networking").await;
-        assert!(
-            body.contains(r#"<a href="/view/service/web/api">api</a>"#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#"<a href="/view/ingress/web/api">api</a>"#),
-            "{body}"
-        );
-        let body = get_ok(&app(), "/fragments/storage").await;
-        assert!(
-            body.contains(r#"<a href="/view/pvc/web/db-data">db-data</a>"#),
-            "{body}"
-        );
-        let body = get_ok(&app(), "/fragments/config").await;
-        assert!(
-            body.contains(r#"<a href="/view/configmap/web/app-config">app-config</a>"#),
-            "{body}"
-        );
+        for (fragment, want) in [
+            (
+                "deployments",
+                r#"<a class="table__link" href="/view/deployment/web/api">api</a>"#,
+            ),
+            (
+                "pods",
+                r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
+            ),
+            (
+                "services",
+                r#"<a class="table__link" href="/view/service/web/api">api</a>"#,
+            ),
+            (
+                "ingresses",
+                r#"<a class="table__link" href="/view/ingress/web/api">api</a>"#,
+            ),
+            (
+                "pvcs",
+                r#"<a class="table__link" href="/view/pvc/web/db-data">db-data</a>"#,
+            ),
+            (
+                "configmaps",
+                r#"<a class="table__link" href="/view/configmap/web/app-config">app-config</a>"#,
+            ),
+        ] {
+            let body = get_ok(&app(), &format!("/fragments/{fragment}")).await;
+            assert!(body.contains(want), "{fragment}: missing {want}: {body}");
+        }
+        let body = get_ok(&app(), "/fragments/secrets").await;
         assert!(
             body.contains("<td>db</td>"),
             "secret names aren't links: {body}"
@@ -1892,9 +1957,9 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
 
     #[tokio::test]
     async fn the_header_offers_every_cluster_and_names_the_shown_one() {
-        let body = get_ok(&switchable(), "/").await;
+        let body = get_ok(&switchable(), "/cluster/nodes").await;
         assert!(body.contains("<title>skate · prod</title>"), "{body}");
-        assert!(body.contains(r#"<form class="cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">"#), "{body}");
+        assert!(body.contains(r#"<form class="app-bar__cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">"#), "{body}");
         assert!(
             body.contains(r#"<option value="prod" selected>prod</option>"#),
             "{body}"
@@ -1909,12 +1974,12 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
     async fn switching_shows_the_new_cluster_everywhere() {
         let app = switchable();
         let origin = format!("http://127.0.0.1:{PORT}");
-        let r = switch_request(Some(&origin), true, "name=lab&tab=workloads");
+        let r = switch_request(Some(&origin), true, "name=lab&listing=pods");
         let (status, h, _) = send(&app, r).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(h["HX-Redirect"], "/?tab=workloads");
+        assert_eq!(h["HX-Redirect"], "/workloads/pods");
 
-        let body = get_ok(&app, "/?tab=workloads").await;
+        let body = get_ok(&app, "/workloads/pods").await;
         assert!(body.contains("<title>skate · lab</title>"), "{body}");
         assert!(
             body.contains(r#"<option value="lab" selected>lab</option>"#),
@@ -1936,7 +2001,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         let r = switch_request(Some(&origin), false, "name=prod");
         let (status, h, _) = send(&app, r).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
-        assert_eq!(h[header::LOCATION], "/?tab=nodes");
+        assert_eq!(h[header::LOCATION], "/cluster/nodes");
         assert_eq!(app.snapshot.get().cluster, "prod");
     }
 
@@ -1990,51 +2055,138 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
     }
 
     #[tokio::test]
-    async fn unknown_tabs_and_kinds_are_404() {
-        for path in ["/?tab=nope", "/fragments/nope", "/api/nope"] {
+    async fn unknown_pages_and_kinds_are_404() {
+        for path in [
+            "/?tab=nope",
+            "/workloads/nope",
+            "/network/deployments",
+            "/fragments/nope",
+            "/fragments/workloads",
+            "/api/nope",
+        ] {
             let r = authed(Method::GET, path).body(Body::empty()).unwrap();
             assert_eq!(send(&app(), r).await.0, StatusCode::NOT_FOUND, "{path}");
         }
     }
 
     #[tokio::test]
-    async fn workloads_tab_lists_deployments_and_pods_with_their_node() {
-        let body = get_ok(&app(), "/fragments/workloads").await;
+    async fn the_root_and_former_tab_urls_redirect_to_list_pages() {
+        for (path, status, location) in [
+            ("/", StatusCode::TEMPORARY_REDIRECT, "/cluster/nodes"),
+            (
+                "/?namespace=web",
+                StatusCode::TEMPORARY_REDIRECT,
+                "/cluster/nodes?namespace=web",
+            ),
+            (
+                "/?tab=nodes",
+                StatusCode::PERMANENT_REDIRECT,
+                "/cluster/nodes",
+            ),
+            (
+                "/?tab=workloads&namespace=web",
+                StatusCode::PERMANENT_REDIRECT,
+                "/workloads/deployments?namespace=web",
+            ),
+            (
+                "/?tab=networking&namespace=web",
+                StatusCode::PERMANENT_REDIRECT,
+                "/network/services?namespace=web",
+            ),
+            (
+                "/?tab=storage",
+                StatusCode::PERMANENT_REDIRECT,
+                "/storage/pvcs",
+            ),
+            (
+                "/?tab=config",
+                StatusCode::PERMANENT_REDIRECT,
+                "/config/configmaps",
+            ),
+        ] {
+            let r = authed(Method::GET, path).body(Body::empty()).unwrap();
+            let (got, h, _) = send(&app(), r).await;
+            assert_eq!(got, status, "{path}");
+            assert_eq!(h[header::LOCATION], location, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_list_page_shows_only_its_own_kind() {
+        for listing in Listing::ALL {
+            let body = get_ok(&app(), &listing.path()).await;
+            let current = format!(
+                r#"<a class="sidebar__link" href="{}" aria-current="page">{}</a>"#,
+                listing.path(),
+                listing.label()
+            );
+            assert!(body.contains(&current), "{listing:?}: {body}");
+            let headings = body.matches(r#"<h2 class="card__title">"#).count();
+            match listing {
+                // the nodes page is one table with no heading of its own
+                Listing::Nodes => assert_eq!(headings, 0, "{body}"),
+                _ => assert_eq!(headings, 1, "{listing:?}: {body}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_pages_list_deployments_and_pods_with_their_node() {
+        let body = get_ok(&app(), "/fragments/deployments").await;
         assert!(!body.contains("<html"), "a fragment, not a page");
         for want in [
-            "<h2>Deployments</h2>",
+            r#"<h2 class="card__title">Deployments</h2>"#,
             "<th>READY</th>",
-            r#"<a href="/view/deployment/web/api">api</a></td><td>1/2</td>"#,
-            "<h2>Pods</h2>",
-            "<th>NODE</th>",
-            r#"<a href="/view/pod/web/api-1">api-1</a></td>"#,
-            "<td>Exited</td>",
-            "<td>n1&lt;script&gt;</td>",
-            "No DaemonSets.",
-            "No CronJobs.",
+            // a status-like cell is a chip with its tone (design D6)
+            r#"<a class="table__link" href="/view/deployment/web/api">api</a></td><td><span class="chip chip--warn">1/2</span></td>"#,
             "Updated ",
         ] {
             assert!(body.contains(want), "missing {want}: {body}");
         }
+        let body = get_ok(&app(), "/fragments/pods").await;
+        for want in [
+            r#"<h2 class="card__title">Pods</h2>"#,
+            "<th>NODE</th>",
+            r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a></td>"#,
+            r#"<td><span class="chip chip--neutral">Exited</span></td>"#,
+            "<td>n1&lt;script&gt;</td>",
+        ] {
+            assert!(body.contains(want), "missing {want}: {body}");
+        }
+        assert!(
+            get_ok(&app(), "/fragments/daemonsets")
+                .await
+                .contains("No DaemonSets.")
+        );
+        assert!(
+            get_ok(&app(), "/fragments/cronjobs")
+                .await
+                .contains("No CronJobs.")
+        );
         // skate's own pods only with the skate namespace chosen
         assert!(!body.contains("coredns"), "{body}");
-        let body = get_ok(&app(), "/fragments/workloads?namespace=skate").await;
+        let body = get_ok(&app(), "/fragments/pods?namespace=skate").await;
         assert!(body.contains(r#">coredns</a></td>"#), "{body}");
         assert!(!body.contains("api-1"), "{body}");
     }
 
     #[tokio::test]
-    async fn networking_storage_and_config_tabs_list_their_kinds() {
-        let body = get_ok(&app(), "/fragments/networking?namespace=web").await;
-        assert!(body.contains("<h2>Services</h2>") && body.contains("<h2>Ingresses</h2>"));
+    async fn network_storage_and_config_pages_list_their_kinds() {
+        let body = get_ok(&app(), "/fragments/services?namespace=web").await;
+        assert!(
+            body.contains(r#"<h2 class="card__title">Services</h2>"#)
+                && !body.contains(r#"<h2 class="card__title">Ingresses</h2>"#)
+        );
+        let body = get_ok(&app(), "/fragments/ingresses?namespace=web").await;
         assert!(body.contains("<td>example.com</td>"), "{body}");
-        let body = get_ok(&app(), "/fragments/storage").await;
+        let body = get_ok(&app(), "/fragments/pvcs").await;
         assert!(
             body.contains(r#">db-data</a></td><td>skate-local</td>"#),
             "{body}"
         );
-        let body = get_ok(&app(), "/fragments/config").await;
+        let body = get_ok(&app(), "/fragments/configmaps").await;
         assert!(body.contains(r#">app-config</a></td>"#), "{body}");
+        let body = get_ok(&app(), "/config/secrets").await;
         assert!(body.contains("<th>KEYS</th>"), "{body}");
         assert!(body.contains("<td>password</td>"), "{body}");
         assert!(!body.contains("hunter2"), "no secret values: {body}");
@@ -2051,7 +2203,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         for want in [
             "n1&lt;script&gt;",
             "cordoned",
-            "status-healthy",
+            "chip chip--good",
             "12% of 4 CPUs",
             "1.0 GiB of 4.0 GiB",
             "30.0 GiB free of 40.0 GiB",
@@ -2070,10 +2222,10 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             .unwrap();
         let (_, _, body) = send(&app, r).await;
         assert!(body.contains("Waiting for the first refresh"), "{body}");
-        let body = get_ok(&app, "/fragments/workloads").await;
+        let body = get_ok(&app, "/fragments/deployments").await;
         assert!(body.contains("Waiting for the first refresh"), "{body}");
         assert!(
-            !body.contains("<h2>"),
+            !body.contains("<h2"),
             "no empty tables before a refresh: {body}"
         );
 
@@ -2613,7 +2765,15 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             let app = with_runner(&Scripted::answering(Ok(None)));
             let body = get_ok(&app, "/actions/deployment/web/api/restart").await;
             assert!(body.contains("<title>skate · prod</title>"), "{body}");
-            assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+            assert!(
+                body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+                "{body}"
+            );
+            // the dialog is open in the page, as there's no script to make it modal
+            assert!(
+                body.contains(r#"<dialog class="dialog" id="action-dialog" open>"#),
+                "{body}"
+            );
             assert!(
                 body.contains("Restart Deployment web/api on prod?"),
                 "{body}"
@@ -2778,7 +2938,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             );
             assert!(
                 body.contains(
-                    r#"<a href="/?tab&#x3D;config&amp;namespace&#x3D;web">Back to Config</a>"#
+                    r#"<a class="button" href="/config/configmaps?namespace&#x3D;web" data-dialog-close>Back to ConfigMaps</a>"#
                 ),
                 "{body}"
             );
@@ -2941,7 +3101,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             );
             assert!(
                 body.contains(
-                    r#"<a class="button danger" href="/actions/deployment/web/api/delete""#
+                    r#"<a class="button button--danger" href="/actions/deployment/web/api/delete""#
                 ),
                 "{body}"
             );

@@ -21,8 +21,11 @@ fn main() {
     ui_script();
 }
 
-/// The compiler for `src/ui/ts/`, from npm's dev dependencies.
-const TYPESCRIPT: &str = "node_modules/typescript/package.json";
+/// The compilers for `src/ui/ts/` and `src/ui/scss/`, from npm's dev dependencies.
+const COMPILERS: &[&str] = &[
+    "node_modules/typescript/package.json",
+    "node_modules/sass/package.json",
+];
 
 /// npm files `skate ui` embeds, and where they go under `src/ui/static/`.
 const UI_ASSETS: &[(&str, &str)] = &[
@@ -41,7 +44,10 @@ const UI_ASSETS: &[(&str, &str)] = &[
 /// `npm ci` first when `node_modules` is missing. Writes only files whose contents differ,
 /// so an unchanged build doesn't mark the package dirty and rebuild forever.
 fn ui_assets() {
-    let needed = UI_ASSETS.iter().map(|(from, _)| *from).chain([TYPESCRIPT]);
+    let needed = UI_ASSETS
+        .iter()
+        .map(|(from, _)| *from)
+        .chain(COMPILERS.iter().copied());
     if needed.clone().any(|from| !Path::new(from).exists()) {
         let status = Command::new("npm")
             .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
@@ -67,39 +73,62 @@ fn ui_assets() {
     }
 }
 
-/// Compiles `src/ui/ts/` to `src/ui/static/ui.js` with `npm run build`, but only when a
-/// source is newer than `ui.js`: rewriting it on every build would make cargo see a change
-/// and build again next time. Where npm can't run (a cross container, the Lima VM) it uses
-/// the `ui.js` that's there, which the host built.
+/// Sources `npm run build` compiles, and what it writes under `src/ui/static/`.
+const UI_SOURCES: &[&str] = &["src/ui/ts", "src/ui/scss"];
+const UI_OUTPUTS: &[&str] = &["src/ui/static/ui.js", "src/ui/static/skate.css"];
+
+/// Compiles `src/ui/ts/` to `ui.js` and `src/ui/scss/` to `skate.css` with `npm run build`,
+/// but only when a source is newer than an output: rewriting them on every build would make
+/// cargo see a change and build again next time. Where npm can't run (a cross container,
+/// the Lima VM) it uses the outputs that are there, which the host built.
 fn ui_script() {
-    let out = Path::new("src/ui/static/ui.js");
-    let newest_source = std::fs::read_dir("src/ui/ts")
-        .expect("failed to read src/ui/ts")
-        .filter_map(|e| e.ok()?.metadata().ok()?.modified().ok())
+    let newest_source = UI_SOURCES
+        .iter()
+        .filter_map(|dir| newest(Path::new(dir)))
         .max();
-    let built = std::fs::metadata(out).and_then(|m| m.modified()).ok();
-    let stale = match (newest_source, built) {
+    let oldest_output = UI_OUTPUTS
+        .iter()
+        .map(|out| std::fs::metadata(out).and_then(|m| m.modified()).ok())
+        .collect::<Option<Vec<_>>>()
+        .and_then(|times| times.into_iter().min());
+    let stale = match (newest_source, oldest_output) {
         (Some(source), Some(built)) => source > built,
         _ => true,
     };
     if !stale {
         return;
     }
+    let all_built = UI_OUTPUTS.iter().all(|out| Path::new(out).exists());
     match Command::new("npm")
         .args(["run", "--silent", "build"])
         .status()
     {
         Ok(s) if s.success() => {}
-        Ok(s) => panic!("compiling the UI's TypeScript with `npm run build` failed ({s})"),
-        Err(e) if out.exists() => {
+        Ok(s) => panic!("compiling the UI's TypeScript and SCSS with `npm run build` failed ({s})"),
+        Err(e) if all_built => {
             println!(
-                "cargo:warning=npm could not run ({e}); using the existing {}",
-                out.display()
+                "cargo:warning=npm could not run ({e}); using the existing ui.js and skate.css"
             )
         }
         Err(e) => panic!(
-            "src/ui/static/ui.js is missing and `npm` could not run ({e}); \
+            "src/ui/static/ui.js or skate.css is missing and `npm` could not run ({e}); \
              install Node.js and run `npm ci && npm run build` in the repository root"
         ),
     }
+}
+
+/// The newest modification time of any file under `dir`.
+fn newest(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            if meta.is_dir() {
+                newest(&e.path())
+            } else {
+                meta.modified().ok()
+            }
+        })
+        .max()
 }

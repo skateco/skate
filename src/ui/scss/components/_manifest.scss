@@ -1,0 +1,10 @@
+@use "../abstracts" as *;
+
+.manifest {
+  @include font("xs", "normal", $font-mono);
+
+  margin: 0;
+  padding: space(3) space(4);
+  background: var(--sunken);
+  overflow-x: auto;
+}

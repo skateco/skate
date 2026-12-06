@@ -1,0 +1,10 @@
+@use "../abstracts" as *;
+
+.icon {
+  width: size("icon");
+  height: size("icon");
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 2;
+  stroke-linecap: round;
+}

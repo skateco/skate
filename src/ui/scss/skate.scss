@@ -1,0 +1,18 @@
+// The stylesheet for `skate ui`, compiled to src/ui/static/skate.css by `npm run build`.
+// Only @use lines, in cascade order. Structure and rules: openspec change web-ui-layout, D4.
+@use "base/theme";
+@use "base/reset";
+@use "base/type";
+@use "layout/shell";
+@use "layout/app-bar";
+@use "layout/sidebar";
+@use "components/card";
+@use "components/table";
+@use "components/chip";
+@use "components/button";
+@use "components/icon";
+@use "components/dialog";
+@use "components/confirm";
+@use "components/manifest";
+@use "components/logs";
+@use "components/spinner";

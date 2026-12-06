@@ -2,7 +2,7 @@
 //! `web-ui-actions`). A `GET` shows the confirm step and a `POST` runs the action, on the
 //! cluster the confirm step named, one action at a time, in a task a closed page can't
 //! cancel.
-use super::views::{self, Kind, Tab};
+use super::views::{self, Kind, Listing};
 use super::{AppState, UiDeps, html};
 use crate::api;
 use crate::config::Config;
@@ -157,7 +157,7 @@ impl Pending {
     /// The page the action is taken from.
     fn back(&self) -> (String, &'static str) {
         match &self.target {
-            Target::Node(_) => ("/?tab=nodes".to_string(), "Back to nodes"),
+            Target::Node(_) => (Listing::Nodes.path(), "Back to nodes"),
             Target::Object {
                 kind,
                 namespace,
@@ -178,8 +178,8 @@ impl Pending {
                 },
                 Verb::Delete,
             ) => Some((
-                format!("/?{}", views::view_query(kind.tab(), namespace)),
-                format!("Back to {}", kind.tab().label()),
+                kind.listing().url(namespace),
+                format!("Back to {}", kind.listing().label()),
             )),
             _ => None,
         }
@@ -493,7 +493,7 @@ impl AppState {
             return (status, Html(panel)).into_response();
         }
         let page = match &pending.target {
-            Target::Node(_) => self.page_with(Tab::Nodes, &Default::default(), panel),
+            Target::Node(_) => self.page_with(Listing::Nodes, &Default::default(), panel),
             Target::Object {
                 kind,
                 namespace,

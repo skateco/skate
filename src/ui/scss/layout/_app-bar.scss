@@ -1,0 +1,73 @@
+@use "../abstracts" as *;
+
+.app-bar {
+  grid-area: bar;
+  position: sticky;
+  top: 0;
+  z-index: z("header");
+  display: flex;
+  flex-wrap: wrap;
+  gap: space(2) space(4);
+  align-items: center;
+  min-height: size("bar");
+  padding: space(2) space(4);
+  background: var(--bar);
+  color: var(--on-bar);
+
+  &__menu {
+    display: none;
+    padding: space(1);
+    color: inherit;
+    background: none;
+    border: 0;
+    border-radius: radius("sm");
+    cursor: pointer;
+
+    &:hover { background: color-mix(in srgb, var(--on-bar) 12%, transparent); }
+  }
+
+  &__brand {
+    font-weight: 700;
+    font-size: font-size("lg");
+    color: inherit;
+    text-decoration: none;
+  }
+
+  &__cluster select,
+  &__namespace select {
+    @include control;
+
+    color: inherit;
+    background: color-mix(in srgb, var(--on-bar) 8%, transparent);
+    border-color: color-mix(in srgb, var(--on-bar) 20%, transparent);
+    padding: space(1) space(2);
+
+    &:hover,
+    &:focus { border-color: var(--on-bar-muted); }
+  }
+
+  // the open list is drawn by the browser in the page's colours
+  option {
+    color: var(--fg);
+    background: var(--surface);
+  }
+
+  &__offline {
+    display: none;
+    color: var(--bad);
+    font-weight: 600;
+
+    [data-offline] & { display: inline; }
+  }
+
+  &__namespace {
+    margin-left: auto;
+    color: var(--on-bar-muted);
+
+    select { margin-left: space(1.5); }
+  }
+}
+
+:root[data-js] .app-bar__menu {
+  @include below("md") { display: inline-flex; }
+}

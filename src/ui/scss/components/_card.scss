@@ -1,0 +1,21 @@
+// A surface holding one table or block of content.
+@use "../abstracts" as *;
+
+.card {
+  @include hairline;
+
+  background: var(--surface);
+  border-radius: radius("md");
+  overflow-x: auto;
+
+  & + & { margin-top: space(5); }
+
+  &__title {
+    @include hairline(bottom);
+
+    font-size: font-size("md");
+    padding: space(3) space(4);
+  }
+
+  &__body { padding: space(3) space(4); }
+}

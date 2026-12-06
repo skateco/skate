@@ -1,0 +1,54 @@
+{
+  "extends": "stylelint-config-standard-scss",
+  "rules": {
+    "scss/dollar-variable-empty-line-before": null,
+    "max-nesting-depth": [
+      2,
+      {
+        "ignore": [
+          "pseudo-classes"
+        ],
+        "ignoreAtRules": [
+          "include",
+          "media"
+        ]
+      }
+    ],
+    "selector-class-pattern": [
+      "^[a-z][a-z0-9]*(-[a-z0-9]+)*(__[a-z0-9]+(-[a-z0-9]+)*)?(--[a-z0-9]+(-[a-z0-9]+)*)?$",
+      {
+        "message": "Use BEM in kebab-case: block, block__element or block--modifier"
+      }
+    ],
+    "color-no-hex": true,
+    "color-named": "never",
+    "unit-disallowed-list": [
+      [
+        "px"
+      ],
+      {
+        "message": "Use a token from abstracts/_tokens.scss instead of px"
+      }
+    ],
+    "declaration-block-no-redundant-longhand-properties": [
+      true,
+      {
+        "ignoreShorthands": [
+          "grid-template"
+        ]
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": [
+        "src/ui/scss/abstracts/**/*.scss",
+        "src/ui/scss/base/_theme.scss"
+      ],
+      "rules": {
+        "color-no-hex": null,
+        "unit-disallowed-list": null
+      }
+    }
+  ]
+}

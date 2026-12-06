@@ -1,0 +1,3 @@
+// Everything a partial needs: `@use "../abstracts" as *;`. Emits no CSS.
+@forward "tokens";
+@forward "mixins";

@@ -1,20 +1,22 @@
 {{> status}}
 {{#if nodes}}
-<table>
-<thead><tr><th>Node</th><th>Status</th><th class="num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+<div class="card">
+<table class="table">
+<thead><tr><th>Node</th><th>Status</th><th class="table__num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{#each nodes}}
 <tr>
-<td class="name">{{name}}{{#if cordoned}} <span class="badge">cordoned</span>{{/if}}</td>
-<td><span class="status status-{{status_class}}">{{status}}</span>{{#if message}}<div class="message">{{message}}</div>{{/if}}</td>
-<td class="num">{{pods}}</td>
+<td class="table__name">{{name}}{{#if cordoned}} <span class="chip chip--warn">cordoned</span>{{/if}}</td>
+<td><span class="chip chip--{{tone}}">{{status}}</span>{{#if message}}<div class="table__note">{{message}}</div>{{/if}}</td>
+<td class="table__num">{{pods}}</td>
 <td>{{cpu}}</td>
 <td>{{memory}}</td>
 <td>{{disk}}</td>
 <td>{{skatelet}}</td>
-<td>{{#with action}}<a class="button" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>{{/with}}</td>
+<td>{{#with action}}<a class="button button--small" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>{{/with}}</td>
 </tr>
 {{/each}}
 </tbody>
 </table>
-{{else}}{{#if taken_at}}<p>This cluster has no nodes.</p>{{/if}}{{/if}}
+</div>
+{{else}}{{#if taken_at}}<p class="empty">This cluster has no nodes.</p>{{/if}}{{/if}}

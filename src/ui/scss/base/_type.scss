@@ -1,0 +1,37 @@
+@use "../abstracts" as *;
+
+h1,
+h2 {
+  margin: 0;
+  font-weight: 600;
+}
+
+code { font-family: $font-mono; }
+
+a { color: var(--accent); }
+
+.page-title {
+  font-size: font-size("xl");
+  margin-bottom: space(4);
+}
+
+.status-line {
+  color: var(--muted);
+  font-size: font-size("xs");
+  margin: 0 0 space(3);
+}
+
+.notice {
+  white-space: pre-line;
+  margin: 0 0 space(3);
+
+  &--error { color: var(--bad); }
+  &--warn { color: var(--warn); }
+}
+
+.empty {
+  color: var(--muted);
+  margin: 0;
+}
+
+.visually-hidden { @include visually-hidden; }

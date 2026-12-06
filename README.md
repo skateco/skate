@@ -412,12 +412,15 @@ link carries a token that changes on every run; anyone with the link can see the
 so don't share it. The UI refreshes the cluster every 5 seconds (`--refresh-interval`),
 and each refresh connects to every node over SSH, as `skate get` does.
 
-The UI has a tab each for nodes, workloads (Deployments, DaemonSets, CronJobs and pods),
-networking (Services and Ingresses), storage (PVCs) and config (ConfigMaps, and Secrets by
-name and key, never their values), with the same columns as `skate get`. A namespace
-filter applies to every tab; like `skate get`, it hides skate's own `skate` namespace
-unless you choose it. The tab and namespace are in the address, so a view can be reloaded
-or bookmarked. Open pages update after each refresh without reloading.
+Each kind has its own page, reached from the sidebar's groups: Cluster (Nodes), Workloads
+(Deployments, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs)
+and Config (ConfigMaps, and Secrets by name and key, never their values). Each shows the
+same columns as `skate get`, with statuses as coloured chips. A namespace filter in the
+header applies to every page; like `skate get`, it hides skate's own `skate` namespace
+unless you choose it. The page and namespace are in the address (`/workloads/pods?namespace=web`),
+so a view can be reloaded or bookmarked; links to the old `/?tab=` addresses redirect.
+Open pages update after each refresh without reloading. On a narrow screen the sidebar
+opens from the menu button.
 
 Each name in a list opens its detail page: its row, its manifest as applied (as
 `skate get -o yaml --neat` prints it), and for a workload or PVC the pods behind it and the
@@ -433,14 +436,14 @@ cluster they started on. It doesn't change your config or the CLI's current cont
 
 The UI can also make everyday changes, each the same as its CLI command:
 
-- **Cordon** or **Uncordon** a node, from the Nodes tab (`skate cordon`/`uncordon`).
+- **Cordon** or **Uncordon** a node, from the Nodes page (`skate cordon`/`uncordon`).
 - **Restart** a Deployment or DaemonSet (`skate rollout restart`).
 - **Run now** a CronJob (`skate create job --from cronjob/<name>`). It starts the run
   and doesn't wait for it to finish.
 - **Delete** a Deployment, DaemonSet, CronJob, Service, Ingress, ConfigMap or PVC
   (`skate delete`). As with the CLI, a PVC that a pod mounts isn't deleted.
 
-Every action asks you to confirm it first, naming the cluster; a delete also needs the
+Every action asks you to confirm it first, in a dialog naming the cluster; a delete also needs the
 object's name typed. An action runs on the cluster its confirm step named, and is refused
 if the UI has switched cluster since. One action runs at a time, and closing the page
 doesn't stop one that has started. A restart's scheduler output prints in the terminal
@@ -452,7 +455,9 @@ an optional `?namespace=`.
 
 Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
 npm, and the build copies them into the binary (`npm ci` runs on its own if
-`node_modules` is missing). The built binary doesn't need them.
+`node_modules` is missing). The build also compiles the UI's TypeScript (`src/ui/ts/`) and
+SCSS (`src/ui/scss/`) with `npm run build`; `npm run lint` checks the SCSS. The built
+binary doesn't need any of them.
 
 ## Exporting resources
 

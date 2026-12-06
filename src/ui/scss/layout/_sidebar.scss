@@ -1,0 +1,82 @@
+@use "../abstracts" as *;
+
+.sidebar {
+  @include hairline(right);
+
+  grid-area: nav;
+  position: sticky;
+  top: size("bar");
+  height: calc(100vh - #{size("bar")});
+  overflow-y: auto;
+  padding: space(3) space(2);
+  background: var(--surface);
+
+  @include below("md") {
+    position: static;
+    height: auto;
+    border-right: 0;
+  }
+
+  &__group + &__group { margin-top: space(2); }
+
+  &__heading {
+    padding: space(1) space(3);
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker { display: none; }
+  }
+
+  &__links {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  &__link {
+    display: block;
+    padding: space(1.5) space(3);
+    border-left: size("marker") solid transparent;
+    border-radius: 0 radius("sm") radius("sm") 0;
+    color: var(--fg);
+    text-decoration: none;
+
+    &:hover { background: color-mix(in srgb, var(--fg) 6%, transparent); }
+
+    &[aria-current="page"] {
+      border-left-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+  }
+}
+
+// The drawer, below `md` with the script.
+@include below("md") {
+  :root[data-js] .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: z("drawer");
+    width: size("sidebar");
+    height: auto;
+    box-shadow: 0 0 space(6) var(--shadow);
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0.2s;
+
+    @media (prefers-reduced-motion: reduce) { transition: none; }
+  }
+
+  :root[data-js] [data-drawer-open] .sidebar {
+    transform: none;
+    visibility: visible;
+  }
+}

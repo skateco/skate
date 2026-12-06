@@ -1,0 +1,15 @@
+@use "../abstracts" as *;
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  @include font;
+
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+}

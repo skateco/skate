@@ -1,0 +1,21 @@
+// A status at a glance: a tinted label whose tone comes from the server (design D6).
+@use "../abstracts" as *;
+
+.chip {
+  --tone: var(--muted);
+
+  display: inline-block;
+  padding: 0 space(2);
+  border-radius: radius("pill");
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  font-size: font-size("xs");
+  font-weight: 600;
+  line-height: line-height("normal");
+  white-space: nowrap;
+
+  &--good { --tone: var(--good); }
+  &--bad { --tone: var(--bad); }
+  &--warn { --tone: var(--warn); }
+  &--neutral { --tone: var(--muted); }
+}

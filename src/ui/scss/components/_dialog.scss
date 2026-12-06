@@ -1,0 +1,23 @@
+// The action dialog (design D3). Modal with the script; without it the server renders it
+// open, and it sits in the page above the content.
+@use "../abstracts" as *;
+
+.dialog {
+  width: calc(100% - #{space(8)});
+  max-width: size("panel");
+  padding: 0;
+  border: 0;
+  border-radius: radius("md");
+  color: var(--fg);
+  background: none;
+
+  &:modal { box-shadow: 0 space(2) space(8) var(--shadow); }
+
+  &:not(:modal) {
+    position: static;
+    width: auto;
+    margin: 0 0 space(6);
+  }
+
+  &::backdrop { background: color-mix(in srgb, var(--bar) 45%, transparent); }
+}

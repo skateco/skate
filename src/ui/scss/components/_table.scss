@@ -1,0 +1,66 @@
+@use "../abstracts" as *;
+
+.table {
+  border-collapse: collapse;
+  width: 100%;
+
+  th,
+  td {
+    @include hairline(bottom);
+
+    text-align: left;
+    padding: space(2) space(4);
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  th {
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    background: var(--sunken);
+    white-space: nowrap;
+  }
+
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: color-mix(in srgb, var(--fg) 3%, transparent); }
+
+  &__link {
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: none;
+
+    &:hover { text-decoration: underline; }
+  }
+
+  &__name { font-weight: 600; }
+  &__num { text-align: right; }
+
+  &__note {
+    color: var(--muted);
+    font-size: font-size("xs");
+    margin-top: space(1);
+  }
+}
+
+// The key-value grid on detail pages.
+.fields {
+  border-collapse: collapse;
+
+  th,
+  td {
+    padding: space(2) space(4);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  th {
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding-right: space(8);
+    white-space: nowrap;
+  }
+}

@@ -1,13 +1,15 @@
 {{> status}}
 {{#if taken_at}}
-{{#if missing}}<p class="warn">{{missing}}</p>{{else}}
+{{#if missing}}<p class="notice notice--warn">{{missing}}</p>{{else}}
+<div class="card">
 <table class="fields">
 {{#each fields}}<tr><th>{{name}}</th><td>{{value}}</td></tr>
 {{/each}}</table>
+</div>
 {{#if pods}}{{#with pods}}{{> section}}{{/with}}{{/if}}
-<section>
-<h2>Manifest</h2>
-{{#if manifest}}<pre class="manifest">{{manifest}}</pre>{{else}}<p class="empty">{{manifest_error}}</p>{{/if}}
+<section class="card">
+<h2 class="card__title">Manifest</h2>
+{{#if manifest}}<pre class="manifest">{{manifest}}</pre>{{else}}<p class="empty card__body">{{manifest_error}}</p>{{/if}}
 </section>
 {{/if}}
 {{/if}}

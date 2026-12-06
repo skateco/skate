@@ -1,7 +1,7 @@
 {
   "name": "skate-ui",
   "private": true,
-  "description": "Frontend dependencies and TypeScript for `skate ui`. build.rs copies the dependencies into src/ui/static/ and compiles src/ui/ts/ there; that directory is generated and gitignored.",
+  "description": "Frontend dependencies, TypeScript and SCSS for `skate ui`. build.rs copies the dependencies into src/ui/static/ and compiles src/ui/ts/ and src/ui/scss/ there; that directory is generated and gitignored.",
   "license": "Apache-2.0",
   "dependencies": {
     "htmx-ext-sse": "2.2.4",
@@ -9,9 +9,15 @@
     "idiomorph": "0.8.0"
   },
   "devDependencies": {
+    "sass": "1.108.2",
+    "stylelint": "17.16.0",
+    "stylelint-config-standard-scss": "17.0.0",
     "typescript": "5.9.3"
   },
   "scripts": {
-    "build": "tsc -p src/ui/ts"
+    "build:ts": "tsc -p src/ui/ts",
+    "build:css": "sass src/ui/scss/skate.scss src/ui/static/skate.css --style=compressed --no-source-map",
+    "build": "npm run --silent build:ts && npm run --silent build:css",
+    "lint": "stylelint \"src/ui/scss/**/*.scss\""
   }
 }

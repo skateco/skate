@@ -1,0 +1,39 @@
+@use "../abstracts" as *;
+
+.logs {
+  &__heading {
+    display: flex;
+    gap: space(3);
+    align-items: center;
+  }
+
+  &__controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: space(3);
+    align-items: center;
+    padding: space(2) space(4);
+    color: var(--muted);
+  }
+
+  &__status--problem { color: var(--bad); }
+
+  &__output {
+    @include hairline(top);
+    @include font("xs", "tight", $font-mono);
+
+    height: size("log");
+    overflow: auto;
+    padding: space(2) space(4);
+    background: var(--sunken);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  // The gateway sends many pods' ordinary output on stderr, so stderr isn't singled out.
+  &__node {
+    color: var(--muted);
+    margin-right: space(3);
+    user-select: none;
+  }
+}
