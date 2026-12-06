@@ -16,7 +16,10 @@
 ## 3. Docs and checks
 
 - [x] 3.1 Note in the README that commands fetch only what they use, and that the CLI and the nodes' skatelets must be upgraded together. Verify by reading it against the spec
-- [ ] 3.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and the e2e tests in CI. Then, after the user approves upgrading `home`'s skatelets to this branch, check read-only against `home`: `skate get pods`, `skate get deployments` and `skate get secrets` match their output before the change. Note what the check found
+- [x] 3.2 Run `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), and the e2e tests in CI. Then, after the user approves upgrading `home`'s skatelets to this branch, check read-only against `home`: `skate get pods`, `skate get deployments` and `skate get secrets` match their output before the change. Note what the check found. Checked on 2026-12-06. fmt, tests (679) and CI's end-to-end tests pass; clippy's warnings are all in older code. With the user's approval, `home`'s three skatelets were upgraded to this branch's build, then, read-only:
+  - `get pods -A` listed the same 12 pods as `skate ui` did before the upgrade, with their ready counts and restarts
+  - `get deployments`, `get secrets`, `get services` and `get node` listed `db` and `server`, the 3 `config` Secrets, `server`, and slop, slim and flim (Healthy, with pod counts)
+  - each took 0.5 to 0.7s
 
 ## Workflow follow-up
 
