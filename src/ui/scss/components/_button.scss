@@ -1,35 +1,59 @@
 @use "../abstracts" as *;
 
-.button,
-.confirm button {
+.button {
   @include control;
   @include font;
 
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: space(1.5);
+  padding: space(1) space(3);
   font-weight: 500;
   text-decoration: none;
   cursor: pointer;
 
   &:hover { border-color: var(--muted); }
 
-  &.danger {
+  &:disabled {
+    opacity: 0.6;
+    cursor: progress;
+  }
+
+  &--small {
+    font-size: font-size("xs");
+    padding: 0 space(2);
+  }
+
+  &--primary {
+    color: var(--surface);
+    background: var(--accent);
+    border-color: var(--accent);
+
+    &:hover { border-color: var(--fg); }
+  }
+
+  &--danger {
     color: var(--bad);
     border-color: var(--bad);
+  }
+
+  &--text {
+    color: var(--muted);
+    background: none;
+    border-color: transparent;
   }
 }
 
 // The actions bar on detail pages.
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: space(2);
   margin: 0 0 space(4);
 
   // Delete is set apart from the other actions.
-  .danger { margin-left: space(4); }
-  .danger:first-child { margin-left: 0; }
+  .button--danger { margin-left: space(4); }
+  .button--danger:first-child { margin-left: 0; }
 }
 
-td .button {
-  font-size: font-size("xs");
-  padding: 0 space(2);
-}
+.select { @include control; }

@@ -1,28 +1,32 @@
 @use "../abstracts" as *;
 
-h1 {
-  font-size: font-size("xl");
-  margin: 0 0 space(2);
-}
-
+h1,
 h2 {
-  font-size: font-size("lg");
-  margin: 0 0 space(2);
+  margin: 0;
+  font-weight: 600;
 }
 
-.meta {
+code { font-family: $font-mono; }
+
+a { color: var(--accent); }
+
+.page-title {
+  font-size: font-size("xl");
+  margin-bottom: space(4);
+}
+
+.status-line {
   color: var(--muted);
+  font-size: font-size("xs");
   margin: 0 0 space(3);
 }
 
-.error {
-  color: var(--bad);
+.notice {
   white-space: pre-line;
-}
+  margin: 0 0 space(3);
 
-.warn {
-  color: var(--warn);
-  white-space: pre-line;
+  &--error { color: var(--bad); }
+  &--warn { color: var(--warn); }
 }
 
 .empty {
@@ -30,11 +34,4 @@ h2 {
   margin: 0;
 }
 
-.message {
-  color: var(--muted);
-  font-size: font-size("xs");
-}
-
-.name { font-weight: 600; }
-.num { text-align: right; }
 .visually-hidden { @include visually-hidden; }

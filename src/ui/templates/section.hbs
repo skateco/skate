@@ -1,11 +1,11 @@
-<section>
-<h2>{{title}}</h2>
+<section class="card">
+<h2 class="card__title">{{title}}</h2>
 {{#if rows}}
-<table>
+<table class="table">
 <thead><tr>{{#each headers}}<th>{{this}}</th>{{/each}}</tr></thead>
 <tbody>
-{{#each rows}}<tr>{{#each cells}}<td>{{#if href}}<a href="{{href}}">{{text}}</a>{{else}}{{text}}{{/if}}</td>{{/each}}</tr>
+{{#each rows}}<tr>{{#each cells}}<td>{{#if href}}<a class="table__link" href="{{href}}">{{text}}</a>{{else}}{{#if tone}}<span class="chip chip--{{tone}}">{{text}}</span>{{else}}{{text}}{{/if}}{{/if}}</td>{{/each}}</tr>
 {{/each}}</tbody>
 </table>
-{{else}}<p class="empty">{{empty}}</p>{{/if}}
+{{else}}<p class="empty card__body">{{empty}}</p>{{/if}}
 </section>

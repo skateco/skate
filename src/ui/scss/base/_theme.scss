@@ -1,27 +1,39 @@
 // Colours, as custom properties so dark mode switches at runtime. The only file allowed
-// to hold colour literals.
+// to hold colour literals; components mix tints from these with color-mix().
 :root {
   color-scheme: light dark;
 
-  --bg: #fff;
+  --bg: #f5f6f8;
+  --surface: #fff;
+  --sunken: #f0f1f4;
   --fg: #1d1d1f;
   --muted: #6e6e73;
-  --line: #e5e5ea;
-  --header: #f5f5f7;
+  --line: #e2e4e8;
+  --accent: #1f6feb;
+  --bar: #1c2430;
+  --on-bar: #f5f6f8;
+  --on-bar-muted: #a9b3bf;
   --good: #1a7f37;
   --bad: #cf222e;
   --warn: #9a6700;
+  --shadow: rgb(16 24 40 / 12%);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #161618;
+    --bg: #111215;
+    --surface: #1a1b1f;
+    --sunken: #15161a;
     --fg: #f2f2f7;
     --muted: #a1a1a6;
-    --line: #2c2c2e;
-    --header: #1f1f22;
+    --line: #2c2d33;
+    --accent: #58a6ff;
+    --bar: #0b0d10;
+    --on-bar: #f2f2f7;
+    --on-bar-muted: #8b949e;
     --good: #3fb950;
     --bad: #f85149;
     --warn: #d29922;
+    --shadow: rgb(0 0 0 / 50%);
   }
 }

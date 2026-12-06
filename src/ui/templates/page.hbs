@@ -45,7 +45,7 @@
 {{/each}}</nav>
 <div class="shell__scrim" data-drawer-close></div>
 <main class="content">
-{{#if heading}}<h1>{{heading}}</h1>{{/if}}
+{{#if heading}}<h1 class="page-title">{{heading}}</h1>{{/if}}
 {{#if actions}}<nav class="actions" aria-label="Actions">
 {{#each actions}}<a class="button{{#if destructive}} button--danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
 {{/each}}</nav>{{/if}}
@@ -56,22 +56,22 @@
 {{{body}}}
 </div>
 {{#if logs_url}}
-<section class="logs" data-logs="{{logs_url}}" hidden>
-<h2>Logs <button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button></h2>
-<div id="log-panel" data-panel hidden>
-<div class="log-controls">
+<section class="logs card" data-logs="{{logs_url}}" hidden>
+<h2 class="card__title logs__heading">Logs <button type="button" class="button button--small" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button></h2>
+<div class="logs__panel" id="log-panel" data-panel hidden>
+<div class="logs__controls">
 <label>Start with
-<select data-tail>
+<select class="select" data-tail>
 <option value="100" selected>the last 100 lines</option>
 <option value="1000">the last 1000 lines</option>
 <option value="0">everything</option>
 </select>
 </label>
-<button type="button" data-pause aria-pressed="false">Pause</button>
-<button type="button" data-download>Download</button>
-<span class="log-status" data-status></span>
+<button type="button" class="button button--small" data-pause aria-pressed="false">Pause</button>
+<button type="button" class="button button--small" data-download>Download</button>
+<span class="logs__status" data-status></span>
 </div>
-<div class="log" data-output></div>
+<div class="logs__output" data-output></div>
 </div>
 </section>
 <noscript><p class="empty">Logs need JavaScript.</p></noscript>

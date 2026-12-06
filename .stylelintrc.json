@@ -29,6 +29,14 @@
       {
         "message": "Use a token from abstracts/_tokens.scss instead of px"
       }
+    ],
+    "declaration-block-no-redundant-longhand-properties": [
+      true,
+      {
+        "ignoreShorthands": [
+          "grid-template"
+        ]
+      }
     ]
   },
   "overrides": [

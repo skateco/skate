@@ -1,23 +1,23 @@
 {{#if outcome}}{{#with outcome}}
-<div class="outcome {{#if ok}}ok{{else}}failed{{/if}}" role="status">
-<p>{{message}}</p>
-{{#if errors}}<ul>
+<div class="outcome {{#if ok}}outcome--ok{{else}}outcome--failed{{/if}}" role="status">
+<p class="outcome__message">{{message}}</p>
+{{#if errors}}<ul class="outcome__errors">
 {{#each errors}}<li>{{this}}</li>
 {{/each}}</ul>{{/if}}
-<p><a href="{{link_url}}">{{link_label}}</a></p>
+<p class="outcome__next"><a class="button" href="{{link_url}}" data-dialog-close>{{link_label}}</a></p>
 </div>
 {{/with}}{{else}}
-<form class="confirm{{#if destructive}} danger{{/if}}" action="{{post_url}}" method="post" hx-post="{{post_url}}" hx-target="#action-panel" hx-disabled-elt="find button" hx-indicator="this">
-<p class="title">{{title}}</p>
-{{#if refused}}<p class="warn" role="alert">{{refused}}</p>{{/if}}
+<form class="confirm{{#if destructive}} confirm--danger{{/if}}" action="{{post_url}}" method="post" hx-post="{{post_url}}" hx-target="#action-panel" hx-disabled-elt="find button" hx-indicator="this">
+<p class="confirm__title">{{title}}</p>
+{{#if refused}}<p class="notice notice--warn" role="alert">{{refused}}</p>{{/if}}
 <input type="hidden" name="cluster" value="{{cluster}}">
-{{#if confirm_name}}<label>Type <code>{{confirm_name}}</code> to confirm
-<input name="confirm" autocomplete="off" spellcheck="false" required>
+{{#if confirm_name}}<label class="confirm__field">Type <code>{{confirm_name}}</code> to confirm
+<input class="confirm__input" name="confirm" autocomplete="off" spellcheck="false" required>
 </label>{{/if}}
-<div class="buttons">
-<button type="submit"{{#if destructive}} class="danger"{{/if}}>{{button}}</button>
-<a href="{{back_url}}">Cancel</a>
-<span class="spinner" aria-hidden="true"></span><span class="running">Running…</span>
+<div class="confirm__buttons">
+<button type="submit" class="button {{#if destructive}}button--danger{{else}}button--primary{{/if}}">{{button}}</button>
+<a class="button button--text" href="{{back_url}}" data-dialog-close>Cancel</a>
+<span class="spinner" aria-hidden="true"></span><span class="confirm__running">Running…</span>
 </div>
 </form>
 {{/if}}

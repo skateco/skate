@@ -200,6 +200,37 @@ pub(crate) struct Cell {
     pub text: String,
     /// Where the cell links to: an object's detail page, on its name.
     pub href: Option<String>,
+    /// How a status cell reads at a glance, shown as a chip: `good`, `bad`, `warn` or
+    /// `neutral` (openspec change `web-ui-layout`, design D6). `None` for other cells.
+    pub tone: Option<&'static str>,
+}
+
+/// The tone of a `STATUS` or `READY` cell, from the same text `skate get` prints.
+pub(crate) fn tone(header: &str, text: &str) -> Option<&'static str> {
+    match header {
+        "STATUS" => Some(status_tone(text)),
+        // `ready/desired`, as Deployments and pods show it
+        "READY" => {
+            let (ready, desired) = text.split_once('/')?;
+            let (ready, desired) = (ready.parse::<u32>().ok()?, desired.parse::<u32>().ok()?);
+            Some(match ready == desired {
+                true if desired > 0 => "good",
+                true => "neutral",
+                false => "warn",
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The tone of a pod, PVC or node status.
+pub(crate) fn status_tone(status: &str) -> &'static str {
+    match status.to_ascii_lowercase().as_str() {
+        "running" | "ready" | "healthy" | "bound" | "succeeded" | "completed" => "good",
+        "failed" | "error" | "unhealthy" | "crashloopbackoff" | "lost" | "dead" => "bad",
+        "pending" | "created" | "creating" | "degraded" | "unknown" | "stopping" => "warn",
+        _ => "neutral",
+    }
 }
 
 /// A kind with a detail page (openspec change `web-ui-detail-logs`, design D1). Secrets
@@ -343,6 +374,7 @@ fn section<S, T: From<S> + Tabled>(
                     .into_iter()
                     .enumerate()
                     .map(|(i, text)| Cell {
+                        tone: headers.get(i).and_then(|h| tone(h, &text)),
                         text,
                         href: if i == 1 { href.clone() } else { None },
                     })
@@ -528,10 +560,12 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
                         Cell {
                             text: pod,
                             href: None,
+                            tone: None,
                         },
                         Cell {
                             text: node,
                             href: None,
+                            tone: None,
                         },
                     ],
                 })
@@ -635,6 +669,21 @@ pub(crate) fn query_value(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_and_ready_cells_get_a_tone() {
+        assert_eq!(tone("STATUS", "Running"), Some("good"));
+        assert_eq!(tone("STATUS", "Bound"), Some("good"));
+        assert_eq!(tone("STATUS", "Failed"), Some("bad"));
+        assert_eq!(tone("STATUS", "Pending"), Some("warn"));
+        assert_eq!(tone("STATUS", "Exited"), Some("neutral"));
+        assert_eq!(tone("READY", "2/2"), Some("good"));
+        assert_eq!(tone("READY", "1/2"), Some("warn"));
+        assert_eq!(tone("READY", "0/0"), Some("neutral"));
+        assert_eq!(tone("READY", "3"), None);
+        assert_eq!(tone("AGE", "Running"), None);
+        assert_eq!(status_tone("Unhealthy"), "bad");
+    }
 
     #[test]
     fn the_sidebar_groups_list_pages_in_the_spec_s_order() {

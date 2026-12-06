@@ -1,12 +1,10 @@
 @use "../abstracts" as *;
 
 .manifest {
-  @include hairline;
   @include font("xs", "normal", $font-mono);
 
   margin: 0;
   padding: space(3) space(4);
-  background: var(--header);
-  border-radius: radius("md");
+  background: var(--sunken);
   overflow-x: auto;
 }

@@ -693,7 +693,8 @@ struct SectionsView {
 struct NodeRow {
     name: String,
     status: String,
-    status_class: String,
+    /// How the status reads, as a chip tone (design D6).
+    tone: &'static str,
     message: String,
     cordoned: bool,
     pods: usize,
@@ -716,7 +717,7 @@ impl From<&NodeSummary> for NodeRow {
         NodeRow {
             name: n.name.clone(),
             status: n.status.clone(),
-            status_class: n.status.to_lowercase(),
+            tone: views::status_tone(&n.status),
             message: n.message.clone(),
             cordoned: n.cordoned,
             pods: n.pods,
@@ -1564,8 +1565,14 @@ mod tests {
             "{body}"
         );
         // the page's table is inline, and only its own kind
-        assert!(body.contains("<h2>Deployments</h2>"), "{body}");
-        assert!(!body.contains("<h2>Pods</h2>"), "{body}");
+        assert!(
+            body.contains(r#"<h2 class="card__title">Deployments</h2>"#),
+            "{body}"
+        );
+        assert!(
+            !body.contains(r#"<h2 class="card__title">Pods</h2>"#),
+            "{body}"
+        );
         // a chosen namespace with nothing in it stays selectable
         let body = get_ok(&app(), "/storage/pvcs?namespace=empty").await;
         assert!(body.contains(r#"<option value="empty" selected>empty</option>"#));
@@ -1578,7 +1585,15 @@ mod tests {
     #[tokio::test]
     async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
         let body = get_ok(&app(), "/view/deployment/web/api").await;
-        assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+        assert!(
+            body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+            "{body}"
+        );
+        // no action is open, so neither is the dialog
+        assert!(
+            body.contains(r#"<dialog class="dialog" id="action-dialog">"#),
+            "{body}"
+        );
         assert!(
             body.contains(
                 r#"<a class="sidebar__link" href="/workloads/deployments?namespace&#x3D;web" aria-current="page">"#
@@ -1593,10 +1608,10 @@ mod tests {
         );
         for want in [
             "<tr><th>READY</th><td>1/2</td></tr>",
-            "<h2>Pods</h2>",
-            r#"<a href="/view/pod/web/api-1">api-1</a>"#,
-            r#"<a href="/view/pod/web/api-2">api-2</a>"#,
-            "<h2>Manifest</h2>",
+            r#"<h2 class="card__title">Pods</h2>"#,
+            r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
+            r#"<a class="table__link" href="/view/pod/web/api-2">api-2</a>"#,
+            r#"<h2 class="card__title">Manifest</h2>"#,
             "kind: Deployment",
             "name: api",
         ] {
@@ -1636,7 +1651,7 @@ mod tests {
             let body = get_ok(&app(), path).await;
             let view = body
                 .find(&format!(
-                    r#"<section class="logs" data-logs="{logs}" hidden>"#
+                    r#"<section class="logs card" data-logs="{logs}" hidden>"#
                 ))
                 .unwrap_or_else(|| panic!("{path}: {body}"));
             // after the container that snapshots replace, so a refresh never cuts a stream
@@ -1648,11 +1663,11 @@ mod tests {
             }
             // nothing streams until the user asks
             assert!(
-                body.contains(r#"<button type="button" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
+                body.contains(r#"<button type="button" class="button button--small" data-toggle aria-expanded="false" aria-controls="log-panel">Show logs</button>"#),
                 "{path}: {body}"
             );
             assert!(
-                body.contains(r#"<div id="log-panel" data-panel hidden>"#),
+                body.contains(r#"<div class="logs__panel" id="log-panel" data-panel hidden>"#),
                 "{path}"
             );
         }
@@ -1686,7 +1701,7 @@ mod tests {
             body.contains("Deployment web/gone doesn&#x27;t exist."),
             "{body}"
         );
-        assert!(!body.contains("<h2>Manifest</h2>"));
+        assert!(!body.contains(r#"<h2 class="card__title">Manifest</h2>"#));
     }
 
     #[tokio::test]
@@ -1711,15 +1726,27 @@ mod tests {
         for (fragment, want) in [
             (
                 "deployments",
-                r#"<a href="/view/deployment/web/api">api</a>"#,
+                r#"<a class="table__link" href="/view/deployment/web/api">api</a>"#,
             ),
-            ("pods", r#"<a href="/view/pod/web/api-1">api-1</a>"#),
-            ("services", r#"<a href="/view/service/web/api">api</a>"#),
-            ("ingresses", r#"<a href="/view/ingress/web/api">api</a>"#),
-            ("pvcs", r#"<a href="/view/pvc/web/db-data">db-data</a>"#),
+            (
+                "pods",
+                r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
+            ),
+            (
+                "services",
+                r#"<a class="table__link" href="/view/service/web/api">api</a>"#,
+            ),
+            (
+                "ingresses",
+                r#"<a class="table__link" href="/view/ingress/web/api">api</a>"#,
+            ),
+            (
+                "pvcs",
+                r#"<a class="table__link" href="/view/pvc/web/db-data">db-data</a>"#,
+            ),
             (
                 "configmaps",
-                r#"<a href="/view/configmap/web/app-config">app-config</a>"#,
+                r#"<a class="table__link" href="/view/configmap/web/app-config">app-config</a>"#,
             ),
         ] {
             let body = get_ok(&app(), &format!("/fragments/{fragment}")).await;
@@ -2094,7 +2121,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                 listing.label()
             );
             assert!(body.contains(&current), "{listing:?}: {body}");
-            let headings = body.matches("<h2>").count();
+            let headings = body.matches(r#"<h2 class="card__title">"#).count();
             match listing {
                 // the nodes page is one table with no heading of its own
                 Listing::Nodes => assert_eq!(headings, 0, "{body}"),
@@ -2108,19 +2135,20 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         let body = get_ok(&app(), "/fragments/deployments").await;
         assert!(!body.contains("<html"), "a fragment, not a page");
         for want in [
-            "<h2>Deployments</h2>",
+            r#"<h2 class="card__title">Deployments</h2>"#,
             "<th>READY</th>",
-            r#"<a href="/view/deployment/web/api">api</a></td><td>1/2</td>"#,
+            // a status-like cell is a chip with its tone (design D6)
+            r#"<a class="table__link" href="/view/deployment/web/api">api</a></td><td><span class="chip chip--warn">1/2</span></td>"#,
             "Updated ",
         ] {
             assert!(body.contains(want), "missing {want}: {body}");
         }
         let body = get_ok(&app(), "/fragments/pods").await;
         for want in [
-            "<h2>Pods</h2>",
+            r#"<h2 class="card__title">Pods</h2>"#,
             "<th>NODE</th>",
-            r#"<a href="/view/pod/web/api-1">api-1</a></td>"#,
-            "<td>Exited</td>",
+            r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a></td>"#,
+            r#"<td><span class="chip chip--neutral">Exited</span></td>"#,
             "<td>n1&lt;script&gt;</td>",
         ] {
             assert!(body.contains(want), "missing {want}: {body}");
@@ -2145,7 +2173,10 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
     #[tokio::test]
     async fn network_storage_and_config_pages_list_their_kinds() {
         let body = get_ok(&app(), "/fragments/services?namespace=web").await;
-        assert!(body.contains("<h2>Services</h2>") && !body.contains("<h2>Ingresses</h2>"));
+        assert!(
+            body.contains(r#"<h2 class="card__title">Services</h2>"#)
+                && !body.contains(r#"<h2 class="card__title">Ingresses</h2>"#)
+        );
         let body = get_ok(&app(), "/fragments/ingresses?namespace=web").await;
         assert!(body.contains("<td>example.com</td>"), "{body}");
         let body = get_ok(&app(), "/fragments/pvcs").await;
@@ -2172,7 +2203,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         for want in [
             "n1&lt;script&gt;",
             "cordoned",
-            "status-healthy",
+            "chip chip--good",
             "12% of 4 CPUs",
             "1.0 GiB of 4.0 GiB",
             "30.0 GiB free of 40.0 GiB",
@@ -2194,7 +2225,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
         let body = get_ok(&app, "/fragments/deployments").await;
         assert!(body.contains("Waiting for the first refresh"), "{body}");
         assert!(
-            !body.contains("<h2>"),
+            !body.contains("<h2"),
             "no empty tables before a refresh: {body}"
         );
 
@@ -2734,7 +2765,15 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             let app = with_runner(&Scripted::answering(Ok(None)));
             let body = get_ok(&app, "/actions/deployment/web/api/restart").await;
             assert!(body.contains("<title>skate · prod</title>"), "{body}");
-            assert!(body.contains("<h1>Deployment web/api</h1>"), "{body}");
+            assert!(
+                body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+                "{body}"
+            );
+            // the dialog is open in the page, as there's no script to make it modal
+            assert!(
+                body.contains(r#"<dialog class="dialog" id="action-dialog" open>"#),
+                "{body}"
+            );
             assert!(
                 body.contains("Restart Deployment web/api on prod?"),
                 "{body}"
@@ -2899,7 +2938,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             );
             assert!(
                 body.contains(
-                    r#"<a href="/config/configmaps?namespace&#x3D;web">Back to ConfigMaps</a>"#
+                    r#"<a class="button" href="/config/configmaps?namespace&#x3D;web" data-dialog-close>Back to ConfigMaps</a>"#
                 ),
                 "{body}"
             );

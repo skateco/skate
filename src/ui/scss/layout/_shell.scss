@@ -1,0 +1,50 @@
+// The page grid: app bar across the top, sidebar and content below (design D2). Below
+// `md` the sidebar stacks above the content, or with the script becomes a drawer.
+@use "../abstracts" as *;
+
+.shell {
+  display: grid;
+  grid-template-areas:
+    "bar bar"
+    "nav main";
+  grid-template-columns: size("sidebar") minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  min-height: 100vh;
+
+  @include below("md") {
+    grid-template-areas:
+      "bar"
+      "nav"
+      "main";
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr;
+  }
+
+  &__scrim { display: none; }
+}
+
+.content {
+  grid-area: main;
+  padding: space(6);
+  max-width: size("content");
+
+  @include below("md") { padding: space(4); }
+}
+
+// With the script, narrow screens get an off-canvas drawer instead of a stacked sidebar.
+@include below("md") {
+  :root[data-js] .shell {
+    grid-template-areas:
+      "bar"
+      "main";
+    grid-template-rows: auto 1fr;
+  }
+
+  :root[data-js] .shell[data-drawer-open] .shell__scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: z("drawer") - 1;
+    background: color-mix(in srgb, var(--bar) 50%, transparent);
+  }
+}

@@ -1,37 +1,66 @@
 @use "../abstracts" as *;
 
-table {
+.table {
   border-collapse: collapse;
   width: 100%;
+
+  th,
+  td {
+    @include hairline(bottom);
+
+    text-align: left;
+    padding: space(2) space(4);
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  th {
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    background: var(--sunken);
+    white-space: nowrap;
+  }
+
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover { background: color-mix(in srgb, var(--fg) 3%, transparent); }
+
+  &__link {
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: none;
+
+    &:hover { text-decoration: underline; }
+  }
+
+  &__name { font-weight: 600; }
+  &__num { text-align: right; }
+
+  &__note {
+    color: var(--muted);
+    font-size: font-size("xs");
+    margin-top: space(1);
+  }
 }
 
-th,
-td {
-  @include hairline(bottom);
-
-  text-align: left;
-  padding: space(2) space(3);
-  vertical-align: top;
-}
-
-th {
-  color: var(--muted);
-  font-weight: 600;
-}
-
-td a {
-  color: inherit;
-  font-weight: 600;
-  text-decoration: none;
-  border-bottom: size("hairline") dotted var(--muted);
-
-  &:hover { border-bottom-style: solid; }
-}
-
-// The key-value table on detail pages.
+// The key-value grid on detail pages.
 .fields {
-  width: auto;
-  margin-bottom: space(6);
+  border-collapse: collapse;
 
-  th { padding-right: space(8); }
+  th,
+  td {
+    padding: space(2) space(4);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  th {
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding-right: space(8);
+    white-space: nowrap;
+  }
 }

@@ -1,12 +1,16 @@
 // Client code for `skate ui` (openspec change `web-ui-detail-logs`, design D5): the
-// connection indicator and the log view. Pages work without it, apart from those two.
-// No HTML is built from data: everything received is added as text.
+// connection indicator, the log view, the narrow-screen drawer and the action dialog. Pages
+// work without it, apart from the indicator and logs. No HTML is built from data:
+// everything received is added as text.
+
+// Styles for what only works with this script (the drawer, the modal dialog) key off it.
+document.documentElement.dataset.js = "";
 
 // --- Connection indicator ---------------------------------------------------------------
 
 // htmx's SSE extension fires these on the element carrying `sse-connect`, the body.
-document.addEventListener("htmx:sseOpen", () => document.body.classList.remove("offline"));
-document.addEventListener("htmx:sseError", () => document.body.classList.add("offline"));
+document.addEventListener("htmx:sseOpen", () => document.body.removeAttribute("data-offline"));
+document.addEventListener("htmx:sseError", () => document.body.setAttribute("data-offline", ""));
 
 // --- Log view ---------------------------------------------------------------------------
 // Logs stream only once the user asks with "Show logs", and stop again on "Hide logs".
@@ -161,9 +165,10 @@ class LogView {
     this.received.push(`${node}  ${text}`);
     if (this.received.length > MAX_LINES) this.received.shift();
     const el = document.createElement("div");
-    el.className = stream === "Stderr" ? "line stderr" : "line";
+    el.className = "logs__line";
+    el.dataset.stream = stream;
     const from = document.createElement("span");
-    from.className = "node";
+    from.className = "logs__node";
     from.textContent = node;
     el.append(from, document.createTextNode(text));
     if (this.paused) this.held.push(el);
@@ -207,7 +212,7 @@ class LogView {
 
   private say(text: string, problem = false): void {
     this.status.textContent = text;
-    this.status.classList.toggle("problem", problem);
+    this.status.classList.toggle("logs__status--problem", problem);
   }
 }
 
@@ -243,12 +248,74 @@ window.addEventListener("pagehide", () => {
   for (const view of views.values()) view.stop();
 });
 
-// Actions (openspec change web-ui-actions): bring the confirm step or the outcome into
-// view, with focus on what to do next, so a keyboard user lands on it.
+// --- Drawer (openspec change web-ui-layout, design D2) -----------------------------------
+// Below the `md` breakpoint the sidebar is off-canvas; `data-drawer-open` on the body
+// slides it in. Boosted navigation keeps the body element, so following a link closes it.
+
+function setDrawer(open: boolean): void {
+  document.body.toggleAttribute("data-drawer-open", open);
+  document
+    .querySelector("[data-drawer-toggle]")
+    ?.setAttribute("aria-expanded", String(open));
+}
+
+document.addEventListener("click", (e) => {
+  const target = e.target instanceof Element ? e.target : null;
+  if (target?.closest("[data-drawer-toggle]")) {
+    setDrawer(!document.body.hasAttribute("data-drawer-open"));
+  } else if (target?.closest("[data-drawer-close], .sidebar__link")) {
+    setDrawer(false);
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") setDrawer(false);
+});
+
+// --- Action dialog (openspec change web-ui-layout, design D3) ---------------------------
+// Confirm steps and outcomes swap into `#action-panel`, inside `#action-dialog`. Without
+// this script the server renders that dialog open, in the page; with it, it's modal.
+
+function actionDialog(): HTMLDialogElement | null {
+  const el = document.getElementById("action-dialog");
+  return el instanceof HTMLDialogElement ? el : null;
+}
+
+/** Shows the action dialog as a modal, with focus on what to do next. */
+function showActionDialog(): void {
+  const dialog = actionDialog();
+  if (!dialog) return;
+  if (!dialog.matches(":modal")) {
+    if (dialog.open) dialog.close();
+    dialog.showModal();
+  }
+  const next = dialog.querySelector<HTMLElement>("input[name=confirm], button, a");
+  next?.focus();
+}
+
+// A page the server rendered with a confirm step open (a link to it, or a reload).
+if (actionDialog()?.open) showActionDialog();
+
 document.addEventListener("htmx:afterSwap", (e) => {
   const target = (e as CustomEvent<{ target?: HTMLElement }>).detail?.target;
-  if (target?.id !== "action-panel") return;
-  target.scrollIntoView({ block: "nearest" });
-  const next = target.querySelector<HTMLElement>("input[name=confirm], button, a");
-  next?.focus();
+  if (target?.id === "action-panel") showActionDialog();
 });
+
+// Cancel closes the modal instead of navigating. Without the modal (no script) it's a link.
+// Capturing runs this before htmx's boosted-link handler, which would re-fetch the page.
+document.addEventListener(
+  "click",
+  (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const close = target?.closest("[data-dialog-close]");
+    const dialog = actionDialog();
+    if (!close || !dialog?.matches(":modal")) return;
+    dialog.close();
+    // the outcome's link leads elsewhere after a delete; let it navigate
+    const href = close.getAttribute("href");
+    if (href && new URL(href, location.href).pathname !== location.pathname) return;
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);

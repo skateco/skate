@@ -1,0 +1,73 @@
+// An action's confirm step, and its outcome once it ran.
+@use "../abstracts" as *;
+
+.confirm,
+.outcome {
+  @include hairline;
+
+  padding: space(4) space(5);
+  border-radius: radius("md");
+  background: var(--surface);
+}
+
+.confirm {
+  &--danger { border-color: var(--bad); }
+
+  &__title {
+    font-weight: 600;
+    margin: 0 0 space(3);
+  }
+
+  &__field {
+    display: block;
+    margin: 0 0 space(4);
+    color: var(--muted);
+  }
+
+  &__input {
+    @include control;
+    @include font("sm", "normal", $font-mono);
+
+    display: block;
+    margin-top: space(1);
+    padding: space(1) space(2);
+    width: 100%;
+    max-width: size("field");
+  }
+
+  &__buttons {
+    display: flex;
+    gap: space(3);
+    align-items: center;
+  }
+
+  // htmx adds .htmx-request to the form while its action runs.
+  .spinner,
+  &__running {
+    display: none;
+    color: var(--muted);
+  }
+
+  &.htmx-request .spinner,
+  &.htmx-request &__running { display: inline-block; }
+}
+
+.outcome {
+  &--ok { border-color: var(--good); }
+  &--failed { border-color: var(--bad); }
+
+  &__message {
+    margin: 0 0 space(3);
+    font-weight: 600;
+  }
+
+  &--ok &__message { color: var(--good); }
+  &--failed &__message { color: var(--bad); }
+
+  &__errors {
+    margin: 0 0 space(3);
+    padding-left: space(5);
+  }
+
+  &__next { margin: 0; }
+}

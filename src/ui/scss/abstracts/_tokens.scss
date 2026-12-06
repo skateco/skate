@@ -26,6 +26,7 @@ $line-heights: (
 $radii: (
   "sm": 6px,
   "md": 8px,
+  "pill": 999px,
   "round": 50%,
 );
 
@@ -33,7 +34,11 @@ $radii: (
 $sizes: (
   "hairline": 1px,
   "ring": 2px,
+  "marker": 3px,
   "spinner": 12px,
+  "icon": 20px,
+  "bar": 52px,
+  "sidebar": 224px,
   "field": 360px,
   "panel": 640px,
   "content": 1200px,
