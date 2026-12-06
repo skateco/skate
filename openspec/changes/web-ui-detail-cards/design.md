@@ -44,15 +44,16 @@ A `sections(kind, &Value)` function in `views.rs` returns `Section`s, reusing `s
 
 ### D4. Search and sort in TypeScript
 
-- Tables that can be searched and sorted carry `data-list`. Section tables on list pages and the Nodes table get it; the tables on detail pages don't.
-- **Search:** the server renders `<input type="search" class="list-tools__search" hidden>` above each list; the TS unhides it. It matches the text of the name cell (`data-name` on that column's header), ignoring case, and hides other rows. With no matches it shows a `.list-tools__none` row.
+- Tables that can be searched and sorted carry `data-list`: `Section` gains a `list` flag, set only by list pages. The Nodes table gets it too; the tables on detail pages don't.
+- **Search:** the server renders a hidden `.list-tools` block with the search box above each list; the TS unhides it. It matches the text of the `NAME` column (the first column where there's none, as on Nodes), ignoring case, and hides other rows. With no matches it hides the table and shows "Nothing matches."
 - **Sort:** the TS wraps each header's text in a `<button>`, and sets `aria-sort` on the sorted header. It compares with `Intl.Collator` with `numeric: true`, and ages like `5m`, `2h3m` or `3d` are converted to seconds first. Ties keep the server's order.
 - **State:** `#q=<text>&sort=<column>&dir=asc|desc`, read on load and written with `history.replaceState`, so it doesn't add history entries. It's reapplied after each `htmx:afterSettle` on `#view`, so a live update keeps the search and sort.
 - **Why the hash:** the server never sees it, so links, the namespace filter and fragments stay unchanged.
 
 ### D5. Styles
 
-- New partials, one block each: `components/_object.scss` (the header card), `_kv.scss` (the field grid, two columns that stack below `md`), and `_list-tools.scss` (the search box and the no-match row). Sort buttons get a `table__sort` element in `_table.scss`.
+- New partials, one block each: `components/_object.scss` (the header card), `_kv.scss` (the field grid, as many columns as fit), and `_list-tools.scss` (the search box and the no-match line). Sort buttons get a `table__sort` element in `_table.scss`, and the manifest's card a `manifest-card` block in `_manifest.scss`.
+- The styles the new card replaces go: the `.actions` bar, the `.fields` table and `.page-title`.
 - They follow the layout change's D4 rules.
 
 ## Risks / Trade-offs

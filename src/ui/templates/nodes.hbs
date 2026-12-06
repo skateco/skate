@@ -1,7 +1,8 @@
 {{> status}}
 {{#if nodes}}
 <div class="card">
-<table class="table">
+{{> list-tools}}
+<table class="table" data-list>
 <thead><tr><th>Node</th><th>Status</th><th class="table__num">Pods</th><th>CPU</th><th>Memory</th><th>Disk</th><th>Skatelet</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{#each nodes}}

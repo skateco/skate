@@ -44,16 +44,4 @@
   }
 }
 
-// The actions bar on detail pages.
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: space(2);
-  margin: 0 0 space(4);
-
-  // Delete is set apart from the other actions.
-  .button--danger { margin-left: space(4); }
-  .button--danger:first-child { margin-left: 0; }
-}
-
 .select { @include control; }

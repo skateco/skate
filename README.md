@@ -427,9 +427,14 @@ so a view can be reloaded or bookmarked; links to the old `/?tab=` addresses red
 Open pages update after each refresh without reloading. On a narrow screen the sidebar
 opens from the menu button.
 
-Each name in a list opens its detail page: its row, its manifest as applied (as
-`skate get -o yaml --neat` prints it), and for a workload or PVC the pods behind it and the
-node each runs on. Secrets have no detail page. Pods, Deployments, DaemonSets and CronJobs
+Each list has a search box that filters it by name, and its column headers sort it; both
+are kept in the address, so they survive updates and reloads.
+
+Each name in a list opens its detail page: a card with its fields, labels and actions, then
+the parts of its kind from its manifest (containers and volumes, a Service's ports, an
+Ingress's rules, or a ConfigMap's key names), for a workload or PVC the pods behind it and
+the node each runs on, and its manifest as applied (as `skate get -o yaml --neat` prints
+it), closed until you open it. Secrets have no detail page. Pods, Deployments, DaemonSets and CronJobs
 also show their logs live, like `skate logs -f`, with the node each line came from: pause
 to read, start from more history, or download what's arrived. Leaving the page ends the
 stream on the nodes; up to 8 streams can be open at once. The header shows when a page

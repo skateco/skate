@@ -1,6 +1,7 @@
 //! What each tab of `skate ui` shows, built from the snapshot's cluster state (openspec
 //! change `web-ui-list-views`, design D2, D5). Rows reuse the `skate get` list items, so a
 //! tab's columns are the ones `skate get` prints.
+use super::parts;
 use crate::api::{self, Filter};
 use crate::get::configmap::ConfigMapListItem;
 use crate::get::cronjob::CronListItem;
@@ -196,6 +197,9 @@ pub(crate) struct Section {
     pub headers: Vec<String>,
     pub rows: Vec<Row>,
     pub empty: String,
+    /// Whether it's a list page's table, which can be searched and sorted (openspec change
+    /// `web-ui-detail-cards`, design D4).
+    pub list: bool,
 }
 
 #[derive(Debug, Serialize, PartialEq, PartialOrd, Eq, Ord)]
@@ -256,7 +260,7 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 8] = [
+    pub(crate) const ALL: [Kind; 8] = [
         Kind::Deployment,
         Kind::DaemonSet,
         Kind::CronJob,
@@ -401,6 +405,7 @@ fn section<S, T: From<S> + Tabled>(
         headers,
         rows,
         empty,
+        list: false,
     }
 }
 
@@ -476,13 +481,16 @@ pub(crate) fn listing_section(
     let kind = match listing {
         Listing::Overview | Listing::Nodes => return None,
         Listing::Secrets => {
-            return Some(section::<_, SecretListItem>(
-                "Secrets",
-                api::secrets(state, filter),
-                filter,
-                Some(("KEYS", |s| s.keys.join(", "))),
-                None,
-            ));
+            return Some(Section {
+                list: true,
+                ..section::<_, SecretListItem>(
+                    "Secrets",
+                    api::secrets(state, filter),
+                    filter,
+                    Some(("KEYS", |s| s.keys.join(", "))),
+                    None,
+                )
+            });
         }
         Listing::Deployments => Kind::Deployment,
         Listing::DaemonSets => Kind::DaemonSet,
@@ -493,7 +501,10 @@ pub(crate) fn listing_section(
         Listing::Pvcs => Kind::Pvc,
         Listing::ConfigMaps => Kind::ConfigMap,
     };
-    Some(kind_section(kind, state, filter))
+    Some(Section {
+        list: true,
+        ..kind_section(kind, state, filter)
+    })
 }
 
 /// One header and value of an object's row.
@@ -501,13 +512,24 @@ pub(crate) fn listing_section(
 pub(crate) struct Field {
     pub name: String,
     pub value: String,
+    /// A status field's tone, shown as a chip.
+    pub tone: Option<&'static str>,
 }
 
 /// What a detail page shows of one object (design D1, D2).
 #[derive(Debug, Serialize, PartialEq)]
 pub(crate) struct Detail {
-    /// Its row, as `skate get` columns; empty when the object isn't in the snapshot.
+    /// Its kind, as the card names it, eg `Deployment`.
+    pub kind: &'static str,
+    pub namespace: String,
+    pub name: String,
+    /// Its row, as `skate get` columns but the name, which titles the card; empty when the
+    /// object isn't in the snapshot (openspec change `web-ui-detail-cards`, design D1).
     pub fields: Vec<Field>,
+    /// Its labels as `key=value`, without skate's own.
+    pub labels: Vec<String>,
+    /// The parts of its kind read from its manifest (design D2).
+    pub sections: Vec<Section>,
     /// Why it isn't shown, when it isn't in the snapshot.
     pub missing: String,
     /// The pods behind a workload, or the pods mounting a PVC.
@@ -531,22 +553,40 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
         .find(|r| r.cells.get(1).map(|c| c.text.as_str()) == Some(name));
     let Some(row) = row else {
         return Detail {
+            kind: kind.label(),
+            namespace: namespace.to_string(),
+            name: name.to_string(),
             fields: vec![],
+            labels: vec![],
+            sections: vec![],
             missing: format!("{} {namespace}/{name} doesn't exist.", kind.label()),
             pods: None,
             manifest: String::new(),
             manifest_error: String::new(),
         };
     };
-    let fields = table
+    let manifest = applied_manifest(kind, state, namespace, name);
+    let mut fields: Vec<Field> = table
         .headers
         .into_iter()
         .zip(row.cells)
+        .filter(|(header, _)| header != "NAME")
         .map(|(name, cell)| Field {
             name,
             value: cell.text,
+            tone: cell.tone,
         })
         .collect();
+    if let (Kind::Service, Ok(m)) = (kind, &manifest) {
+        let selector = parts::service_selector(m);
+        if !selector.is_empty() {
+            fields.push(Field {
+                name: "SELECTOR".to_string(),
+                value: selector,
+                tone: None,
+            });
+        }
+    }
     let in_ns = Filter {
         namespace: Some(namespace.to_string()),
         name: None,
@@ -579,15 +619,26 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
                 })
                 .collect(),
             empty: "No pods mount it.".to_string(),
+            list: false,
         }),
         _ => None,
     };
-    let (manifest, manifest_error) = match applied_manifest(kind, state, namespace, name) {
-        Ok(m) => (m, String::new()),
-        Err(e) => (String::new(), e),
+    let (labels, sections) = match &manifest {
+        Ok(m) => (parts::labels(m), parts::sections(kind, m)),
+        Err(_) => (vec![], vec![]),
     };
+    let (manifest, manifest_error) =
+        match manifest.and_then(|m| serde_yaml::to_string(&m).map_err(|e| e.to_string())) {
+            Ok(m) => (m, String::new()),
+            Err(e) => (String::new(), e),
+        };
     Detail {
+        kind: kind.label(),
+        namespace: namespace.to_string(),
+        name: name.to_string(),
         fields,
+        labels,
+        sections,
         missing: String::new(),
         pods,
         manifest,
@@ -595,13 +646,13 @@ pub(crate) fn detail(kind: Kind, state: &ClusterState, namespace: &str, name: &s
     }
 }
 
-/// `name`'s manifest as the user applied it, as YAML, or why it isn't available.
+/// `name`'s manifest as the user applied it, or why it isn't available.
 fn applied_manifest(
     kind: Kind,
     state: &ClusterState,
     namespace: &str,
     name: &str,
-) -> Result<String, String> {
+) -> Result<serde_yaml::Value, String> {
     let manifest = match kind {
         Kind::Pod => {
             let pod = state
@@ -625,7 +676,7 @@ fn applied_manifest(
             api::manifest::try_export_manifest(&stored)?
         }
     };
-    serde_yaml::to_string(&manifest).map_err(|e| e.to_string())
+    Ok(manifest)
 }
 
 /// The JSON items of `kind` for `filter`: its `api` summaries, which carry no manifests

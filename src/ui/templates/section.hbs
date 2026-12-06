@@ -1,7 +1,8 @@
 <section class="card">
 <h2 class="card__title">{{title}}</h2>
 {{#if rows}}
-<table class="table">
+{{#if list}}{{> list-tools}}{{/if}}
+<table class="table"{{#if list}} data-list{{/if}}>
 <thead><tr>{{#each headers}}<th>{{this}}</th>{{/each}}</tr></thead>
 <tbody>
 {{#each rows}}<tr>{{#each cells}}<td>{{#if href}}<a class="table__link" href="{{href}}">{{text}}</a>{{else}}{{#if tone}}<span class="chip chip--{{tone}}">{{text}}</span>{{else}}{{text}}{{/if}}{{/if}}</td>{{/each}}</tr>

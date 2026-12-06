@@ -10,11 +10,6 @@ code { font-family: $font-mono; }
 
 a { color: var(--accent); }
 
-.page-title {
-  font-size: font-size("xl");
-  margin-bottom: space(4);
-}
-
 .status-line {
   color: var(--muted);
   font-size: font-size("xs");

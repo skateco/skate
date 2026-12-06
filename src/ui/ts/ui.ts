@@ -1,5 +1,6 @@
 // Client code for `skate ui` (openspec change `web-ui-detail-logs`, design D5): the
-// connection indicator, the log view, the narrow-screen drawer and the action dialog. Pages
+// connection indicator, the log view, the narrow-screen drawer, the action dialog, and list
+// search and sorting (openspec change `web-ui-detail-cards`, design D4). Pages
 // work without it, apart from the indicator and logs. No HTML is built from data:
 // everything received is added as text.
 
@@ -319,3 +320,182 @@ document.addEventListener(
   },
   true,
 );
+
+// --- List search and sorting ------------------------------------------------------------
+// The state lives in the URL hash (`#q=api&sort=2&dir=desc`), so it survives live updates,
+// which re-render the table, and reloads. The server never sees it.
+
+interface ListState {
+  q: string;
+  /** The sorted column's index, or -1 for the server's order. */
+  sort: number;
+  desc: boolean;
+}
+
+function readListState(): ListState {
+  const p = new URLSearchParams(location.hash.slice(1));
+  const sort = Number.parseInt(p.get("sort") ?? "", 10);
+  return { q: p.get("q") ?? "", sort: Number.isNaN(sort) ? -1 : sort, desc: p.get("dir") === "desc" };
+}
+
+function writeListState(s: ListState): void {
+  const p = new URLSearchParams();
+  if (s.q) p.set("q", s.q);
+  if (s.sort >= 0) {
+    p.set("sort", String(s.sort));
+    p.set("dir", s.desc ? "desc" : "asc");
+  }
+  const hash = p.toString();
+  // replaceState: searching and sorting don't add history entries
+  history.replaceState(history.state, "", hash ? `#${hash}` : location.pathname + location.search);
+}
+
+const AGE = /^(\d+[smhd])+$/;
+const AGE_UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+
+/** An age such as `5m` or `2d3h` in seconds, or null for other text. */
+function ageSeconds(text: string): number | null {
+  if (!AGE.test(text)) return null;
+  let total = 0;
+  for (const [, n, unit] of text.matchAll(/(\d+)([smhd])/g)) total += Number(n) * AGE_UNITS[unit];
+  return total;
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** Compares cell texts: ages by duration, numbers by value, the rest as text. */
+function compareCells(a: string, b: string): number {
+  const [ageA, ageB] = [ageSeconds(a), ageSeconds(b)];
+  if (ageA !== null && ageB !== null) return ageA - ageB;
+  const [numA, numB] = [Number(a), Number(b)];
+  if (a !== "" && b !== "" && !Number.isNaN(numA) && !Number.isNaN(numB)) return numA - numB;
+  return collator.compare(a, b);
+}
+
+function cellText(row: HTMLTableRowElement, column: number): string {
+  return row.cells[column]?.textContent?.trim() ?? "";
+}
+
+/** Applies the search and sort in `state` to a list table and its search box. */
+function applyList(table: HTMLTableElement, state: ListState): void {
+  const tools = table.previousElementSibling?.matches("[data-list-tools]")
+    ? (table.previousElementSibling as HTMLElement)
+    : null;
+  const headers = Array.from(table.tHead?.rows[0]?.cells ?? []);
+  const body = table.tBodies[0];
+  if (!body) return;
+
+  // header buttons, made once per render: a morph puts back the server's plain headers
+  headers.forEach((th, i) => {
+    if (!th.querySelector("button[data-sort]")) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "table__sort";
+      button.dataset.sort = String(i);
+      button.textContent = th.textContent;
+      th.replaceChildren(button);
+    }
+    if (i === state.sort) th.setAttribute("aria-sort", state.desc ? "descending" : "ascending");
+    else th.removeAttribute("aria-sort");
+  });
+
+  const rows = Array.from(body.rows);
+  // the server's order, to sort back to and to keep ties stable
+  rows.forEach((row, i) => {
+    if (row.dataset.order === undefined) row.dataset.order = String(i);
+  });
+  const order = (row: HTMLTableRowElement) => Number(row.dataset.order);
+  const sorted = [...rows].sort((a, b) => {
+    if (state.sort < 0) return order(a) - order(b);
+    const c = compareCells(cellText(a, state.sort), cellText(b, state.sort));
+    return (state.desc ? -c : c) || order(a) - order(b);
+  });
+  if (sorted.some((row, i) => row !== rows[i])) body.append(...sorted);
+
+  const nameColumn = Math.max(
+    0,
+    headers.findIndex((th) => th.textContent?.trim().toUpperCase() === "NAME"),
+  );
+  const q = state.q.toLowerCase();
+  let shown = 0;
+  for (const row of rows) {
+    const match = cellText(row, nameColumn).toLowerCase().includes(q);
+    row.hidden = !match;
+    if (match) shown++;
+  }
+  table.hidden = shown === 0;
+
+  if (tools) {
+    tools.hidden = false;
+    const search = tools.querySelector<HTMLInputElement>("[data-search]");
+    if (search && search.value !== state.q) search.value = state.q;
+    const none = tools.querySelector<HTMLElement>("[data-none]");
+    if (none) none.hidden = shown > 0;
+  }
+}
+
+function applyLists(): void {
+  const state = readListState();
+  document.querySelectorAll<HTMLTableElement>("table[data-list]").forEach((t) => applyList(t, state));
+}
+
+document.addEventListener("input", (e) => {
+  const search = e.target instanceof HTMLInputElement && e.target.matches("[data-search]") ? e.target : null;
+  if (!search) return;
+  writeListState({ ...readListState(), q: search.value });
+  applyLists();
+});
+
+document.addEventListener("click", (e) => {
+  const button = e.target instanceof Element ? e.target.closest<HTMLElement>("button[data-sort]") : null;
+  if (!button) return;
+  const column = Number(button.dataset.sort);
+  const state = readListState();
+  // ascending first, then descending
+  const desc = state.sort === column && !state.desc;
+  writeListState({ ...state, sort: column, desc });
+  applyLists();
+});
+
+// --- Open manifests across updates ------------------------------------------------------
+// A live update morphs the page back to the server's HTML, where `<details>` are closed.
+
+const keptOpen = new Set<string>();
+/** Set while a swap runs: the toggles it causes aren't the user's. */
+let swapping = false;
+
+document.addEventListener("htmx:beforeSwap", () => {
+  swapping = true;
+});
+// a new page starts with its manifest closed
+document.addEventListener("htmx:pushedIntoHistory", () => keptOpen.clear());
+
+document.addEventListener(
+  "toggle",
+  (e) => {
+    const details = e.target instanceof HTMLDetailsElement ? e.target : null;
+    if (swapping || !details?.matches("[data-keep-open]") || !details.id) return;
+    if (details.open) keptOpen.add(details.id);
+    else keptOpen.delete(details.id);
+  },
+  true,
+);
+
+function reopenDetails(): void {
+  for (const id of keptOpen) {
+    const details = document.getElementById(id);
+    if (details instanceof HTMLDetailsElement && !details.open) details.open = true;
+  }
+}
+
+// after every swap: a live update of #view, or a boosted navigation to another page
+document.addEventListener("htmx:afterSettle", () => {
+  applyLists();
+  reopenDetails();
+  // toggle events are queued, so the swap's own arrive before this runs
+  setTimeout(() => {
+    swapping = false;
+  });
+});
+window.addEventListener("hashchange", applyLists);
+applyLists();

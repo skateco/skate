@@ -1,15 +1,26 @@
 {{> status}}
 {{#if taken_at}}
 {{#if missing}}<p class="notice notice--warn">{{missing}}</p>{{else}}
-<div class="card">
-<table class="fields">
-{{#each fields}}<tr><th>{{name}}</th><td>{{value}}</td></tr>
-{{/each}}</table>
+<section class="card object">
+<header class="object__header">
+<div class="object__heading">
+<p class="object__kind">{{kind}}</p>
+<h1 class="object__name">{{name}}</h1>
 </div>
-{{#if pods}}{{#with pods}}{{> section}}{{/with}}{{/if}}
-<section class="card">
-<h2 class="card__title">Manifest</h2>
-{{#if manifest}}<pre class="manifest">{{manifest}}</pre>{{else}}<p class="empty card__body">{{manifest_error}}</p>{{/if}}
+{{#if actions}}<nav class="object__actions" aria-label="Actions">
+{{#each actions}}<a class="button{{#if destructive}} button--danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
+{{/each}}</nav>{{/if}}
+</header>
+<dl class="kv">
+{{#each fields}}<div class="kv__item"><dt class="kv__key">{{name}}</dt><dd class="kv__value">{{#if tone}}<span class="chip chip--{{tone}}">{{value}}</span>{{else}}{{value}}{{/if}}</dd></div>
+{{/each}}{{#if labels}}<div class="kv__item kv__item--wide"><dt class="kv__key">LABELS</dt><dd class="kv__value">{{#each labels}}<span class="chip chip--neutral">{{this}}</span> {{/each}}</dd></div>
+{{/if}}</dl>
 </section>
+{{#each sections}}{{> section}}{{/each}}
+{{#if pods}}{{#with pods}}{{> section}}{{/with}}{{/if}}
+<details class="card manifest-card" id="manifest" data-keep-open>
+<summary class="card__title manifest-card__summary">Manifest</summary>
+{{#if manifest}}<pre class="manifest">{{manifest}}</pre>{{else}}<p class="empty card__body">{{manifest_error}}</p>{{/if}}
+</details>
 {{/if}}
 {{/if}}

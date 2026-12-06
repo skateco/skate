@@ -4,6 +4,7 @@
 //! serves pages rendered from the last cluster snapshot, which a poller beside it refreshes
 //! on an interval (design D2).
 mod actions;
+mod parts;
 mod views;
 
 use crate::api::{self, Filter, NodeSummary};
@@ -39,6 +40,7 @@ const NODES_TEMPLATE: &str = include_str!("ui/templates/nodes.hbs");
 const SECTIONS_TEMPLATE: &str = include_str!("ui/templates/sections.hbs");
 const OVERVIEW_TEMPLATE: &str = include_str!("ui/templates/overview.hbs");
 const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
+const LIST_TOOLS_TEMPLATE: &str = include_str!("ui/templates/list-tools.hbs");
 const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
 const ACTION_TEMPLATE: &str = include_str!("ui/templates/action.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
@@ -305,6 +307,8 @@ impl AppState {
             .expect("status partial should parse");
         hb.register_partial("section", SECTION_TEMPLATE)
             .expect("section partial should parse");
+        hb.register_partial("list-tools", LIST_TOOLS_TEMPLATE)
+            .expect("list-tools partial should parse");
         AppState {
             token: Arc::new(token),
             port,
@@ -409,11 +413,9 @@ impl AppState {
         self.layout(Layout {
             listing,
             namespace,
-            heading: String::new(),
             fragment_url,
             body,
             logs_url: String::new(),
-            actions: vec![],
             panel,
         })
     }
@@ -434,6 +436,7 @@ impl AppState {
             "detail",
             &DetailView {
                 status: StatusView::from(&snap),
+                actions: object_actions(kind, namespace, name),
                 detail,
             },
         )
@@ -462,40 +465,19 @@ impl AppState {
             true => format!("/logs/{path}"),
             false => String::new(),
         };
-        let actions = actions::verbs(kind)
-            .iter()
-            .map(|&verb| {
-                let pending = actions::Pending {
-                    target: actions::Target::Object {
-                        kind,
-                        namespace: namespace.to_string(),
-                        name: name.to_string(),
-                    },
-                    verb,
-                };
-                ActionLink {
-                    url: pending.path(),
-                    label: verb.label(),
-                    destructive: verb.destructive(),
-                }
-            })
-            .collect();
         self.layout(Layout {
             listing: kind.listing(),
             namespace,
-            heading: format!("{} {namespace}/{name}", kind.label()),
             fragment_url: format!("/fragments/view/{path}"),
             body: self.detail_fragment(kind, namespace, name)?,
             logs_url,
-            actions,
             panel,
         })
     }
 
-    /// A page: the header with `namespace` chosen, the sidebar with `listing` current, an
-    /// optional heading
-    /// and actions, the action panel, and `body` in the container that re-fetches
-    /// `fragment_url` after each refresh.
+    /// A page: the header with `namespace` chosen, the sidebar with `listing` current, the
+    /// action panel, and `body` in the container that re-fetches `fragment_url` after each
+    /// refresh.
     fn layout(&self, l: Layout) -> Result<String, handlebars::RenderError> {
         let namespace = l.namespace.to_string();
         let snap = self.snapshot.get();
@@ -544,8 +526,6 @@ impl AppState {
                         name: n,
                     })
                     .collect(),
-                heading: l.heading,
-                actions: l.actions,
                 panel: l.panel,
                 fragment_url: l.fragment_url,
                 body: l.body,
@@ -560,13 +540,33 @@ struct Layout<'a> {
     /// The list page the page is, or is under: current in the sidebar.
     listing: Listing,
     namespace: &'a str,
-    heading: String,
     fragment_url: String,
     body: String,
     logs_url: String,
-    actions: Vec<ActionLink>,
     /// The action panel's content, already escaped by its own template.
     panel: String,
+}
+
+/// The actions `kind` offers on `name` in `namespace`.
+fn object_actions(kind: Kind, namespace: &str, name: &str) -> Vec<ActionLink> {
+    actions::verbs(kind)
+        .iter()
+        .map(|&verb| {
+            let pending = actions::Pending {
+                target: actions::Target::Object {
+                    kind,
+                    namespace: namespace.to_string(),
+                    name: name.to_string(),
+                },
+                verb,
+            };
+            ActionLink {
+                url: pending.path(),
+                label: verb.label(),
+                destructive: verb.destructive(),
+            }
+        })
+        .collect()
 }
 
 /// A button that opens an action's confirm step.
@@ -621,10 +621,6 @@ struct PageView {
     listing_path: String,
     sidebar: Vec<NavGroup>,
     namespaces: Vec<NamespaceOption>,
-    /// A detail page's object, as `namespace/name`; empty on a list page.
-    heading: String,
-    /// A detail page's actions.
-    actions: Vec<ActionLink>,
     /// The action panel's content, already escaped by its own template.
     panel: String,
     fragment_url: String,
@@ -706,6 +702,8 @@ struct NodesView {
 struct DetailView {
     #[serde(flatten)]
     status: StatusView,
+    /// The object's actions, in its card (openspec change `web-ui-detail-cards`, D1).
+    actions: Vec<ActionLink>,
     /// `None` before the first refresh.
     #[serde(flatten)]
     detail: Option<views::Detail>,
@@ -1640,10 +1638,25 @@ mod tests {
     #[tokio::test]
     async fn deployment_detail_shows_its_row_pods_and_applied_manifest() {
         let body = get_ok(&app(), "/view/deployment/web/api").await;
+        // the card names the object and holds its actions (openspec change
+        // `web-ui-detail-cards`, D1)
         assert!(
-            body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+            body.contains(
+                r#"<p class="object__kind">Deployment</p>
+<h1 class="object__name">api</h1>"#
+            ),
             "{body}"
         );
+        for verb in ["restart", "delete"] {
+            let url = format!("/actions/deployment/web/api/{verb}");
+            assert!(
+                body.contains(&format!(
+                    r##"href="{url}" hx-get="{url}" hx-target="#action-panel""##
+                )),
+                "{verb}: {body}"
+            );
+        }
+        assert_eq!(body.matches("<h1").count(), 1, "{body}");
         // no action is open, so neither is the dialog
         assert!(
             body.contains(r#"<dialog class="dialog" id="action-dialog">"#),
@@ -1662,11 +1675,15 @@ mod tests {
             "{body}"
         );
         for want in [
-            "<tr><th>READY</th><td>1/2</td></tr>",
+            r#"<dt class="kv__key">NAMESPACE</dt><dd class="kv__value">web</dd>"#,
+            r#"<dt class="kv__key">READY</dt><dd class="kv__value"><span class="chip chip--warn">1/2</span></dd>"#,
+            r#"<h2 class="card__title">Containers</h2>"#,
+            "<td>app</td><td>busybox</td><td></td>",
             r#"<h2 class="card__title">Pods</h2>"#,
             r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
             r#"<a class="table__link" href="/view/pod/web/api-2">api-2</a>"#,
-            r#"<h2 class="card__title">Manifest</h2>"#,
+            r#"<details class="card manifest-card" id="manifest" data-keep-open>"#,
+            r#"<summary class="card__title manifest-card__summary">Manifest</summary>"#,
             "kind: Deployment",
             "name: api",
         ] {
@@ -1747,6 +1764,74 @@ mod tests {
             let body = get_ok(&app(), path).await;
             assert!(body.contains(want), "{path}: missing {want}: {body}");
         }
+    }
+
+    #[tokio::test]
+    async fn detail_pages_show_their_kind_s_parts() {
+        for (path, wants) in [
+            (
+                "/view/service/web/api",
+                vec![
+                    r#"<h2 class="card__title">Ports</h2>"#,
+                    "<td></td><td>80</td><td>80</td><td>TCP</td>",
+                ],
+            ),
+            (
+                "/view/ingress/web/api",
+                vec![
+                    r#"<h2 class="card__title">Rules</h2>"#,
+                    "<td>example.com</td><td></td><td></td>",
+                ],
+            ),
+            (
+                "/view/configmap/web/app-config",
+                vec![r#"<h2 class="card__title">Keys</h2>"#, "<td>LOG_LEVEL</td>"],
+            ),
+        ] {
+            let body = get_ok(&app(), path).await;
+            for want in wants {
+                assert!(body.contains(want), "{path}: missing {want}: {body}");
+            }
+        }
+        // a ConfigMap's value is only in its manifest, which starts closed
+        let body = get_ok(&app(), "/view/configmap/web/app-config").await;
+        assert_eq!(body.matches("debug").count(), 1, "{body}");
+        let manifest = body.find(r#"<details class="card manifest-card""#).unwrap();
+        assert!(body.find("debug").unwrap() > manifest, "{body}");
+        assert!(!body.contains("data-keep-open open"), "{body}");
+        // a PVC has no parts of its own beyond its pods
+        let body = get_ok(&app(), "/view/pvc/web/db-data").await;
+        assert!(body.contains(r#"<h2 class="card__title">Mounted by</h2>"#));
+        assert_eq!(
+            body.matches(r#"<h2 class="card__title">"#).count(),
+            1,
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_tables_can_be_searched_and_sorted_but_detail_tables_cannot() {
+        for listing in Listing::ALL.into_iter().filter(|l| *l != Listing::Overview) {
+            let body = get_ok(&app(), &listing.path()).await;
+            if !body.contains("<table") {
+                // the fixture has none of this kind
+                assert!(!body.contains("data-list"), "{listing:?}: {body}");
+                continue;
+            }
+            assert!(
+                body.contains(r#"<table class="table" data-list>"#),
+                "{listing:?}: {body}"
+            );
+            assert!(
+                body.contains(r#"<div class="list-tools" data-list-tools hidden>"#),
+                "{listing:?}: {body}"
+            );
+        }
+        // an empty list has nothing to search
+        let body = get_ok(&app(), "/storage/pvcs?namespace=empty").await;
+        assert!(!body.contains("data-list"), "{body}");
+        let body = get_ok(&app(), "/view/deployment/web/api").await;
+        assert!(!body.contains("data-list"), "{body}");
     }
 
     #[tokio::test]
@@ -2929,7 +3014,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             let body = get_ok(&app, "/actions/deployment/web/api/restart").await;
             assert!(body.contains("<title>skate · prod</title>"), "{body}");
             assert!(
-                body.contains(r#"<h1 class="page-title">Deployment web/api</h1>"#),
+                body.contains(r#"<h1 class="object__name">api</h1>"#),
                 "{body}"
             );
             // the dialog is open in the page, as there's no script to make it modal

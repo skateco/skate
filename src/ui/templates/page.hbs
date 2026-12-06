@@ -45,10 +45,6 @@
 {{/each}}</nav>
 <div class="shell__scrim" data-drawer-close></div>
 <main class="content">
-{{#if heading}}<h1 class="page-title">{{heading}}</h1>{{/if}}
-{{#if actions}}<nav class="actions" aria-label="Actions">
-{{#each actions}}<a class="button{{#if destructive}} button--danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
-{{/each}}</nav>{{/if}}
 <dialog class="dialog" id="action-dialog"{{#if panel}} open{{/if}}>
 <div id="action-panel" aria-live="polite">{{{panel}}}</div>
 </dialog>

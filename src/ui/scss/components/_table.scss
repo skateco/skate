@@ -35,32 +35,28 @@
   }
 
   &__name { font-weight: 600; }
+
+  // A header's sort button, added by ui.ts (web-ui-detail-cards D4).
+  &__sort {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    cursor: pointer;
+
+    &:hover { color: var(--fg); }
+  }
+
+  [aria-sort] { color: var(--fg); }
+  [aria-sort="ascending"] &__sort::after { content: " ↑"; }
+  [aria-sort="descending"] &__sort::after { content: " ↓"; }
   &__num { text-align: right; }
 
   &__note {
     color: var(--muted);
     font-size: font-size("xs");
     margin-top: space(1);
-  }
-}
-
-// The key-value grid on detail pages.
-.fields {
-  border-collapse: collapse;
-
-  th,
-  td {
-    padding: space(2) space(4);
-    text-align: left;
-    vertical-align: top;
-  }
-
-  th {
-    color: var(--muted);
-    font-size: font-size("xs");
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    padding-right: space(8);
-    white-space: nowrap;
   }
 }
