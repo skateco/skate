@@ -15,15 +15,15 @@ The refresh also loads a per-cluster state file that's never used: it's opened w
 
 ## What Changes
 
-- **Scoped requests.** The gateway protocol gains `GetInfoScoped`. It names what to gather: which object kinds, whether to list pods, whether to read Secrets, and whether to report host figures. The skatelet skips the work for anything not asked for.
+- **Scoped requests.** **BREAKING:** the gateway's `GetInfo` request now names what to gather: which object kinds, whether to list pods, and whether to report host figures. The skatelet skips the work for anything not asked for.
 - **Each command asks for what it needs:**
   - `skate get <kind>` and `describe`: that kind, plus pods where its columns count them
   - `apply` and `delete`: the kinds in the manifest, plus pods, PVCs, StorageClasses and node capacity when placing or removing workloads
   - `rollout restart` and `create job --from`: their workload and what placing it needs
   - The UI's actions do the same per action.
-- **Everything still where needed:** `skate get all`, `skate ui`'s refresh, `cluster` commands, node creation and the admin paths keep the full `GetInfo`.
-- **No process scan.** `GetInfo` and `GetInfoScoped` refresh only memory and CPU in `sysinfo`, not processes, which nothing reads.
-- **Older gateways.** A gateway that rejects `GetInfoScoped` is asked for the full `GetInfo` instead, so commands keep working against older skatelets.
+- **Everything still where needed:** `skate get all`, `skate ui`'s refresh, `cluster` commands, node creation and the admin paths ask for everything.
+- **No process scan.** `GetInfo` refreshes only memory and CPU in `sysinfo`, not processes, which nothing reads.
+- **Not upgrade safe.** There's no fallback for older skatelets: their gateways reject the new `GetInfo`, so the CLI and the nodes' skatelets must be upgraded together.
 - **No state file.** The refresh no longer reads or creates `~/.skate/cache/<cluster>.state`, and `ClusterState::load` and `persist` go.
 - **Out of scope:** caching across commands, and changing `SystemInfo`'s shape.
 
@@ -31,7 +31,7 @@ The refresh also loads a per-cluster state file that's never used: it's opened w
 
 ### New Capabilities
 
-- `cluster-refresh`: what each command fetches from the nodes, the fallback for older gateways, and that results match a full refresh.
+- `cluster-refresh`: what each command fetches from the nodes, and that results match a full refresh.
 
 ### Modified Capabilities
 
@@ -39,9 +39,9 @@ None.
 
 ## Impact
 
-- **Protocol and skatelet (`src/skatelet/protocol.rs`, `gateway.rs`, `system.rs`):** the new request, and `info_json` split so each part runs only when asked.
+- **Protocol and skatelet (`src/skatelet/protocol.rs`, `gateway.rs`, `system.rs`):** `GetInfo`'s new fields, and `info_json` split so each part runs only when asked.
 - **CLI:**
-  - `src/node_client.rs`: a scoped call with the fallback.
+  - `src/node_client.rs`: the scoped call.
   - `src/refresh.rs`: a `Scope` argument, and no state file.
   - Each refreshing command chooses its scope: `get`, `describe`, `apply`, `delete`, `rollout`, `create`, and the UI's actions.
 - **`src/state/state.rs`:** `load`, `persist` and `path` removed.

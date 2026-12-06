@@ -37,12 +37,12 @@ For what a command uses, a scoped refresh SHALL give the same result as a full o
 - **WHEN** `skate ui` refreshes the cluster
 - **THEN** every node reports all its objects, pods, Secrets and host figures, as before
 
-### Requirement: Older gateways get a full request
-When a node's gateway rejects a scoped request, the command SHALL ask that node for everything instead and carry on, without failing or warning.
+### Requirement: CLI and skatelets upgrade together
+The CLI SHALL always send the scoped request, with no fallback for skatelets older than this change. A node whose gateway rejects it SHALL fail the command with the gateway's error, as other node errors do.
 
-#### Scenario: Mixed skatelets
+#### Scenario: Older skatelet
 - **WHEN** a user runs `skate get pods` on a cluster where one node runs a skatelet older than this change
-- **THEN** that node is asked for everything, the others only for pods, and the pods of every node are listed
+- **THEN** the command fails, naming that node and the gateway's error, and `skate upgrade node` fixes it
 
 ### Requirement: No cluster state file
 Reading the cluster SHALL NOT read, create or write a per-cluster state file.
