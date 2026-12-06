@@ -71,7 +71,7 @@
   - load average as `0.42 0.38 0.30`
   - uptime as days, hours and minutes, such as `3d 4h` or `12m`
   - the CPU clock as the mean per CPU in GHz, since the skatelet sends the sum
-  - Missing figures show as `–`.
+  - Missing figures show as `–`, and a node without swap shows `None`.
 - **Upgrade hint:** with `skatelet_outdated`, a note under the grid reads "Upgrade this node's skatelet to see load, uptime and kernel."
 - **No-JS:** the page works fully. The Cordon link falls back to the confirm page, as on the Nodes table.
 

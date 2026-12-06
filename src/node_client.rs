@@ -8,6 +8,7 @@ use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::{HOST_FACTS_EVENT, HostFacts, Request};
+use crate::skatelet::system::NodeDetails;
 use crate::state::state::{NodeState, NodeStatus};
 use anyhow::anyhow;
 use async_ssh2_tokio::client::Client;
@@ -43,6 +44,9 @@ pub trait NodeClient: Send + Sync {
         &self,
         secret_values: SecretValues<'_>,
     ) -> Result<HostInfo, Box<dyn Error>>;
+    /// Deploy path: figures only `skate ui`'s refresh asks for (openspec change
+    /// `web-ui-node-detail`, design D1). A gateway older than the request rejects it.
+    async fn get_node_details(&self) -> Result<NodeDetails, Box<dyn Error>>;
     /// Admin path: host info for provisioning and upgrades. Works before skatelet is
     /// installed, in which case `skatelet_version` is `None`. Runs without sudo, so
     /// `system_info` is always `None`.
@@ -375,7 +379,21 @@ pub(crate) async fn gateway_host_info(
         system_info: Some(system_info),
         podman_version: non_empty(facts.podman_version),
         ovs_version: non_empty(facts.ovs_version),
+        os_name: os_release.display_name(),
     })
+}
+
+/// Deploy path: the gateway's `GetNodeDetails`.
+pub(crate) async fn gateway_node_details(
+    transport: &dyn ExecTransport,
+    deployer_id: &str,
+) -> Result<NodeDetails, Box<dyn Error>> {
+    let out = GatewaySession::new(transport, deployer_id)
+        .collect(Request::GetNodeDetails {})
+        .await
+        .map_err(|e| anyhow!("failed to get node details: {}", e))?;
+    Ok(serde_json::from_str(out.stdout.trim())
+        .map_err(|e| anyhow!(e).context("failed to parse node details"))?)
 }
 
 pub(crate) async fn gateway_cordon(
@@ -501,6 +519,10 @@ pub struct HostInfo {
     pub system_info: Option<SystemInfo>,
     pub podman_version: Option<String>,
     pub ovs_version: Option<String>,
+    /// The OS as `/etc/os-release` names it, eg `Ubuntu 24.04.1 LTS` (openspec change
+    /// `web-ui-node-detail`, design D2).
+    #[serde(default)]
+    pub os_name: Option<String>,
 }
 
 impl From<HostInfo> for NodeState {
@@ -588,6 +610,7 @@ echo ovs="$(cat /tmp/ovs-$$)";
             system_info: None,
             podman_version: None,
             ovs_version: None,
+            os_name: None,
         };
         let mut arch: Option<String> = None;
         for line in lines {
@@ -602,6 +625,7 @@ echo ovs="$(cat /tmp/ovs-$$)";
                             &os_release.name,
                             &os_release.variant_id,
                         );
+                        host_info.os_name = os_release.display_name();
                     }
                     "skatelet" => {
                         host_info.skatelet_version = match v {
@@ -695,22 +719,38 @@ echo ovs="$(cat /tmp/ovs-$$)";
 struct OsRelease {
     name: String,
     variant_id: String,
+    pretty_name: String,
 }
 
 impl OsRelease {
     fn from_str(s: &str) -> OsRelease {
         let mut name = "".to_string();
         let mut variant_id = "".to_string();
+        let mut pretty_name = "".to_string();
         for line in s.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "NAME" => name = v.to_string(),
                     "VARIANT_ID" => variant_id = v.to_string(),
+                    "PRETTY_NAME" => pretty_name = v.to_string(),
                     _ => {}
                 }
             }
         }
-        OsRelease { name, variant_id }
+        OsRelease {
+            name,
+            variant_id,
+            pretty_name,
+        }
+    }
+
+    /// The OS's name for people: `PRETTY_NAME`, else `NAME`, without quotes.
+    fn display_name(&self) -> Option<String> {
+        let unquote = |v: &str| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
+        [&self.pretty_name, &self.name]
+            .into_iter()
+            .map(|v| unquote(v))
+            .find(|v| !v.is_empty())
     }
 }
 
@@ -781,6 +821,10 @@ impl NodeClient for RealSsh {
             admin_client: None,
             endpoint: None,
         })
+    }
+
+    async fn get_node_details(&self) -> Result<NodeDetails, Box<dyn Error>> {
+        gateway_node_details(self, &self.user).await
     }
 
     async fn get_node_system_info(
@@ -1415,6 +1459,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn os_release_names_the_os_for_people() {
+        let pretty = OsRelease::from_str(
+            "NAME=\"Fedora Linux\"\nVARIANT_ID=coreos\nPRETTY_NAME=\"Fedora CoreOS 41.20241215.3.0\"\n",
+        );
+        assert_eq!(
+            pretty.display_name().as_deref(),
+            Some("Fedora CoreOS 41.20241215.3.0")
+        );
+        assert_eq!(
+            OsRelease::from_str("NAME='Debian'\n")
+                .display_name()
+                .as_deref(),
+            Some("Debian")
+        );
+        assert_eq!(OsRelease::from_str("ID=x\n").display_name(), None);
+    }
+
     fn facts_event() -> Response {
         Response::Event {
             data: serde_json::json!({
@@ -1455,6 +1517,8 @@ mod tests {
         assert_eq!(info.skatelet_version.as_deref(), Some("0.2.0"));
         assert_eq!(info.podman_version.as_deref(), Some("5.2.1"));
         assert_eq!(info.ovs_version, None);
+        // no PRETTY_NAME, so NAME
+        assert_eq!(info.os_name.as_deref(), Some("Ubuntu"));
         let sys = info.system_info.unwrap();
         assert_eq!(sys.num_cpus, 4);
         assert!(sys.cordoned);
@@ -1466,6 +1530,36 @@ mod tests {
         let t = MockTransport::with_responses(&[failed("database locked")]);
         let err = gateway_host_info(&t, "deploy", "n1").await.unwrap_err();
         assert!(err.to_string().contains("database locked"));
+    }
+
+    #[tokio::test]
+    async fn node_details_use_their_own_request() {
+        let details = serde_json::to_string(&NodeDetails {
+            uptime_secs: 90,
+            kernel_version: Some("6.8.0".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let t = MockTransport::with_responses(&[
+            Response::Stdout {
+                data: format!("{details}\n"),
+            },
+            ok(),
+        ]);
+        let got = gateway_node_details(&t, "deploy").await.unwrap();
+        assert_eq!(sent_request(&t), Request::GetNodeDetails {});
+        assert_eq!(got.uptime_secs, 90);
+        assert_eq!(got.kernel_version.as_deref(), Some("6.8.0"));
+    }
+
+    #[tokio::test]
+    async fn an_older_gateway_rejects_the_node_details_request() {
+        let t = MockTransport::with_responses(&[Response::Status {
+            success: false,
+            error: Some("unknown variant `get-node-details`".to_string()),
+        }]);
+        let err = gateway_node_details(&t, "deploy").await.unwrap_err();
+        assert!(err.to_string().contains("node details"), "{err}");
     }
 
     #[tokio::test]

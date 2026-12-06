@@ -22,12 +22,12 @@ pub(crate) use describe::{PvcDescription, describe_configmap, describe_node, des
 pub(crate) use filter::Filter;
 pub(crate) use logs::{LogChunk, LogRequest, LogSender, LogStream, logs};
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
-pub(crate) use nodes::{NodeSummary, node_summaries};
+pub(crate) use nodes::{NodeDetail, NodeSummary, node_detail, node_summaries};
 pub(crate) use overview::{Attention, Overview, RefreshOutcome, overview};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use workloads::{
     CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
-    deployments, pods, workload_pods,
+    deployments, node_pods, pods, workload_pods,
 };
 
 use crate::config::Config;
@@ -37,6 +37,7 @@ use crate::node_client::SecretValues;
 use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::system::NodeDetails;
 use crate::state::state::{ClusterState, NodeStatus};
 use futures::future::join_all;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,10 @@ pub(crate) struct Refreshed {
     /// Nodes that failed to connect, as the CLI prints them. A refresh can succeed with
     /// some nodes unreachable.
     pub connect_errors: Option<String>,
+    /// Each node's figures that only `skate ui` shows, by node name; a node that didn't
+    /// report them is missing (openspec change `web-ui-node-detail`, design D1). Always
+    /// empty from [`refreshed_state`].
+    pub node_details: HashMap<String, NodeDetails>,
 }
 
 /// Connects to the active cluster of `config` over the deploy path and refreshes its state,
@@ -84,12 +89,14 @@ pub(crate) async fn refreshed_state<D: RefreshDeps>(
         return Ok(Refreshed {
             state: None,
             connect_errors,
+            node_details: HashMap::new(),
         });
     };
     let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config).await?;
     Ok(Refreshed {
         state: Some(state),
         connect_errors,
+        node_details: HashMap::new(),
     })
 }
 
@@ -110,17 +117,27 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
         return Ok(Refreshed {
             state: None,
             connect_errors,
+            node_details: HashMap::new(),
         });
     };
 
+    // each node's details alongside its system info, so the refresh waits for the slower
+    // of the two; only the UI's refresh asks for them
     let results = join_all(conns.clients.iter().map(|c| async move {
-        let info = c.get_node_system_info(SecretValues::Redacted).await;
-        (c.node_name(), info.map_err(|e| e.to_string()))
+        let (info, details) = futures::join!(
+            c.get_node_system_info(SecretValues::Redacted),
+            c.get_node_details()
+        );
+        (c.node_name(), info.map_err(|e| e.to_string()), details.ok())
     }))
     .await;
     let mut infos = Vec::new();
     let mut failed: HashMap<String, String> = HashMap::new();
-    for (node, result) in results {
+    let mut node_details = HashMap::new();
+    for (node, result, details) in results {
+        if let Some(d) = details {
+            node_details.insert(node.clone(), d);
+        }
         match result {
             Ok(info) => infos.push(info),
             Err(e) => {
@@ -147,6 +164,7 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
     Ok(Refreshed {
         state: Some(state),
         connect_errors,
+        node_details,
     })
 }
 
@@ -158,6 +176,73 @@ mod tests {
     use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors, NodeClients};
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use async_trait::async_trait;
+
+    /// Connects to `client` as every node of the cluster, so tests can read its calls.
+    #[derive(Clone)]
+    struct Recording(MockNodeClient);
+
+    #[async_trait]
+    impl SshManager for Recording {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            panic!("node_connect used")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            let clients = vec![Box::new(self.0.clone()) as Box<dyn NodeClient>];
+            (Some(NodeClients { clients }), None)
+        }
+    }
+
+    impl With<dyn SshManager> for Recording {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(self.clone())
+        }
+    }
+    impl RefreshDeps for Recording {}
+
+    fn ops(client: &MockNodeClient) -> Vec<String> {
+        client.calls().into_iter().map(|(op, _)| op).collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_ui_s_refresh_asks_for_node_details() {
+        let a = Some("api-ctx-a".to_string());
+        let client = MockNodeClient::new("a1");
+        let r = refreshed_state_per_node(&Recording(client.clone()), &config(), a.clone())
+            .await
+            .unwrap();
+        assert_eq!(r.node_details["a1"].uptime_secs, 3600);
+        assert!(ops(&client).contains(&"get_node_details".to_string()));
+
+        let client = MockNodeClient::new("a1");
+        let r = refreshed_state(&Recording(client.clone()), &config(), a)
+            .await
+            .unwrap();
+        assert!(r.node_details.is_empty());
+        assert!(
+            !ops(&client).contains(&"get_node_details".to_string()),
+            "{:?}",
+            ops(&client)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_without_details_still_refreshes() {
+        let client = MockNodeClient::new("a1").failing_node_details("unknown variant");
+        let r = refreshed_state_per_node(&Recording(client), &config(), None)
+            .await
+            .unwrap();
+        assert!(r.node_details.is_empty());
+        let state = r.state.unwrap();
+        assert_eq!(state.nodes[0].node_name, "a1");
+        assert!(state.nodes[0].host_info.is_some());
+    }
 
     /// Connects to a mock of each node of the cluster it's asked for.
     struct Ssh;

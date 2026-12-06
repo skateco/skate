@@ -929,6 +929,131 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
     }
 }
 
+/// The path of node `name`'s page (openspec change `web-ui-node-detail`, design D5).
+pub(crate) fn node_path(name: &str) -> String {
+    format!("/cluster/nodes/{}", query_value(name))
+}
+
+/// The URL of the refreshing part of node `name`'s page.
+pub(crate) fn node_fragment_path(name: &str) -> String {
+    format!("/fragments/nodes/{}", query_value(name))
+}
+
+/// A node's page, formatted for its template (design D5).
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct NodePage {
+    pub name: String,
+    pub status: String,
+    pub tone: &'static str,
+    pub message: String,
+    pub cordoned: bool,
+    pub facts: Vec<Field>,
+    /// Its skatelet doesn't report load, uptime or kernel.
+    pub outdated: bool,
+    pub pods: Section,
+}
+
+const UNKNOWN: &str = "–";
+
+fn or_unknown(v: Option<String>) -> String {
+    v.filter(|v| !v.is_empty())
+        .unwrap_or_else(|| UNKNOWN.to_string())
+}
+
+fn used_of(used: Option<u64>, total: Option<u64>) -> Option<String> {
+    Some(format!("{} of {}", gib(used?), gib(total?)))
+}
+
+/// An uptime in its two largest units, eg `3d 4h`, `4h 12m` or `12m`.
+pub(crate) fn uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, secs % 86400 / 3600, secs % 3600 / 60);
+    match (d, h) {
+        (0, 0) => format!("{m}m"),
+        (0, h) => format!("{h}h {m}m"),
+        (d, h) => format!("{d}d {h}h"),
+    }
+}
+
+pub(crate) fn node_page(d: &api::NodeDetail) -> NodePage {
+    let n = &d.summary;
+    let field = |name: &str, value: String| Field {
+        name: name.to_string(),
+        value,
+        tone: None,
+    };
+    let cpu = match (&d.cpu_model, n.cpus, d.cpu_mhz) {
+        (model, Some(cpus), mhz) => {
+            let clock = mhz.map(|m| format!(" at {:.1} GHz", m as f64 / 1000.0));
+            let count = format!("{cpus} CPUs{}", clock.unwrap_or_default());
+            Some(match model {
+                Some(m) => format!("{m}, {count}"),
+                None => count,
+            })
+        }
+        (Some(m), None, _) => Some(m.clone()),
+        _ => None,
+    };
+    let disk = n.disk_total_mib.and_then(|total| {
+        let used = used_of(
+            n.disk_available_mib.map(|a| total.saturating_sub(a)),
+            Some(total),
+        )?;
+        Some(match d.disk_kind.as_deref() {
+            Some("ssd") => format!("{used}, SSD"),
+            Some("hdd") => format!("{used}, HDD"),
+            _ => used,
+        })
+    });
+    let facts = vec![
+        field("OS", or_unknown(d.os_name.clone())),
+        field("ARCHITECTURE", or_unknown(d.arch.clone())),
+        field("KERNEL", or_unknown(d.kernel_version.clone())),
+        field("HOSTNAME", or_unknown(d.hostname.clone())),
+        field("INTERNAL IP", or_unknown(d.internal_ip.clone())),
+        field("CPU", or_unknown(cpu)),
+        field(
+            "CPU USAGE",
+            or_unknown(n.cpu_usage_percent.map(|u| format!("{u:.0}%"))),
+        ),
+        field(
+            "MEMORY",
+            or_unknown(used_of(n.memory_used_mib, n.memory_total_mib)),
+        ),
+        field(
+            "SWAP",
+            or_unknown(match d.swap_total_mib {
+                Some(0) => Some("None".to_string()),
+                total => used_of(d.swap_used_mib, total),
+            }),
+        ),
+        field("ROOT DISK", or_unknown(disk)),
+        field(
+            "LOAD AVERAGE",
+            or_unknown(
+                d.load_average
+                    .as_ref()
+                    .map(|l| format!("{:.2} {:.2} {:.2}", l.one, l.five, l.fifteen)),
+            ),
+        ),
+        field("UPTIME", or_unknown(d.uptime_secs.map(uptime))),
+        field("SKATELET", or_unknown(n.skatelet_version.clone())),
+        field("PODMAN", or_unknown(d.podman_version.clone())),
+        field("OVS", or_unknown(d.ovs_version.clone())),
+    ];
+    let mut pods = pods_section("Pods", d.pods.clone(), &Filter::default());
+    pods.empty = "No pods run on this node.".to_string();
+    NodePage {
+        name: n.name.clone(),
+        status: n.status.clone(),
+        tone: status_tone(&n.status),
+        message: n.message.clone(),
+        cordoned: n.cordoned,
+        facts,
+        outdated: d.skatelet_outdated,
+        pods,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1242,19 @@ mod tests {
         assert!(v.gauges.is_empty());
         assert_eq!(v.coverage, "No node reported its usage.");
         assert_eq!(v.attention_more, "");
+    }
+
+    #[test]
+    fn uptimes_show_their_two_largest_units() {
+        assert_eq!(uptime(59), "0m");
+        assert_eq!(uptime(12 * 60), "12m");
+        assert_eq!(uptime(4 * 3600 + 12 * 60), "4h 12m");
+        assert_eq!(uptime(3 * 86400 + 4 * 3600 + 59), "3d 4h");
+    }
+
+    #[test]
+    fn node_paths_escape_the_name() {
+        assert_eq!(node_path("n1"), "/cluster/nodes/n1");
+        assert_eq!(node_path("a b/c"), "/cluster/nodes/a%20b%2Fc");
     }
 }

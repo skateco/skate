@@ -504,6 +504,20 @@ async fn logs_rejects_bad_kind_and_injected_names() {
 }
 
 #[tokio::test]
+async fn get_node_details_returns_load_uptime_and_kernel_without_commands() {
+    let h = Harness::new().await;
+    let s = h.run(&Request::GetNodeDetails {}).await;
+    s.assert_ok();
+    assert_eq!(s.audit().operation, "get-node-details");
+    let details: crate::skatelet::system::NodeDetails =
+        serde_json::from_str(s.stdout().trim()).unwrap();
+    assert!(details.uptime_secs > 0);
+    assert!(details.load_average.one >= 0.0);
+    // static sysinfo calls only: nothing is run on the node
+    assert!(h.deps.exec.calls().is_empty(), "{:?}", h.deps.exec.calls());
+}
+
+#[tokio::test]
 async fn get_info_returns_system_info() {
     let h = Harness::new().await;
     let s = h.run(&Request::GetInfo {}).await;

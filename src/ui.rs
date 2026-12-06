@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::errors::SkateError;
 use crate::refresh::RefreshDeps;
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::system::NodeDetails;
 use crate::state::state::ClusterState;
 use axum::Router;
 use axum::extract::{Path, Query, Request, State};
@@ -26,6 +27,7 @@ use futures::Stream;
 use futures::future::BoxFuture;
 use handlebars::Handlebars;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -42,6 +44,7 @@ const OVERVIEW_TEMPLATE: &str = include_str!("ui/templates/overview.hbs");
 const SECTION_TEMPLATE: &str = include_str!("ui/templates/section.hbs");
 const LIST_TOOLS_TEMPLATE: &str = include_str!("ui/templates/list-tools.hbs");
 const DETAIL_TEMPLATE: &str = include_str!("ui/templates/detail.hbs");
+const NODE_TEMPLATE: &str = include_str!("ui/templates/node.hbs");
 const ACTION_TEMPLATE: &str = include_str!("ui/templates/action.hbs");
 const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
@@ -145,6 +148,9 @@ pub(crate) struct Snapshot {
     pub error: Option<String>,
     /// Nodes that didn't connect on the latest successful refresh.
     pub connect_errors: Option<String>,
+    /// Each node's figures that only the UI shows, from the same refresh as `state`
+    /// (openspec change `web-ui-node-detail`, design D1).
+    pub node_details: Arc<HashMap<String, NodeDetails>>,
 }
 
 /// The current snapshot, and a counter of refreshes that event streams watch (design D3).
@@ -243,8 +249,10 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
             Ok(api::Refreshed {
                 state: Some(state),
                 connect_errors,
+                node_details,
             }) => {
                 snap.state = Some(Arc::new(state));
+                snap.node_details = Arc::new(node_details);
                 snap.taken_at = Some(Local::now());
                 snap.error = None;
                 snap.connect_errors = connect_errors;
@@ -252,6 +260,7 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
             Ok(api::Refreshed {
                 state: None,
                 connect_errors,
+                ..
             }) => {
                 snap.error = Some(match connect_errors {
                     Some(e) => format!("no node connected:\n{e}"),
@@ -298,6 +307,7 @@ impl AppState {
             ("sections", SECTIONS_TEMPLATE),
             ("overview", OVERVIEW_TEMPLATE),
             ("detail", DETAIL_TEMPLATE),
+            ("node", NODE_TEMPLATE),
             ("action", ACTION_TEMPLATE),
         ] {
             hb.register_template_string(name, template)
@@ -440,6 +450,42 @@ impl AppState {
                 detail,
             },
         )
+    }
+
+    /// The refreshing part of node `name`'s page.
+    fn node_fragment(&self, name: &str) -> Result<String, handlebars::RenderError> {
+        let snap = self.snapshot.get();
+        let detail = snap
+            .state
+            .as_deref()
+            .and_then(|s| api::node_detail(s, &snap.node_details, name));
+        let missing = match (&snap.state, &detail) {
+            (Some(_), None) => format!("Node {name} doesn't exist."),
+            _ => String::new(),
+        };
+        self.templates.render(
+            "node",
+            &NodeView {
+                status: StatusView::from(&snap),
+                missing,
+                action: detail
+                    .as_ref()
+                    .map(|d| node_action(name, d.summary.cordoned)),
+                node: detail.as_ref().map(views::node_page),
+            },
+        )
+    }
+
+    /// Node `name`'s page, under the Nodes page, with `panel` in its action panel.
+    fn node_page(&self, name: &str, panel: String) -> Result<String, handlebars::RenderError> {
+        self.layout(Layout {
+            listing: Listing::Nodes,
+            namespace: "",
+            fragment_url: views::node_fragment_path(name),
+            body: self.node_fragment(name)?,
+            logs_url: String::new(),
+            panel,
+        })
     }
 
     /// The detail page of `kind` `name` in `namespace`, under its kind's list page.
@@ -729,6 +775,8 @@ struct NodeRow {
     memory: String,
     disk: String,
     skatelet: String,
+    /// Its page.
+    href: String,
     /// Cordon, or Uncordon if it's cordoned.
     action: ActionLink,
 }
@@ -761,23 +809,38 @@ impl From<&NodeSummary> for NodeRow {
                 _ => MISSING.to_string(),
             },
             skatelet: n.skatelet_version.clone().unwrap_or(MISSING.to_string()),
-            action: {
-                let verb = match n.cordoned {
-                    true => actions::Verb::Uncordon,
-                    false => actions::Verb::Cordon,
-                };
-                let pending = actions::Pending {
-                    target: actions::Target::Node(n.name.clone()),
-                    verb,
-                };
-                ActionLink {
-                    url: pending.path(),
-                    label: verb.label(),
-                    destructive: false,
-                }
-            },
+            href: views::node_path(&n.name),
+            action: node_action(&n.name, n.cordoned),
         }
     }
+}
+
+/// Cordon node `name`, or Uncordon it if it's `cordoned`.
+fn node_action(name: &str, cordoned: bool) -> ActionLink {
+    let verb = match cordoned {
+        true => actions::Verb::Uncordon,
+        false => actions::Verb::Cordon,
+    };
+    let pending = actions::Pending {
+        target: actions::Target::Node(name.to_string()),
+        verb,
+    };
+    ActionLink {
+        url: pending.path(),
+        label: verb.label(),
+        destructive: false,
+    }
+}
+
+/// A node's page (openspec change `web-ui-node-detail`, design D5).
+#[derive(Serialize)]
+struct NodeView {
+    #[serde(flatten)]
+    status: StatusView,
+    /// Why there's no node to show, once the cluster has been read; empty otherwise.
+    missing: String,
+    node: Option<views::NodePage>,
+    action: Option<ActionLink>,
 }
 
 /// A kind's list as JSON: its `api` summaries as `items`, with the snapshot's time.
@@ -975,6 +1038,8 @@ pub(crate) fn router(app: AppState) -> Router {
         .route("/{group}/{listing}", get(page))
         .route("/fragments/{listing}", get(fragment))
         .route("/view/{kind}/{namespace}/{name}", get(detail_page))
+        .route("/cluster/nodes/{name}", get(node_page))
+        .route("/fragments/nodes/{name}", get(node_fragment))
         .route(
             "/fragments/view/{kind}/{namespace}/{name}",
             get(detail_fragment),
@@ -1035,6 +1100,14 @@ async fn fragment(
         Some(listing) => html(app.fragment(listing, &params.filter())),
         None => (StatusCode::NOT_FOUND, "no such page").into_response(),
     }
+}
+
+async fn node_page(State(app): State<AppState>, Path(name): Path<String>) -> Response {
+    html(app.node_page(&name, String::new()))
+}
+
+async fn node_fragment(State(app): State<AppState>, Path(name): Path<String>) -> Response {
+    html(app.node_fragment(&name))
 }
 
 async fn detail_page(
@@ -1832,6 +1905,90 @@ mod tests {
         assert!(!body.contains("data-list"), "{body}");
         let body = get_ok(&app(), "/view/deployment/web/api").await;
         assert!(!body.contains("data-list"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn node_names_link_to_their_page() {
+        let body = get_ok(&app(), "/cluster/nodes").await;
+        assert!(
+            body.contains(
+                r#"<td class="table__name"><a class="table__link" href="/cluster/nodes/n1%3Cscript%3E">n1&lt;script&gt;</a>"#
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_page_shows_its_card_facts_and_pods() {
+        let app = app();
+        app.snapshot.write().unwrap().node_details = Arc::new(HashMap::from([(
+            "n1<script>".to_string(),
+            crate::skatelet::system::NodeDetails {
+                load_average: crate::skatelet::system::LoadAverage {
+                    one: 0.42,
+                    five: 0.38,
+                    fifteen: 0.3,
+                },
+                uptime_secs: 3 * 86400 + 4 * 3600,
+                kernel_version: Some("6.8.0-51-generic".to_string()),
+            },
+        )]));
+        let body = get_ok(&app, "/cluster/nodes/n1%3Cscript%3E").await;
+        for want in [
+            r#"<p class="object__kind">Node</p>
+<h1 class="object__name">n1&lt;script&gt;</h1>"#,
+            // cordoned, so Uncordon
+            r#"href="/actions/node/n1%3Cscript%3E/uncordon""#,
+            r#"<span class="chip chip--good">Healthy</span> <span class="chip chip--warn">cordoned</span>"#,
+            r#"<dt class="kv__key">KERNEL</dt><dd class="kv__value">6.8.0-51-generic</dd>"#,
+            r#"<dt class="kv__key">LOAD AVERAGE</dt><dd class="kv__value">0.42 0.38 0.30</dd>"#,
+            r#"<dt class="kv__key">UPTIME</dt><dd class="kv__value">3d 4h</dd>"#,
+            r#"<dt class="kv__key">CPU</dt><dd class="kv__value">Intel, 4 CPUs</dd>"#,
+            r#"<dt class="kv__key">MEMORY</dt><dd class="kv__value">1.0 GiB of 4.0 GiB</dd>"#,
+            r#"<dt class="kv__key">ROOT DISK</dt><dd class="kv__value">10.0 GiB of 40.0 GiB, SSD</dd>"#,
+            r#"<dt class="kv__key">PODMAN</dt><dd class="kv__value">3.6.0</dd>"#,
+            r#"<h2 class="card__title">Pods</h2>"#,
+            r#"<a class="table__link" href="/view/pod/web/api-1">api-1</a>"#,
+            // a node's page lists skate's own pods too
+            r#"<a class="table__link" href="/view/pod/skate/coredns">coredns</a>"#,
+            r#"hx-get="/fragments/nodes/n1%3Cscript%3E""#,
+            r#"<a class="sidebar__link" href="/cluster/nodes" aria-current="page">Nodes</a>"#,
+        ] {
+            assert!(body.contains(want), "missing {want}: {body}");
+        }
+        assert!(!body.contains("Upgrade this node"), "{body}");
+        assert!(!body.contains("n1<script>"), "escaped: {body}");
+    }
+
+    #[tokio::test]
+    async fn a_node_without_details_asks_for_a_skatelet_upgrade() {
+        let body = get_ok(&app(), "/fragments/nodes/n1%3Cscript%3E").await;
+        assert!(!body.contains("<html"), "{body}");
+        assert!(
+            body.contains("Upgrade this node's skatelet to see load, uptime and kernel."),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"<dt class="kv__key">UPTIME</dt><dd class="kv__value">–</dd>"#),
+            "{body}"
+        );
+        // no swap
+        assert!(
+            body.contains(r#"<dt class="kv__key">SWAP</dt><dd class="kv__value">None</dd>"#),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_node_says_so() {
+        let body = get_ok(&app(), "/cluster/nodes/gone").await;
+        assert!(body.contains("Node gone doesn&#x27;t exist."), "{body}");
+        assert!(!body.contains("object__name"), "{body}");
+        // before the first refresh it waits rather than saying so
+        let empty = AppState::new(TOKEN.to_string(), PORT, "prod".to_string());
+        let body = get_ok(&empty, "/fragments/nodes/gone").await;
+        assert!(body.contains("Waiting for the first refresh"), "{body}");
+        assert!(!body.contains("doesn"), "{body}");
     }
 
     #[tokio::test]

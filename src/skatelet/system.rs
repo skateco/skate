@@ -60,6 +60,38 @@ pub struct DiskInfo {
     pub disk_kind: String,
 }
 
+/// Load average over 1, 5 and 15 minutes.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoadAverage {
+    pub one: f64,
+    pub five: f64,
+    pub fifteen: f64,
+}
+
+/// What the gateway's `GetNodeDetails` reports: figures only `skate ui` shows, kept off
+/// `GetInfo` so commands and actions don't wait for them (openspec change
+/// `web-ui-node-detail`, design D1).
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeDetails {
+    pub load_average: LoadAverage,
+    pub uptime_secs: u64,
+    pub kernel_version: Option<String>,
+}
+
+/// This node's [`NodeDetails`]. Each comes from a static `sysinfo` call, with no refresh.
+pub(crate) fn node_details() -> NodeDetails {
+    let load = System::load_average();
+    NodeDetails {
+        load_average: LoadAverage {
+            one: load.one,
+            five: load.five,
+            fifteen: load.fifteen,
+        },
+        uptime_secs: System::uptime(),
+        kernel_version: System::kernel_version(),
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemInfo {
     pub platform: Platform,
@@ -297,7 +329,7 @@ pub(crate) async fn info_json(
             total_space_mib: d.total_space() / BYTES_IN_MIB,
             disk_kind: match d.kind() {
                 DiskKind::HDD => "hdd",
-                DiskKind::SSD => "sdd",
+                DiskKind::SSD => "ssd",
                 DiskKind::Unknown(_) => "unknown",
             }
             .to_string(),
