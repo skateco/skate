@@ -679,7 +679,8 @@ async fn dispatch<D: GatewayDeps>(
                 .map_err(|e| e.to_string())
         }
         Action::GetNodeDetails => {
-            let json = serde_json::to_string(&node_details()).map_err(|e| e.to_string())?;
+            let details = node_details(With::<dyn ShellExec>::get(deps).as_ref());
+            let json = serde_json::to_string(&details).map_err(|e| e.to_string())?;
             sink.output(Stream::Stdout, format!("{}\n", json))
                 .map_err(|e| e.to_string())
         }

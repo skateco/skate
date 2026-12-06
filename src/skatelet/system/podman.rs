@@ -344,7 +344,7 @@ pub struct PodmanContainerInfo {
 impl PodmanContainerInfo {
     /// Whether this is the pod's infra container, which isn't part of its spec. Older
     /// skatelets don't report it, so fall back to podman's `<id>-infra` naming.
-    fn is_infra(&self, pod_prefix: &str) -> bool {
+    pub(crate) fn is_infra(&self, pod_prefix: &str) -> bool {
         match &self.runtime {
             Some(r) => r.infra,
             None => !self.names.starts_with(pod_prefix) && self.names.ends_with("-infra"),
@@ -352,7 +352,7 @@ impl PodmanContainerInfo {
     }
 
     /// The container's name in the manifest: podman names it `<pod name>-<name>`.
-    fn container_name(&self, pod_prefix: &str) -> String {
+    pub(crate) fn container_name(&self, pod_prefix: &str) -> String {
         self.names
             .strip_prefix(pod_prefix)
             .unwrap_or(&self.names)

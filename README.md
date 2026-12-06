@@ -433,6 +433,10 @@ so a view can be reloaded or bookmarked; links to the old `/?tab=` addresses red
 Open pages update after each refresh without reloading. On a narrow screen the sidebar
 opens from the menu button.
 
+Pods show the CPU (in cores) and memory they use, from the latest refresh: as columns on
+the Pods page and in the pods of a workload or node, with a workload's total, and in a
+pod's card. A node whose skatelet is older than this shows them as unknown.
+
 Each list has a search box that filters it by name, and its column headers sort it; both
 are kept in the address, so they survive updates and reloads.
 
@@ -480,6 +484,21 @@ npm, and the build copies them into the binary (`npm ci` runs on its own if
 `node_modules` is missing). The build also compiles the UI's TypeScript (`src/ui/ts/`) and
 SCSS (`src/ui/scss/`) with `npm run build`; `npm run lint` checks the SCSS. The built
 binary doesn't need any of them.
+
+## Resource usage
+
+`skate top` shows what pods and nodes use, like `kubectl top`:
+
+```shell
+skate top pods -A        # each pod's node, CPU in cores and memory
+skate top pods -n web api-1 -o yaml
+skate top nodes          # each node's CPU and memory, and its share of the node
+```
+
+`top pods` takes the same `-n`, `-A` and name as `skate get pods`, and asks each node for
+its containers' usage (one `podman stats`). With `-o json` or `-o yaml` it prints
+`PodMetrics` (`metrics.k8s.io/v1beta1`) with each container's usage, and `top nodes`
+prints `NodeMetrics`; neither prints Pods, and `skate get` never shows usage.
 
 ## Exporting resources
 

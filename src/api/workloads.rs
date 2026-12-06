@@ -190,6 +190,9 @@ pub(crate) struct PodSummary {
     /// the pod's source.
     #[serde(skip)]
     pub manifest: serde_yaml::Value,
+    /// What it uses, when its node reported it: only the UI and `skate top` fill it in
+    /// (openspec change `pod-usage`, design D5).
+    pub usage: Option<super::PodUsage>,
 }
 
 /// The pods in `state` that `filter` selects, matched by podman id or skate name.
@@ -253,6 +256,7 @@ fn pods_where(state: &ClusterState, keep: impl Fn(&PodmanPodInfo) -> bool) -> Ve
                     .sum(),
                 created: p.created,
                 manifest: serde_yaml::to_value(live).unwrap_or(serde_yaml::Value::Null),
+                usage: None,
             }
         })
         .collect()

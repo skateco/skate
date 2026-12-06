@@ -699,8 +699,12 @@ mod tests {
         client
             .calls()
             .into_iter()
-            .filter(|(op, _)| op == "get_node_system_info")
-            .map(|(_, arg)| arg)
+            .filter_map(|(op, arg)| match op.as_str() {
+                "get_node_system_info" => Some(arg),
+                // actions never ask for details (openspec change `pod-usage`, design D3)
+                "get_node_details" => Some("details".to_string()),
+                _ => None,
+            })
             .collect()
     }
 

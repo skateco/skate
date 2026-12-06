@@ -8,5 +8,6 @@
 {{#each rows}}<tr>{{#each cells}}<td>{{#if href}}<a class="table__link" href="{{href}}">{{text}}</a>{{else}}{{#if tone}}<span class="chip chip--{{tone}}">{{text}}</span>{{else}}{{text}}{{/if}}{{/if}}</td>{{/each}}</tr>
 {{/each}}</tbody>
 </table>
+{{#if note}}<p class="card__body table__note">{{note}}</p>{{/if}}
 {{else}}<p class="empty card__body">{{empty}}</p>{{/if}}
 </section>

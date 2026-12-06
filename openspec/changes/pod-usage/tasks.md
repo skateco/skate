@@ -2,22 +2,22 @@
 
 ## 1. Skatelet
 
-- [ ] 1.1 Parse `podman stats --format json` output into `ContainerUsage` (cores from `cpu_percent`, bytes from `mem_usage` and `mem_limit`, no limit when it equals host memory) (D1). Verify with unit tests on recorded output, including a container over 100%, units from B to GiB, and malformed rows skipped
-- [ ] 1.2 Add `containers` to `NodeDetails` with `#[serde(default)]`, filled by `sudo podman stats --no-stream --format json`; a failure leaves it empty (D1). Verify with gateway tests on the recording executor that `GetNodeDetails` runs the command and still answers when it fails
+- [x] 1.1 Parse `podman stats --format json` output into `ContainerUsage` (cores from `cpu_percent`, bytes from `mem_usage` and `mem_limit`, no limit when it equals host memory) (D1). Verify with unit tests on recorded output, including a container over 100%, units from B to GiB, and malformed rows skipped
+- [x] 1.2 Add `containers` to `NodeDetails` with `#[serde(default)]`, filled by `sudo podman stats --no-stream --format json`; a failure leaves it empty (D1). Verify with gateway tests on the recording executor that `GetNodeDetails` runs the command and still answers when it fails
 
 ## 2. CLI
 
-- [ ] 2.1 Add `api::usage` matching containers to pods (D2), and `api::refreshed_with_details` as the single sender of `GetNodeDetails`, used by `refreshed_state_per_node` (D3). Verify with unit tests: sums per pod, infra containers skipped, unknown when the node sent nothing or the container is missing, and the memory limit only when every container has one
-- [ ] 2.2 Add `skate top pods` and `skate top nodes` with table, JSON and YAML output (D4). Verify with tests: the columns and units, `<unknown>` usage, filters by namespace and name, `PodMetrics` and `NodeMetrics` shapes with no Pod fields, and that `top nodes` sends no details request
-- [ ] 2.3 Extend `scoped-refresh`'s per-command test so every command but `skate ui`'s refresh and `skate top pods` is shown to send no `GetNodeDetails`. Verify it passes, and fails if `apply` is made to send it
+- [x] 2.1 Add `api::usage` matching containers to pods (D2), and `api::refreshed_with_details` as the single sender of `GetNodeDetails`, used by `refreshed_state_per_node` (D3). Verify with unit tests: sums per pod, infra containers skipped, unknown when the node sent nothing or the container is missing, and the memory limit only when every container has one
+- [x] 2.2 Add `skate top pods` and `skate top nodes` with table, JSON and YAML output (D4). Verify with tests: the columns and units, `<unknown>` usage, filters by namespace and name, `PodMetrics` and `NodeMetrics` shapes with no Pod fields, and that `top nodes` sends no details request
+- [x] 2.3 Extend `scoped-refresh`'s per-command test so every command but `skate ui`'s refresh and `skate top pods` is shown to send no `GetNodeDetails`. Verify it passes, and fails if `apply` is made to send it
 
 ## 3. UI
 
-- [ ] 3.1 Let `views::section` take several extra columns, and add CPU and MEMORY to pod tables, the detail card fields, workload totals and `/api/pods` usage (D5). Verify with view and router tests: values, `–` for unknown, the total and its unknown note, sorting values, and the JSON field
+- [x] 3.1 Let `views::section` take several extra columns, and add CPU and MEMORY to pod tables, the detail card fields, workload totals and `/api/pods` usage (D5). Verify with view and router tests: values, `–` for unknown, the total and its unknown note, sorting values, and the JSON field
 
 ## 4. Docs and checks
 
-- [ ] 4.1 Add `skate top` to the README, and pod usage to its Web UI section. Verify by reading it against the specs
+- [x] 4.1 Add `skate top` to the README, and pod usage to its Web UI section. Verify by reading it against the specs
 - [ ] 4.2 Run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`), `npm run lint` and CI's end-to-end tests. Then, with the user's approval to upgrade `home`'s skatelets to this branch, check read-only:
   - `skate top pods -A` and `skate top nodes` against `podman stats` and `top` on one node, including whether the first sample reads CPU correctly
   - how long `podman stats --no-stream` takes

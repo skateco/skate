@@ -172,6 +172,7 @@ fn table(title: &'static str, headers: &[&str], rows: Vec<Row>) -> Section {
         headers: headers.iter().map(|h| h.to_string()).collect(),
         rows,
         empty: String::new(),
+        note: String::new(),
         list: false,
     }
 }

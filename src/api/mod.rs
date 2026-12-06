@@ -12,6 +12,7 @@ mod nodes;
 pub(crate) mod overview;
 pub(crate) mod pod_source;
 mod storage;
+pub(crate) mod usage;
 mod workloads;
 
 pub(crate) use actions::{
@@ -25,6 +26,7 @@ pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
 pub(crate) use nodes::{NodeDetail, NodeSummary, node_detail, node_summaries};
 pub(crate) use overview::{Attention, Overview, RefreshOutcome, overview};
 pub(crate) use storage::{PvcSummary, pvcs};
+pub(crate) use usage::{PodKey, PodUsage, pod_usage, with_usage};
 pub(crate) use workloads::{
     CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
     deployments, node_pods, pods, workload_pods,
@@ -102,14 +104,17 @@ pub(crate) async fn refreshed_state<D: RefreshDeps>(
     })
 }
 
-/// Like [`refreshed_state`], but a node that connects and then fails to report its system
-/// info is marked `Unhealthy` with the error, instead of failing the whole refresh. Every
-/// node that wasn't refreshed this time has its cached host info dropped, so stale load
-/// figures are never shown as current. For `skate ui`; the CLI keeps the strict refresh.
-pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
+/// Like [`refreshed_state`] limited to `scope`, plus each node's details (load, uptime,
+/// kernel and container usage), asked for in parallel. A node that connects and then
+/// fails to report its system info is marked `Unhealthy` with the error, instead of
+/// failing the whole refresh, and a node that wasn't refreshed has no host info, so stale
+/// figures are never shown as current. This is the only sender of `GetNodeDetails`: for
+/// `skate ui`'s refresh and `skate top pods` (openspec change `pod-usage`, design D3).
+pub(crate) async fn refreshed_with_details<D: RefreshDeps>(
     deps: &D,
     config: &Config,
     context: Option<String>,
+    scope: &InfoScope,
 ) -> Result<Refreshed, SkateError> {
     let mgr: Box<dyn SshManager> = deps.get();
     let cluster = config.active_cluster(context)?;
@@ -124,12 +129,10 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
     };
 
     // each node's details alongside its system info, so the refresh waits for the slower
-    // of the two; only the UI's refresh asks for them
-    let everything = InfoScope::everything();
-    let everything = &everything;
+    // of the two
     let results = join_all(conns.clients.iter().map(|c| async move {
         let (info, details) = futures::join!(
-            c.get_node_system_info(SecretValues::Redacted(everything)),
+            c.get_node_system_info(SecretValues::Redacted(scope)),
             c.get_node_details()
         );
         (c.node_name(), info.map_err(|e| e.to_string()), details.ok())
@@ -335,9 +338,14 @@ mod tests {
     async fn only_the_ui_s_refresh_asks_for_node_details() {
         let a = Some("api-ctx-a".to_string());
         let client = MockNodeClient::new("a1");
-        let r = refreshed_state_per_node(&Recording(client.clone()), &config(), a.clone())
-            .await
-            .unwrap();
+        let r = refreshed_with_details(
+            &Recording(client.clone()),
+            &config(),
+            a.clone(),
+            &InfoScope::everything(),
+        )
+        .await
+        .unwrap();
         assert_eq!(r.node_details["a1"].uptime_secs, 3600);
         assert!(ops(&client).contains(&"get_node_details".to_string()));
 
@@ -361,9 +369,14 @@ mod tests {
     #[tokio::test]
     async fn a_node_without_details_still_refreshes() {
         let client = MockNodeClient::new("a1").failing_node_details("unknown variant");
-        let r = refreshed_state_per_node(&Recording(client), &config(), None)
-            .await
-            .unwrap();
+        let r = refreshed_with_details(
+            &Recording(client),
+            &config(),
+            None,
+            &InfoScope::everything(),
+        )
+        .await
+        .unwrap();
         assert!(r.node_details.is_empty());
         let state = r.state.unwrap();
         assert_eq!(state.nodes[0].node_name, "a1");
@@ -433,7 +446,7 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_is_of_the_cluster_it_connects_to() {
         let b = Some("api-ctx-b".to_string());
-        let r = refreshed_state_per_node(&Deps, &config(), b.clone())
+        let r = refreshed_with_details(&Deps, &config(), b.clone(), &InfoScope::everything())
             .await
             .unwrap();
         assert_eq!(names(r), vec!["b1"]);
@@ -442,7 +455,7 @@ mod tests {
             .unwrap();
         assert_eq!(names(r), vec!["b1"]);
         // without a context, the current one
-        let r = refreshed_state_per_node(&Deps, &config(), None)
+        let r = refreshed_with_details(&Deps, &config(), None, &InfoScope::everything())
             .await
             .unwrap();
         assert_eq!(names(r), vec!["a1"]);

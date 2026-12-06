@@ -513,8 +513,37 @@ async fn get_node_details_returns_load_uptime_and_kernel_without_commands() {
         serde_json::from_str(s.stdout().trim()).unwrap();
     assert!(details.uptime_secs > 0);
     assert!(details.load_average.one >= 0.0);
-    // static sysinfo calls only: nothing is run on the node
-    assert!(h.deps.exec.calls().is_empty(), "{:?}", h.deps.exec.calls());
+    // static sysinfo calls, and podman's container usage
+    assert_eq!(
+        h.deps.exec.calls(),
+        ["sudo podman stats --no-stream --format json"]
+    );
+    // RecordingExec prints nothing, so no containers
+    assert!(details.containers.is_empty());
+}
+
+#[tokio::test]
+async fn node_details_report_container_usage_and_survive_podman_failing() {
+    use crate::test_helpers::exec::RecordingExec;
+    let mut h = Harness::new().await;
+    h.deps.exec = RecordingExec::with_responses(&[
+        r#"[{"id": "abc", "cpu_percent": "50%", "mem_usage": "10MB / 20MB"}]"#,
+    ]);
+    let s = h.run(&Request::GetNodeDetails {}).await;
+    s.assert_ok();
+    let details: crate::skatelet::system::NodeDetails =
+        serde_json::from_str(s.stdout().trim()).unwrap();
+    assert_eq!(details.containers.len(), 1);
+    assert_eq!(details.containers[0].cpu_cores, 0.5);
+
+    let mut h = Harness::new().await;
+    h.deps.exec = RecordingExec::default().fail_on("sudo podman stats");
+    let s = h.run(&Request::GetNodeDetails {}).await;
+    s.assert_ok();
+    let details: crate::skatelet::system::NodeDetails =
+        serde_json::from_str(s.stdout().trim()).unwrap();
+    assert!(details.containers.is_empty());
+    assert!(details.uptime_secs > 0);
 }
 
 #[tokio::test]
