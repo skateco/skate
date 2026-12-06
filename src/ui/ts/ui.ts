@@ -434,9 +434,11 @@ function applyList(table: HTMLTableElement, state: ListState): void {
   }
 }
 
-function applyLists(): void {
+/** Applies the search and sort to every list table in `root`: the page, or a live update's
+ * HTML before it's swapped in. */
+function applyLists(root: ParentNode = document): void {
   const state = readListState();
-  document.querySelectorAll<HTMLTableElement>("table[data-list]").forEach((t) => applyList(t, state));
+  root.querySelectorAll<HTMLTableElement>("table[data-list]").forEach((t) => applyList(t, state));
 }
 
 document.addEventListener("input", (e) => {
@@ -481,12 +483,26 @@ document.addEventListener(
   true,
 );
 
-function reopenDetails(): void {
+function reopenDetails(root: ParentNode = document): void {
   for (const id of keptOpen) {
-    const details = document.getElementById(id);
+    const details = root.querySelector(`#${CSS.escape(id)}`);
     if (details instanceof HTMLDetailsElement && !details.open) details.open = true;
   }
 }
+
+// A live update arrives as the server renders it: the search box hidden, plain headers,
+// every row in the server's order, `<details>` closed. Bringing it to what's on screen
+// before the morph means the morph only touches what really changed, instead of showing
+// the server's version for a frame and the page jumping back (the flicker).
+document.addEventListener("htmx:beforeSwap", (e) => {
+  const detail = (e as CustomEvent<{ target?: Element; serverResponse?: unknown }>).detail;
+  if (detail?.target?.id !== "view" || typeof detail.serverResponse !== "string") return;
+  const incoming = document.createElement("template");
+  incoming.innerHTML = detail.serverResponse;
+  applyLists(incoming.content);
+  reopenDetails(incoming.content);
+  detail.serverResponse = incoming.innerHTML;
+});
 
 // after every swap: a live update of #view, or a boosted navigation to another page
 document.addEventListener("htmx:afterSettle", () => {
@@ -497,5 +513,5 @@ document.addEventListener("htmx:afterSettle", () => {
     swapping = false;
   });
 });
-window.addEventListener("hashchange", applyLists);
+window.addEventListener("hashchange", () => applyLists());
 applyLists();
