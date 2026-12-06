@@ -39,3 +39,14 @@ A node whose skatelet doesn't report load average, uptime or kernel version SHAL
 #### Scenario: Skatelet before this change
 - **WHEN** node `n2` runs a skatelet that doesn't report load average
 - **THEN** `n2`'s page shows load average, uptime and kernel as unknown with the upgrade hint, and its other facts as usual
+
+### Requirement: Node details only on the UI's refresh
+Load average, uptime and kernel SHALL be requested from the nodes only by `skate ui`'s periodic refresh, in parallel with its usual request. CLI commands, and the UI's actions, SHALL NOT request them.
+
+#### Scenario: Actions aren't slowed
+- **WHEN** the user restarts a Deployment from the UI, or runs `skate apply`
+- **THEN** no node is asked for its load average, uptime or kernel as part of it
+
+#### Scenario: A node that doesn't answer
+- **WHEN** a node's gateway rejects or fails the details request on a refresh
+- **THEN** the refresh still succeeds, and that node's page shows those facts as unknown

@@ -11,13 +11,18 @@ The Nodes page shows one row per node: status, pod count, CPU, memory and disk. 
   - the pods running on it, with links to their pages
   - It updates live, and says so when a refresh no longer finds the node.
 - **Facts already collected, now shown:** OS (from `/etc/os-release`), architecture, kernel, internal IP, hostname, CPU model, CPU count and clock, memory and swap, root disk with its type, and the skatelet, podman and OVS versions.
-- **New from the skatelet:** load average over 1, 5 and 15 minutes, uptime, and kernel version. They're sent with the system info skate already fetches on each refresh, so no new requests are made.
+- **New from the skatelet:** load average over 1, 5 and 15 minutes, uptime, and kernel version.
+  - They come from a new gateway request that only `skate ui`'s refresh makes, alongside its usual one.
+  - CLI commands and the UI's actions (apply, delete, restart, cordon and the rest) don't make it, so they aren't slowed by details they don't need.
+  - This is the pattern for non-essential node data from now on.
 - **Older skatelets.** A node whose skatelet predates this change shows the new facts as unknown, with a hint to upgrade it, and everything else as before.
 - **Fix:** an SSD root disk is reported as `ssd`, not `sdd`.
 - **Out of scope:**
   - Per-pod CPU and memory, which is a follow-up change.
   - History or charts of any figure.
   - Changes to `skate get node`.
+  - Moving non-essential parts of today's system info (such as swap or the CPU model) onto the new request. That's a possible follow-up.
+  - Scoping each command's refresh to the kinds it needs, such as leaving out Ingresses and Secrets when deploying a workload. That's a separate change.
 
 ## Capabilities
 
@@ -31,8 +36,10 @@ None.
 
 ## Impact
 
-- **skatelet (`src/skatelet/system.rs`):** `SystemInfo` gains optional `load_average`, `uptime_secs` and `kernel_version`, read with `sysinfo`. Older CLIs ignore them.
+- **Gateway protocol (`src/skatelet/protocol.rs`, `gateway.rs`):** a new `GetNodeDetails {}` request, allowed for the deploy user like `GetInfo`, answered by the skatelet with load average, uptime and kernel.
+- **`src/node_client.rs`:** a `get_node_details()` call. An older gateway rejects the unknown request, which reads as "details unknown".
+- **`src/api/mod.rs`:** the UI's refresh asks each node for its details alongside its system info, and returns them with the state.
 - **CLI (`src/node_client.rs`):** `HostInfo` gains the OS name parsed from the `os_release` the gateway already sends.
 - **`src/api/nodes.rs`:** a `NodeDetail` view of one node; `/api/nodes` keeps its current fields.
 - **`src/ui.rs`, `src/ui/views.rs`, templates:** the page and fragment routes, the card, and a link from each node's name.
-- **No change** to the gateway protocol, the deploy path's requests, or `skate get node`.
+- **No change** to `GetInfo`, `SystemInfo`, the refresh of CLI commands and actions, or `skate get node`.

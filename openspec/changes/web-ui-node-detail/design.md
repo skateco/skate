@@ -13,24 +13,33 @@
 
 **Goals:**
 - One page with everything skate knows about a node, reusing the detail-card layout.
-- Load average, uptime and kernel from the skatelet, with no new request on the refresh path.
+- Load average, uptime and kernel from the skatelet, without slowing CLI commands or actions.
 - Mixed skatelet versions keep working, in both directions.
 
 **Non-Goals:**
 - Per-pod usage (`podman stats`), history, or alerts on load.
-- Changing the gateway protocol or `HostFacts`.
+- Changing `GetInfo`, `SystemInfo` or `HostFacts`.
+- Moving today's non-essential `SystemInfo` fields onto the new request (a possible follow-up).
 
 ## Decisions
 
-### D1. New facts ride in `SystemInfo`
+### D1. New facts come from their own request, made only by the UI's refresh
 
-- `SystemInfo` gains three fields, each `#[serde(default)]`:
-  - `load_average: Option<LoadAverage>` with `one`, `five` and `fifteen` as `f64`, from `System::load_average()`
-  - `uptime_secs: Option<u64>`, from `System::uptime()`
-  - `kernel_version: Option<String>`, from `System::kernel_version()`
-- **New CLI, old skatelet:** the fields are absent and deserialize to `None`.
-- **Old CLI, new skatelet:** serde ignores unknown fields, as `SystemInfo` has no `deny_unknown_fields`.
-- **Why not `HostFacts`:** it's part of the gateway's protocol and built before `GetInfo` runs. `SystemInfo` is where the other `sysinfo` figures already come from, and it's refreshed on every request.
+- **Request:** the gateway protocol gains `GetNodeDetails {}`. The skatelet answers with a `NodeDetails` JSON:
+  - `load_average` with `one`, `five` and `fifteen` as `f64`, from `System::load_average()`
+  - `uptime_secs`, from `System::uptime()`
+  - `kernel_version`, from `System::kernel_version()`
+  - These are static `sysinfo` calls that need no `System` refresh, so the request is cheap. `GetInfo`'s `RefreshKind::everything()` isn't touched.
+- **Who asks:** only `api::refreshed_state_per_node`, which `skate ui`'s poller uses. It sends `GetNodeDetails` to each connected node in the same `join_all` as `get_node_system_info`, so a refresh takes as long as the slower of the two, not their sum. `Refresh::refreshed_state`, which every CLI command and UI action uses, is unchanged.
+- **Where results go:** `Refreshed` gains `node_details: HashMap<String, NodeDetails>`, and the UI's `Snapshot` keeps them beside the state. They're never written into `ClusterState` or the cached state file.
+- **Authorisation:** the gateway allows `GetNodeDetails` to the deploy user, as it does `GetInfo`. It reads nothing but those three figures.
+- **Mixed versions:**
+  - New CLI, old gateway: the request has `deny_unknown_fields` and no such operation, so the gateway rejects it. The CLI records no details for that node and doesn't fail the refresh; the page shows the upgrade hint.
+  - Old CLI, new gateway: never sends it.
+- **Why not `SystemInfo`:** `GetInfo` runs on every CLI command and UI action. Non-essential data stays off that path (the user's rule for node data).
+- **Alternatives considered:**
+  - A `details: bool` field on `GetInfo`: old gateways reject the unknown field, so the whole refresh would fail on them.
+  - Fields in `HostFacts`: same path as `GetInfo`.
 
 ### D2. The OS name comes from the `os_release` already sent
 
@@ -44,7 +53,7 @@
 ### D4. `api::NodeDetail`
 
 - A new `node_detail(state, name) -> Option<NodeDetail>` in `src/api/nodes.rs`, holding the `NodeSummary` plus the facts from D1 to D3, each an `Option`. `NodeSummary`, `/api/nodes` and `skate get node` stay as they are.
-- `skatelet_outdated` is true when the node reported system info but none of the D1 fields. It drives the hint in the spec's "Older skatelets" requirement.
+- `node_detail` takes the node's `NodeDetails` from the snapshot as an `Option`. `skatelet_outdated` is true when the node reported system info but no details. It drives the hint in the spec's "Older skatelets" requirement.
 - The pods on the node come from `api::pods` filtered by node name, in all namespaces including `skate`, since the node page is about the machine.
 
 ### D5. Routes and page
@@ -70,9 +79,10 @@
 
 - **[`sysinfo` on non-Linux nodes.]** → `load_average` is all zeros on some platforms. The skatelet only runs on Linux, so this is accepted.
 - **[Summed clock.]** → The existing `cpu_freq_mhz` is a sum across CPUs. Dividing by the CPU count avoids changing what the skatelet sends.
+- **[One more request per node per refresh.]** → It runs in parallel with `GetInfo`, only in `skate ui`, and its figures need no `sysinfo` refresh.
 - **[A node name that is also a route word.]** → Node pages sit under `/cluster/nodes/`, so a node called `nodes` or `overview` can't clash with another page.
 
 ## Migration Plan
 
-- The skatelet and CLI change in one PR. Nodes show the new facts after `skate upgrade` (or a fresh install) puts the new skatelet on them. Until then they show the hint.
-- Rolling back means reverting the PR. Older CLIs ignore the extra fields.
+- The skatelet, gateway and CLI change in one PR. Nodes show the new facts after `skate upgrade` (or a fresh install) puts the new skatelet on them. Until then they show the hint.
+- Rolling back means reverting the PR. Older CLIs never send the new request.

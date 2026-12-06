@@ -2,12 +2,13 @@
 
 ## 1. Skatelet and CLI data
 
-- [ ] 1.1 Add `load_average`, `uptime_secs` and `kernel_version` to `SystemInfo` with `#[serde(default)]`, fill them in `info_json`, and report SSDs as `ssd` (D1, D3). Verify with unit tests that `SystemInfo` without the fields deserializes to `None`, and that one with extra unknown fields still deserializes
+- [ ] 1.1 Add `GetNodeDetails {}` to the gateway protocol, allowed for the deploy user, and have the skatelet answer with `NodeDetails` (load average, uptime, kernel) (D1). Report SSDs as `ssd` (D3). Verify with protocol tests that the request round-trips and unknown fields are still rejected, and a gateway test that the deploy user may send it
 - [ ] 1.2 Parse `PRETTY_NAME` (falling back to `NAME`) into `HostInfo.os_name` in `gateway_host_info` (D2). Verify with a unit test of `OsRelease` and the existing `info_uses_get_info_and_host_facts` test
+- [ ] 1.3 Add `get_node_details()` to the node client, and fetch it in `refreshed_state_per_node` in parallel with the system info, returning `node_details` in `Refreshed`; a rejected or failed request leaves that node without details and doesn't fail the refresh (D1). Verify with tests using the SSH mocks: details arrive for a current node, an old gateway's rejection yields none, and `Refresh::refreshed_state` sends no `GetNodeDetails`
 
 ## 2. Node detail
 
-- [ ] 2.1 Add `api::NodeDetail` and `node_detail()` with `skatelet_outdated` and the node's pods in every namespace (D4). Verify with unit tests for a current node, an old-skatelet node, a node without system info, an unknown node, and that `NodeSummary` is unchanged
+- [ ] 2.1 Keep `node_details` in the UI's `Snapshot`. Add `api::NodeDetail` and `node_detail()` with `skatelet_outdated` and the node's pods in every namespace (D4). Verify with unit tests for a current node, an old-skatelet node, a node without system info, an unknown node, and that `NodeSummary` is unchanged
 - [ ] 2.2 Add the page and fragment routes, the view model with formatted figures, `node.hbs`, and the link from each name in the Nodes table (D5). Verify with router tests:
   - the card shows the facts, the status chip and Cordon or Uncordon
   - the pods on the node are listed and linked
