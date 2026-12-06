@@ -1,0 +1,20 @@
+// The search box above a list, shown by ui.ts (web-ui-detail-cards D4).
+@use "../abstracts" as *;
+
+.list-tools {
+  @include hairline(bottom);
+
+  padding: space(2) space(4);
+
+  &__search {
+    @include control;
+
+    width: 100%;
+    max-width: size("field");
+  }
+
+  &__none {
+    margin: space(2) 0 0;
+    color: var(--muted);
+  }
+}

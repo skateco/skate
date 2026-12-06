@@ -1,5 +1,15 @@
 @use "../abstracts" as *;
 
+// The manifest's card on a detail page: closed until opened (web-ui-detail-cards D3).
+.manifest-card {
+  &__summary {
+    cursor: pointer;
+    list-style-position: inside;
+  }
+
+  &:not([open]) > &__summary { border-bottom: 0; }
+}
+
 .manifest {
   @include font("xs", "normal", $font-mono);
 

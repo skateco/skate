@@ -1,0 +1,28 @@
+// A grid of an object's fields: key above value, as many columns as fit
+// (web-ui-detail-cards D1).
+@use "../abstracts" as *;
+
+.kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(size("gauge"), 1fr));
+  gap: space(3) space(6);
+  margin: 0;
+  padding: space(3) space(4) space(4);
+
+  &__item--wide { grid-column: 1 / -1; }
+
+  &__key {
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+
+  &__value {
+    display: flex;
+    flex-wrap: wrap;
+    gap: space(1);
+    margin: space(0.5) 0 0;
+    overflow-wrap: anywhere;
+  }
+}

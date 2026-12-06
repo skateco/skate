@@ -1,0 +1,40 @@
+// A detail page's header card: what the object is and what you can do to it
+// (web-ui-detail-cards D1).
+@use "../abstracts" as *;
+
+.object {
+  &__header {
+    @include hairline(bottom);
+
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: space(3);
+    padding: space(3) space(4);
+  }
+
+  &__kind {
+    margin: 0;
+    color: var(--muted);
+    font-size: font-size("xs");
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  &__name {
+    font-size: font-size("xl");
+    overflow-wrap: anywhere;
+  }
+
+  &__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: space(2);
+
+    // Delete is set apart from the other actions.
+    .button--danger { margin-left: space(4); }
+    .button--danger:first-child { margin-left: 0; }
+  }
+}
