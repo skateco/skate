@@ -7,7 +7,7 @@
 <tbody>
 {{#each nodes}}
 <tr>
-<td class="table__name">{{name}}{{#if cordoned}} <span class="chip chip--warn">cordoned</span>{{/if}}</td>
+<td class="table__name"><a class="table__link" href="{{href}}">{{name}}</a>{{#if cordoned}} <span class="chip chip--warn">cordoned</span>{{/if}}</td>
 <td><span class="chip chip--{{tone}}">{{status}}</span>{{#if message}}<div class="table__note">{{message}}</div>{{/if}}</td>
 <td class="table__num">{{pods}}</td>
 <td>{{cpu}}</td>

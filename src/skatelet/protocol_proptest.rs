@@ -23,6 +23,7 @@ fn request() -> impl Strategy<Value = Request> {
                 namespace
             }),
         Just(Request::GetInfo {}),
+        Just(Request::GetNodeDetails {}),
         (text(), text(), text(), any::<bool>()).prop_map(|(kind, name, namespace, follow)| {
             Request::Logs {
                 kind,

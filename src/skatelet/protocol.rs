@@ -29,6 +29,9 @@ pub enum Request {
     // Empty struct variants, not unit variants: serde ignores deny_unknown_fields on
     // unit variants of internally tagged enums, so extra fields would be accepted.
     GetInfo {},
+    /// Figures only `skate ui`'s refresh asks for, kept off `GetInfo`'s path so commands
+    /// and actions aren't slowed (openspec change `web-ui-node-detail`, design D1).
+    GetNodeDetails {},
     Logs {
         kind: String,
         name: String,
@@ -290,6 +293,7 @@ mod tests {
             r#"{"operation":"apply","manifest":"x","prune":false,"extra":1}"#,
             r#"{"operation":"delete","manifest":null,"kind":null,"name":null,"namespace":null,"extra":1}"#,
             r#"{"operation":"get-info","extra":1}"#,
+            r#"{"operation":"get-node-details","extra":1}"#,
             r#"{"operation":"logs","kind":"pod","name":"a","namespace":"b","follow":false,"extra":1}"#,
             r#"{"operation":"cordon","extra":1}"#,
             r#"{"operation":"uncordon","extra":1}"#,
@@ -307,6 +311,7 @@ mod tests {
         // the plain forms still decode
         for json in [
             r#"{"operation":"get-info"}"#,
+            r#"{"operation":"get-node-details"}"#,
             r#"{"operation":"cordon"}"#,
             r#"{"operation":"uncordon"}"#,
         ] {

@@ -217,6 +217,15 @@ pub(crate) fn workload_pods(
     })
 }
 
+/// Every pod on node `node`, in every namespace including skate's own: a node's page is
+/// about the machine (openspec change `web-ui-node-detail`, design D4).
+pub(crate) fn node_pods(state: &ClusterState, node: &str) -> Vec<PodSummary> {
+    pods_where(state, |_| true)
+        .into_iter()
+        .filter(|p| p.node == node)
+        .collect()
+}
+
 /// Every pod in `state` that `keep` accepts, with the node it runs on.
 fn pods_where(state: &ClusterState, keep: impl Fn(&PodmanPodInfo) -> bool) -> Vec<PodSummary> {
     state

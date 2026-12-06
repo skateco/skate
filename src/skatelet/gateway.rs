@@ -13,7 +13,7 @@ use crate::skatelet::create::{CreateArgs, CreateDeps, JobArgs, create};
 use crate::skatelet::delete::{DeleteArgs, DeleteDeps, Deleter};
 use crate::skatelet::gateway_io::{Capture, FrameSink, Stream, dup, dup2, spawn_pump};
 use crate::skatelet::protocol::{self, Hello, HostFacts, Request, Response};
-use crate::skatelet::system::{SystemDeps, info_json};
+use crate::skatelet::system::{SystemDeps, info_json, node_details};
 use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, get_skate_label_value};
 use crate::validation::{dns1123_label, dns1123_subdomain, validate_resource_names};
@@ -163,6 +163,7 @@ enum Action {
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed(DeleteArgs),
     GetInfo,
+    GetNodeDetails,
     Logs {
         source: LogSource,
         follow: bool,
@@ -338,6 +339,7 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
             "delete needs either a manifest or kind, name and namespace".to_string(),
         )),
         Request::GetInfo {} => Ok(node_action(Action::GetInfo)),
+        Request::GetNodeDetails {} => Ok(node_action(Action::GetNodeDetails)),
         Request::Cordon {} => Ok(node_action(Action::Cordon)),
         Request::Uncordon {} => Ok(node_action(Action::Uncordon)),
         Request::Logs {
@@ -663,6 +665,11 @@ async fn dispatch<D: GatewayDeps>(
             let json = info_json(deps.get_db(), With::<dyn ShellExec>::get(deps), false)
                 .await
                 .map_err(|e| e.to_string())?;
+            sink.output(Stream::Stdout, format!("{}\n", json))
+                .map_err(|e| e.to_string())
+        }
+        Action::GetNodeDetails => {
+            let json = serde_json::to_string(&node_details()).map_err(|e| e.to_string())?;
             sink.output(Stream::Stdout, format!("{}\n", json))
                 .map_err(|e| e.to_string())
         }

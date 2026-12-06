@@ -50,6 +50,7 @@ pub fn node_state(name: &str) -> NodeState {
             }),
             podman_version: Some("3.6.0".to_string()),
             ovs_version: Some("1.0.0".to_string()),
+            os_name: None,
         }),
     }
 }

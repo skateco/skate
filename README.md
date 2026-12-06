@@ -430,6 +430,12 @@ opens from the menu button.
 Each list has a search box that filters it by name, and its column headers sort it; both
 are kept in the address, so they survive updates and reloads.
 
+Each node on the Nodes page opens its own page: its status, Cordon or Uncordon, its OS,
+kernel, CPU, memory, swap, disk, load average, uptime and versions, and the pods running on
+it. Load average, uptime and kernel are asked for only by the UI's refresh, never by CLI
+commands or actions; a node whose skatelet is older than this shows them as unknown until
+it's upgraded.
+
 Each name in a list opens its detail page: a card with its fields, labels and actions, then
 the parts of its kind from its manifest (containers and volumes, a Service's ports, an
 Ingress's rules, or a ConfigMap's key names), for a workload or PVC the pods behind it and

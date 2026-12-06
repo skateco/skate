@@ -1,0 +1,24 @@
+{{> status}}
+{{#if taken_at}}
+{{#if missing}}<p class="notice notice--warn">{{missing}}</p>{{/if}}
+{{#if node}}{{#with node}}
+<section class="card object">
+<header class="object__header">
+<div class="object__heading">
+<p class="object__kind">Node</p>
+<h1 class="object__name">{{name}}</h1>
+</div>
+{{#with @root.action}}<nav class="object__actions" aria-label="Actions">
+<a class="button" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
+</nav>{{/with}}
+</header>
+<dl class="kv">
+<div class="kv__item"><dt class="kv__key">STATUS</dt><dd class="kv__value"><span class="chip chip--{{tone}}">{{status}}</span>{{#if cordoned}} <span class="chip chip--warn">cordoned</span>{{/if}}</dd></div>
+{{#if message}}<div class="kv__item kv__item--wide"><dt class="kv__key">MESSAGE</dt><dd class="kv__value">{{message}}</dd></div>
+{{/if}}{{#each facts}}<div class="kv__item"><dt class="kv__key">{{name}}</dt><dd class="kv__value">{{value}}</dd></div>
+{{/each}}</dl>
+{{#if outdated}}<p class="card__body notice notice--warn">Upgrade this node's skatelet to see load, uptime and kernel.</p>{{/if}}
+</section>
+{{#with pods}}{{> section}}{{/with}}
+{{/with}}{{/if}}
+{{/if}}

@@ -162,6 +162,8 @@ mod mock_transport {
         reject_remove: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
+        /// `get_node_details` fails with this error, as an older gateway would.
+        node_details_error: Option<String>,
         /// `logs` fails with this error.
         logs_error: Option<String>,
         /// `get_node_system_info` reports this, renamed to the node, instead of an empty
@@ -214,6 +216,12 @@ mod mock_transport {
         /// Fails `logs` with `error`.
         pub fn failing_logs(mut self, error: &str) -> Self {
             self.logs_error = Some(error.to_string());
+            self
+        }
+
+        /// Fails `get_node_details` with `error`.
+        pub fn failing_node_details(mut self, error: &str) -> Self {
+            self.node_details_error = Some(error.to_string());
             self
         }
 
@@ -336,6 +344,19 @@ mod mock_transport {
                     ..Default::default()
                 },
             })
+        }
+        async fn get_node_details(
+            &self,
+        ) -> Result<crate::skatelet::system::NodeDetails, Box<dyn Error>> {
+            self.record("get_node_details", "");
+            match &self.node_details_error {
+                Some(e) => Err(anyhow::anyhow!("{e}").into()),
+                None => Ok(crate::skatelet::system::NodeDetails {
+                    uptime_secs: 3600,
+                    kernel_version: Some("6.8.0".to_string()),
+                    ..Default::default()
+                }),
+            }
         }
         async fn get_node_bootstrap_info(&self) -> Result<HostInfo, Box<dyn Error>> {
             self.record("get_node_bootstrap_info", "");
