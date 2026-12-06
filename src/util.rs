@@ -10,6 +10,7 @@ use crate::storage::{
 use crate::supported_resources::SupportedResources;
 use anyhow::anyhow;
 use chrono::{DateTime, Local};
+#[cfg(target_family = "wasm")]
 use deunicode::deunicode_char;
 use fs2::FileExt;
 use itertools::Itertools;
@@ -36,10 +37,6 @@ pub const CROSS_EMOJI: char = '✖';
 pub const EQUAL_EMOJI: char = '~';
 #[allow(unused)]
 pub const INFO_EMOJI: &str = "[i]";
-
-pub fn slugify<S: AsRef<str>>(s: S) -> String {
-    _slugify(s.as_ref())
-}
 
 #[derive(EnumString, Display)]
 #[strum(serialize_all = "lowercase", prefix = "skate.io/")]
@@ -68,6 +65,7 @@ pub fn slugify_owned(s: String) -> String {
 }
 
 // avoid unnecessary monomorphizations
+#[cfg(target_family = "wasm")]
 fn _slugify(s: &str) -> String {
     let mut slug: Vec<u8> = Vec::with_capacity(s.len());
     // Starts with true to avoid leading -

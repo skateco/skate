@@ -162,7 +162,7 @@ enum Action {
     Apply(Vec<SupportedResources>),
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed(DeleteArgs),
-    GetInfo,
+    GetInfo(protocol::InfoScope),
     GetNodeDetails,
     Logs {
         source: LogSource,
@@ -338,7 +338,7 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
         Request::Delete { .. } => Err(no_targets(
             "delete needs either a manifest or kind, name and namespace".to_string(),
         )),
-        Request::GetInfo {} => Ok(node_action(Action::GetInfo)),
+        Request::GetInfo { scope } => Ok(node_action(Action::GetInfo(scope))),
         Request::GetNodeDetails {} => Ok(node_action(Action::GetNodeDetails)),
         Request::Cordon {} => Ok(node_action(Action::Cordon)),
         Request::Uncordon {} => Ok(node_action(Action::Uncordon)),
@@ -612,16 +612,21 @@ fn version_word(output: Result<String, Box<dyn std::error::Error>>) -> Option<St
         .map(str::to_owned)
 }
 
-/// Host facts for `GetInfo`. Commands run with fixed argv and no caller input.
-fn host_facts(execer: &dyn ShellExec) -> HostFacts {
+/// Host facts for `GetInfo`. Commands run with fixed argv and no caller input, and the
+/// version commands only when the host's figures are asked for.
+fn host_facts(execer: &dyn ShellExec, host: bool) -> HostFacts {
+    let version = |cmd: &str| match host {
+        true => version_word(execer.exec(cmd, &["--version"], None)),
+        false => None,
+    };
     HostFacts {
         hostname: sysinfo::System::host_name().unwrap_or_default(),
         arch: std::env::consts::ARCH.to_string(),
         os: std::env::consts::OS.to_string(),
         os_release: std::fs::read_to_string("/etc/os-release").unwrap_or_default(),
         skatelet_version: crate::util::version(false),
-        podman_version: version_word(execer.exec("podman", &["--version"], None)),
-        ovs_version: version_word(execer.exec("ovs-vsctl", &["--version"], None)),
+        podman_version: version("podman"),
+        ovs_version: version("ovs-vsctl"),
     }
 }
 
@@ -655,16 +660,21 @@ async fn dispatch<D: GatewayDeps>(
             .delete(args)
             .await
             .map_err(|e| e.to_string()),
-        Action::GetInfo => {
-            let facts = host_facts(With::<dyn ShellExec>::get(deps).as_ref());
+        Action::GetInfo(scope) => {
+            let facts = host_facts(With::<dyn ShellExec>::get(deps).as_ref(), scope.host);
             sink.send(&Response::Event {
                 data: serde_json::json!({ protocol::HOST_FACTS_EVENT: facts }),
             })
             .map_err(|e| e.to_string())?;
             // deploy path: Secret values are always redacted
-            let json = info_json(deps.get_db(), With::<dyn ShellExec>::get(deps), false)
-                .await
-                .map_err(|e| e.to_string())?;
+            let json = info_json(
+                deps.get_db(),
+                With::<dyn ShellExec>::get(deps),
+                false,
+                &scope,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             sink.output(Stream::Stdout, format!("{}\n", json))
                 .map_err(|e| e.to_string())
         }

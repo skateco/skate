@@ -3,6 +3,8 @@ use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::node_client::{NodeClients, SecretValues};
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::state::state::{ClusterState, NodeStatus};
 use crate::util::{CHECKBOX_EMOJI, CROSS_EMOJI};
 use anyhow::anyhow;
@@ -41,9 +43,10 @@ impl<D: RefreshDeps> Refresh<D> {
         }
         let clients = clients.expect("should have had clients");
 
-        let state = Self::refreshed_state(&cluster.name, &clients, &config)
-            .await
-            .expect("failed to refresh state");
+        let state =
+            Self::refreshed_state(&cluster.name, &clients, &config, &InfoScope::everything())
+                .await
+                .expect("failed to refresh state");
 
         if args.json {
             serde_json::to_writer(std::io::stdout(), &state)?;
@@ -61,16 +64,20 @@ impl<D: RefreshDeps> Refresh<D> {
         Ok(())
     }
 
+    /// The cluster as the nodes report it, limited to what `scope` asks for: build it with
+    /// one of [`InfoScope`]'s builders for what the command uses (openspec change
+    /// `scoped-refresh`, D3).
     pub async fn refreshed_state(
         cluster_name: &str,
         conns: &NodeClients,
         config: &Config,
+        scope: &InfoScope,
     ) -> Result<ClusterState, SkateError> {
         Self::refreshed_state_with_secret_values(
             cluster_name,
             conns,
             config,
-            SecretValues::Redacted,
+            SecretValues::Redacted(scope),
         )
         .await
     }
@@ -97,16 +104,181 @@ impl<D: RefreshDeps> Refresh<D> {
         Ok(state)
     }
 
-    /// The cluster's cached state, or an empty one when there is no readable cache.
+    /// An empty state for the cluster, which a refresh fills from the nodes. Nothing is
+    /// cached between commands (openspec change `scoped-refresh`, D6).
     pub(crate) fn cached_state(cluster_name: &str) -> ClusterState {
-        match ClusterState::load(cluster_name) {
-            Ok(state) => state,
-            Err(_) => ClusterState {
-                cluster_name: cluster_name.to_string(),
-                pinned_region: None,
-                node_rates: Default::default(),
-                nodes: vec![],
-            },
+        ClusterState {
+            cluster_name: cluster_name.to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![],
         }
+    }
+}
+
+/// Workload kinds: placing or removing one involves pods, PVCs and node capacity.
+const WORKLOADS: [ResourceType; 4] = [
+    ResourceType::Pod,
+    ResourceType::Deployment,
+    ResourceType::DaemonSet,
+    ResourceType::CronJob,
+];
+
+/// What each command asks the nodes for (openspec change `scoped-refresh`, D3). A
+/// command picks one of these, so the choice of what it fetches lives here.
+impl InfoScope {
+    /// Only `kinds`, without pods or host figures.
+    pub fn of(kinds: &[ResourceType]) -> Self {
+        InfoScope {
+            kinds: Some(dedup(kinds.to_vec())),
+            pods: false,
+            host: false,
+        }
+    }
+
+    /// What listing or describing `kind` uses: the kind, plus pods where its rows count
+    /// or show them, and host figures for nodes.
+    pub fn listing(kind: ResourceType) -> Self {
+        match kind {
+            // a pod's row and its source come from its workload's stored manifest
+            ResourceType::Pod => InfoScope {
+                pods: true,
+                ..InfoScope::of(&WORKLOADS)
+            },
+            ResourceType::Deployment
+            | ResourceType::DaemonSet
+            | ResourceType::CronJob
+            | ResourceType::PersistentVolumeClaim => InfoScope {
+                pods: true,
+                ..InfoScope::of(&[kind])
+            },
+            ResourceType::Node => InfoScope {
+                pods: true,
+                host: true,
+                ..InfoScope::of(&[])
+            },
+            _ => InfoScope::of(&[kind]),
+        }
+    }
+
+    /// What planning `kinds` onto nodes uses (`apply`, `rollout restart`): the kinds,
+    /// plus, for workloads and PVCs, the pods, PVCs, StorageClasses and node capacity
+    /// that placement reads.
+    pub fn placing(kinds: &[ResourceType]) -> Self {
+        let mut scope = InfoScope::of(kinds);
+        if kinds
+            .iter()
+            .any(|k| WORKLOADS.contains(k) || *k == ResourceType::PersistentVolumeClaim)
+        {
+            scope = InfoScope {
+                pods: true,
+                host: true,
+                ..InfoScope::of(
+                    &[
+                        kinds,
+                        &[
+                            ResourceType::PersistentVolumeClaim,
+                            ResourceType::StorageClass,
+                        ],
+                    ]
+                    .concat(),
+                )
+            };
+        }
+        scope
+    }
+
+    /// What removing `kinds` uses: the kinds, plus pods for workloads and PVCs, whose
+    /// delete checks what mounts them.
+    pub fn removing(kinds: &[ResourceType]) -> Self {
+        InfoScope {
+            pods: kinds
+                .iter()
+                .any(|k| WORKLOADS.contains(k) || *k == ResourceType::PersistentVolumeClaim),
+            ..InfoScope::of(kinds)
+        }
+    }
+}
+
+fn dedup(mut kinds: Vec<ResourceType>) -> Vec<ResourceType> {
+    let mut seen = vec![];
+    kinds.retain(|k| {
+        let new = !seen.contains(k);
+        if new {
+            seen.push(k.clone());
+        }
+        new
+    });
+    kinds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ResourceType::*;
+
+    fn kinds(scope: &InfoScope) -> Vec<ResourceType> {
+        scope.kinds.clone().expect("a scoped list of kinds")
+    }
+
+    #[test]
+    fn listing_a_kind_asks_for_it_and_what_its_rows_count() {
+        let s = InfoScope::listing(Secret);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![Secret], false, false));
+        let s = InfoScope::listing(Service);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![Service], false, false));
+        let s = InfoScope::listing(Deployment);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![Deployment], true, false));
+        let s = InfoScope::listing(PersistentVolumeClaim);
+        assert!(s.pods);
+        // a pod's source is its workload's stored manifest
+        let s = InfoScope::listing(Pod);
+        assert_eq!(kinds(&s), vec![Pod, Deployment, DaemonSet, CronJob]);
+        assert!(s.pods && !s.host);
+        let s = InfoScope::listing(Node);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![], true, true));
+    }
+
+    #[test]
+    fn placing_workloads_adds_what_placement_reads() {
+        let s = InfoScope::placing(&[Deployment, Service]);
+        assert_eq!(
+            kinds(&s),
+            vec![Deployment, Service, PersistentVolumeClaim, StorageClass]
+        );
+        assert!(s.pods && s.host);
+        assert!(!s.includes(&Secret) && !s.includes(&Ingress));
+        // a Secret or an Ingress alone needs nothing else
+        let s = InfoScope::placing(&[Secret]);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![Secret], false, false));
+        let s = InfoScope::placing(&[Ingress, Ingress]);
+        assert_eq!(kinds(&s), vec![Ingress]);
+        let s = InfoScope::placing(&[PersistentVolumeClaim]);
+        assert!(s.pods && s.host && s.includes(&StorageClass));
+    }
+
+    #[test]
+    fn removing_a_workload_or_pvc_lists_pods() {
+        assert!(InfoScope::removing(&[PersistentVolumeClaim]).pods);
+        assert!(InfoScope::removing(&[DaemonSet]).pods);
+        let s = InfoScope::removing(&[ConfigMap]);
+        assert_eq!((kinds(&s), s.pods, s.host), (vec![ConfigMap], false, false));
+    }
+
+    #[test]
+    fn everything_includes_every_kind() {
+        let s = InfoScope::everything();
+        assert!(s.pods && s.host && s.kinds.is_none());
+        assert!(s.includes(&Namespace) && s.includes(&Secret));
+    }
+
+    #[test]
+    fn a_refresh_starts_empty_and_leaves_no_state_file() {
+        let name = "scoped-refresh-test-cluster";
+        let state = Refresh::<crate::deps::SkateDeps>::cached_state(name);
+        assert_eq!(state.cluster_name, name);
+        assert!(state.nodes.is_empty());
+        let file = format!("{}/{}.state", crate::config::cache_dir(), name);
+        assert!(!std::path::Path::new(&file).exists(), "{file}");
     }
 }

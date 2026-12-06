@@ -8,6 +8,7 @@ use crate::api;
 use crate::config::Config;
 use crate::refresh::Refresh;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -338,7 +339,10 @@ async fn run_over_ssh<D: UiDeps>(
         .map(|e| e.errors.into_iter().map(|e| e.node_name).collect())
         .unwrap_or_default();
     let conns = conns.ok_or_else(|| one("no node connected"))?;
-    let state = || Refresh::<D>::refreshed_state(&cluster.name, &conns, config);
+    let conns = &conns;
+    let state = |scope: InfoScope| async move {
+        Refresh::<D>::refreshed_state(&cluster.name, conns, config, &scope).await
+    };
     match action {
         Action::Cordon { .. } => unreachable!("handled above"),
         Action::Restart {
@@ -346,7 +350,9 @@ async fn run_over_ssh<D: UiDeps>(
             namespace,
             name,
         } => {
-            let mut state = state().await.map_err(one)?;
+            let mut state = state(InfoScope::placing(std::slice::from_ref(&kind)))
+                .await
+                .map_err(one)?;
             let targets =
                 api::restart_targets(&state, &kind, &namespace, Some(&name)).map_err(one)?;
             api::restart(&conns, &mut state, &kind, &targets, false)
@@ -359,7 +365,9 @@ async fn run_over_ssh<D: UiDeps>(
             name,
             job,
         } => {
-            let state = state().await.map_err(one)?;
+            let state = state(InfoScope::of(&[ResourceType::CronJob]))
+                .await
+                .map_err(one)?;
             let node = api::run_cronjob(&conns, &state, &namespace, &name, &job, false)
                 .await
                 .map_err(one)?;
@@ -372,7 +380,9 @@ async fn run_over_ssh<D: UiDeps>(
         } => {
             let outcome = match kind {
                 ResourceType::PersistentVolumeClaim => {
-                    let state = state().await.map_err(one)?;
+                    let state = state(InfoScope::removing(&[ResourceType::PersistentVolumeClaim]))
+                        .await
+                        .map_err(one)?;
                     api::delete_pvc(&conns, &state, &namespace, &name).await
                 }
                 _ => api::delete(&conns, &kind, &namespace, &name).await,
@@ -625,4 +635,122 @@ async fn run(app: AppState, headers: HeaderMap, pending: Pending, form: ActionFo
     };
     let view = app.outcome_view(&pending, &cluster, result);
     app.respond(&headers, status, &pending, &view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Cluster, Node};
+    use crate::deps::{SshManager, With};
+    use crate::node_client::{NodeClient, NodeClientError, NodeClientErrors, NodeClients};
+    use crate::test_helpers::ssh_mocks::MockNodeClient;
+
+    /// Connects to `0` as the cluster's only node, so its calls can be read.
+    #[derive(Clone)]
+    struct Recording(MockNodeClient);
+
+    #[async_trait::async_trait]
+    impl SshManager for Recording {
+        async fn node_connect(
+            &self,
+            _: &Cluster,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            Ok(Box::new(self.0.clone()))
+        }
+        async fn cluster_connect(
+            &self,
+            _: &Cluster,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            let clients = vec![Box::new(self.0.clone()) as Box<dyn NodeClient>];
+            (Some(NodeClients { clients }), None)
+        }
+    }
+
+    impl With<dyn SshManager> for Recording {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(self.clone())
+        }
+    }
+    impl crate::refresh::RefreshDeps for Recording {}
+    impl super::super::UiDeps for Recording {}
+
+    fn config() -> Config {
+        Config {
+            current_context: Some("test".to_string()),
+            clusters: vec![Cluster {
+                name: "test".to_string(),
+                nodes: vec![Node {
+                    name: "node-1".to_string(),
+                    host: "127.0.0.1".to_string(),
+                    subnet_cidr: "20.1.0.0/16".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// The scopes `action` refreshed with, as the mock node recorded them.
+    async fn scopes_of(action: Action) -> Vec<String> {
+        let client = MockNodeClient::new("node-1");
+        // what happens after the refresh doesn't matter here
+        let _ = run_over_ssh(&Recording(client.clone()), &config(), "test", action).await;
+        client
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "get_node_system_info")
+            .map(|(_, arg)| arg)
+            .collect()
+    }
+
+    fn scope(kinds: &str, pods: bool, host: bool) -> String {
+        format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+    }
+
+    #[tokio::test]
+    async fn each_action_asks_only_for_what_it_uses() {
+        let (ns, name) = ("web".to_string(), "api".to_string());
+        assert_eq!(
+            scopes_of(Action::Restart {
+                kind: ResourceType::DaemonSet,
+                namespace: ns.clone(),
+                name: name.clone(),
+            })
+            .await,
+            vec![scope(
+                "Some([DaemonSet, PersistentVolumeClaim, StorageClass])",
+                true,
+                true
+            )]
+        );
+        assert_eq!(
+            scopes_of(Action::RunNow {
+                namespace: ns.clone(),
+                name: name.clone(),
+                job: "api-now".to_string(),
+            })
+            .await,
+            vec![scope("Some([CronJob])", false, false)]
+        );
+        assert_eq!(
+            scopes_of(Action::Delete {
+                kind: ResourceType::PersistentVolumeClaim,
+                namespace: ns.clone(),
+                name: name.clone(),
+            })
+            .await,
+            vec![scope("Some([PersistentVolumeClaim])", true, false)]
+        );
+        // other deletes and cordons need no refresh at all
+        assert!(
+            scopes_of(Action::Delete {
+                kind: ResourceType::Service,
+                namespace: ns,
+                name,
+            })
+            .await
+            .is_empty()
+        );
+    }
 }

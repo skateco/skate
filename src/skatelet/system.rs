@@ -3,7 +3,7 @@ pub(crate) mod podman;
 use std::collections::BTreeMap;
 use std::env::consts::ARCH;
 use std::error::Error;
-use sysinfo::{DiskKind, Disks, RefreshKind, System};
+use sysinfo::{CpuRefreshKind, DiskKind, Disks, MemoryRefreshKind, RefreshKind, System};
 
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
@@ -15,6 +15,7 @@ use crate::object_list_item::ObjectListItem;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::cordon::is_cordoned;
 use crate::skatelet::database::resource::{ResourceType, list_resources};
+use crate::skatelet::protocol::InfoScope;
 use crate::skatelet::system::podman::PodmanSecret;
 use crate::util::{NamespacedName, SkateLabels, TryVecInto, get_skate_label_value};
 use k8s_openapi::api::core::v1::Secret;
@@ -199,7 +200,11 @@ async fn info(
     execer: Box<dyn ShellExec>,
     include_secret_values: bool,
 ) -> Result<(), Box<dyn Error>> {
-    println!("{}", info_json(db, execer, include_secret_values).await?);
+    let scope = crate::skatelet::protocol::InfoScope::everything();
+    println!(
+        "{}",
+        info_json(db, execer, include_secret_values, &scope).await?
+    );
     Ok(())
 }
 
@@ -209,9 +214,66 @@ pub(crate) async fn info_json(
     db: SqlitePool,
     execer: Box<dyn ShellExec>,
     include_secret_values: bool,
+    scope: &InfoScope,
 ) -> Result<String, Box<dyn Error>> {
-    let sys = System::new_with_specifics(RefreshKind::everything());
+    // memory and CPU only: no field comes from the process list, the costliest part
+    let sys = scope.host.then(|| {
+        System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_memory(MemoryRefreshKind::everything())
+                .with_cpu(CpuRefreshKind::everything()),
+        )
+    });
 
+    let podman_pod_info = match scope.pods {
+        true => Some(list_pods(execer.as_ref())?),
+        false => None,
+    };
+
+    let resources: Vec<ObjectListItem> = list_resources(&db).await?.try_vec_into()?;
+    let resources = resources
+        .into_iter()
+        .filter(|r| r.resource_type != ResourceType::Secret && scope.includes(&r.resource_type));
+    let secret_info = match scope.includes(&ResourceType::Secret) {
+        true => list_secrets(execer.as_ref(), include_secret_values)?,
+        false => vec![],
+    };
+    let resources: Vec<_> = resources.chain(secret_info).collect();
+
+    let (internal_ip_addr, root_disk) = match scope.host {
+        true => host_addresses(execer),
+        false => (None, None),
+    };
+
+    let cpu = sys.as_ref().and_then(|s| s.cpus().first());
+    let info = SystemInfo {
+        platform: Platform {
+            arch: ARCH.to_string(),
+            distribution: Distribution::Unknown, // TODO
+        },
+        total_memory_mib: sys.as_ref().map_or(0, |s| s.total_memory() / BYTES_IN_MIB),
+        used_memory_mib: sys.as_ref().map_or(0, |s| s.used_memory() / BYTES_IN_MIB),
+        total_swap_mib: sys.as_ref().map_or(0, |s| s.total_swap() / BYTES_IN_MIB),
+        used_swap_mib: sys.as_ref().map_or(0, |s| s.used_swap() / BYTES_IN_MIB),
+        num_cpus: sys.as_ref().map_or(0, |s| s.cpus().len()),
+        cpu_freq_mhz: sys
+            .as_ref()
+            .map_or(0, |s| s.cpus().iter().map(|c| c.frequency()).sum()),
+        cpu_usage: sys.as_ref().map_or(0.0, |s| s.global_cpu_usage()),
+        cpu_brand: cpu.map(|c| c.brand().to_string()).unwrap_or_default(),
+        cpu_vendor_id: cpu.map(|c| c.vendor_id().to_string()).unwrap_or_default(),
+        root_disk,
+        pods: podman_pod_info,
+        resources,
+        hostname: System::host_name().unwrap_or("".to_string()),
+        internal_ip_address: internal_ip_addr,
+        cordoned: is_cordoned(),
+    };
+    Ok(serde_json::to_string(&info)?)
+}
+
+/// The node's pods as podman reports them, with their containers' runtime specs.
+fn list_pods(execer: &dyn ShellExec) -> Result<Vec<PodmanPodInfo>, Box<dyn Error>> {
     let pod_list_result = match execer.exec(
         "sudo",
         &[
@@ -238,10 +300,16 @@ pub(crate) async fn info_json(
 
     let mut podman_pod_info: Vec<PodmanPodInfo> = serde_json::from_str(&pod_list_result)
         .map_err(|e| anyhow!(e).context("failed to deserialize pod info"))?;
-    inspect_containers(execer.as_ref(), &mut podman_pod_info);
+    inspect_containers(execer, &mut podman_pod_info);
+    Ok(podman_pod_info)
+}
 
-    let resources = list_resources(&db).await?.try_vec_into()?;
-
+/// The node's Secrets from podman, with their values redacted unless
+/// `include_secret_values`.
+fn list_secrets(
+    execer: &dyn ShellExec,
+    include_secret_values: bool,
+) -> Result<Vec<ObjectListItem>, Box<dyn Error>> {
     let secrets = execer
         .exec("podman", &["secret", "ls", "--noheading"], None)
         .unwrap_or_else(|e| {
@@ -309,13 +377,11 @@ pub(crate) async fn info_json(
             })
         })
         .collect();
+    Ok(secret_info)
+}
 
-    let resources: Vec<_> = resources
-        .into_iter()
-        .filter(|item: &ObjectListItem| item.resource_type != ResourceType::Secret)
-        .chain(secret_info.into_iter())
-        .collect();
-
+/// The node's internal IP and root disk.
+fn host_addresses(execer: Box<dyn ShellExec>) -> (Option<String>, Option<DiskInfo>) {
     let internal_ip_addr = internal_ip(execer).unwrap_or_else(|e| {
         eprintln!("failed to get interface ipv4 addresses: {}", e);
         None
@@ -335,28 +401,7 @@ pub(crate) async fn info_json(
             .to_string(),
         });
 
-    let info = SystemInfo {
-        platform: Platform {
-            arch: ARCH.to_string(),
-            distribution: Distribution::Unknown, // TODO
-        },
-        total_memory_mib: sys.total_memory() / BYTES_IN_MIB,
-        used_memory_mib: sys.used_memory() / BYTES_IN_MIB,
-        total_swap_mib: sys.total_swap() / BYTES_IN_MIB,
-        used_swap_mib: sys.used_swap() / BYTES_IN_MIB,
-        num_cpus: sys.cpus().len(),
-        cpu_freq_mhz: sys.cpus().iter().map(|c| c.frequency()).sum(),
-        cpu_usage: sys.global_cpu_usage(),
-        cpu_brand: sys.cpus().first().unwrap().brand().to_string(),
-        cpu_vendor_id: sys.cpus().first().unwrap().vendor_id().to_string(),
-        root_disk,
-        pods: Some(podman_pod_info),
-        resources,
-        hostname: System::host_name().unwrap_or("".to_string()),
-        internal_ip_address: internal_ip_addr,
-        cordoned: is_cordoned(),
-    };
-    Ok(serde_json::to_string(&info)?)
+    (internal_ip_addr, root_disk)
 }
 
 /// Shown in place of every Secret value that has been redacted.

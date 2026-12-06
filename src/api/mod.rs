@@ -37,6 +37,7 @@ use crate::node_client::SecretValues;
 use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use crate::skatelet::system::NodeDetails;
 use crate::state::state::{ClusterState, NodeStatus};
 use futures::future::join_all;
@@ -80,6 +81,7 @@ pub(crate) async fn refreshed_state<D: RefreshDeps>(
     deps: &D,
     config: &Config,
     context: Option<String>,
+    scope: &InfoScope,
 ) -> Result<Refreshed, SkateError> {
     let mgr: Box<dyn SshManager> = deps.get();
     let cluster = config.active_cluster(context)?;
@@ -92,7 +94,7 @@ pub(crate) async fn refreshed_state<D: RefreshDeps>(
             node_details: HashMap::new(),
         });
     };
-    let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config).await?;
+    let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config, scope).await?;
     Ok(Refreshed {
         state: Some(state),
         connect_errors,
@@ -123,9 +125,11 @@ pub(crate) async fn refreshed_state_per_node<D: RefreshDeps>(
 
     // each node's details alongside its system info, so the refresh waits for the slower
     // of the two; only the UI's refresh asks for them
+    let everything = InfoScope::everything();
+    let everything = &everything;
     let results = join_all(conns.clients.iter().map(|c| async move {
         let (info, details) = futures::join!(
-            c.get_node_system_info(SecretValues::Redacted),
+            c.get_node_system_info(SecretValues::Redacted(everything)),
             c.get_node_details()
         );
         (c.node_name(), info.map_err(|e| e.to_string()), details.ok())
@@ -177,6 +181,123 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use async_trait::async_trait;
 
+    /// A scoped refresh lists what a full one does (openspec change `scoped-refresh`, D5).
+    mod scoped_listing {
+        use super::*;
+        use crate::skatelet::database::resource::ResourceType::{self, *};
+        use crate::state::state::NodeState;
+        use crate::test_helpers::objects::{WithPod, node_state, stored_record};
+        use crate::util::{NamespacedName, SkateLabels};
+        use k8s_openapi::api::core::v1::{PersistentVolumeClaimVolumeSource, Pod, PodSpec, Volume};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        const STORED: [&str; 8] = [
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  replicas: 2\n  selector: {matchLabels: {app: api}}\n  template:\n    metadata: {labels: {app: api}}\n    spec:\n      containers: [{name: app, image: nginx:1}]\n",
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {matchLabels: {app: agent}}\n  template:\n    metadata: {labels: {app: agent}}\n    spec:\n      containers: [{name: app, image: busybox}]\n",
+            "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports: [{port: 80}]\n",
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules: [{host: example.com}]\n",
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: one}\n",
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: cfg, namespace: web}\ndata: {LEVEL: info}\n",
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: '0 * * * *'\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers: [{name: job, image: busybox}]\n          restartPolicy: OnFailure\n",
+            "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata: {name: data, namespace: web}\nspec:\n  storageClassName: skate-local\n  accessModes: [ReadWriteOnce]\n  resources: {requests: {storage: 1Gi}}\n",
+        ];
+
+        /// A pod of `owner` (a `skate.io/<kind>` label) in `web`, mounting PVC `data`.
+        fn pod(name: &str, owner: SkateLabels, owner_name: &str) -> Pod {
+            let mut meta: ObjectMeta = NamespacedName::from(format!("{name}.web").as_str()).into();
+            let labels = meta.labels.get_or_insert_default();
+            labels.insert(owner.to_string(), owner_name.to_string());
+            // how skate marks a pod that mounts a PVC
+            labels.insert(crate::scheduler::pvc_label("data"), "data".to_string());
+            Pod {
+                metadata: meta,
+                spec: Some(PodSpec {
+                    volumes: Some(vec![Volume {
+                        name: "data".to_string(),
+                        persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                            claim_name: "data".to_string(),
+                            read_only: None,
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+
+        fn cluster() -> ClusterState {
+            let node = |name: &str| -> NodeState {
+                let mut n = node_state(name);
+                let si = n.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+                si.resources = STORED.iter().map(|y| stored_record(y, |_| {})).collect();
+                n
+            };
+            ClusterState {
+                cluster_name: "test".to_string(),
+                pinned_region: None,
+                node_rates: Default::default(),
+                nodes: vec![
+                    node("n1")
+                        .with_pod(&pod("dpl-api-0", SkateLabels::Deployment, "api"))
+                        .with_pod(&pod("dms-agent-n1", SkateLabels::Daemonset, "agent")),
+                    node("n2")
+                        .with_pod(&pod("dpl-api-1", SkateLabels::Deployment, "api"))
+                        .with_pod(&pod("crn-backup-1", SkateLabels::Cronjob, "backup")),
+                ],
+            }
+        }
+
+        fn listed<T: std::fmt::Debug>(
+            kind: ResourceType,
+            list: fn(&ClusterState, &Filter) -> Vec<T>,
+        ) -> (String, String) {
+            let full = cluster();
+            let scoped = full.scoped(&InfoScope::listing(kind));
+            let filter = Filter::default();
+            (
+                format!("{:?}", list(&scoped, &filter)),
+                format!("{:?}", list(&full, &filter)),
+            )
+        }
+
+        #[test]
+        fn listing_shows_what_a_full_refresh_shows() {
+            let cases: Vec<(ResourceType, (String, String))> = vec![
+                (Pod, listed(Pod, pods)),
+                (Deployment, listed(Deployment, deployments)),
+                (DaemonSet, listed(DaemonSet, daemonsets)),
+                (CronJob, listed(CronJob, cronjobs)),
+                (Service, listed(Service, services)),
+                (Ingress, listed(Ingress, ingresses)),
+                (PersistentVolumeClaim, listed(PersistentVolumeClaim, pvcs)),
+                (ConfigMap, listed(ConfigMap, configmaps)),
+                (Secret, listed(Secret, secrets)),
+                (Node, listed(Node, |s, _| node_summaries(s))),
+            ];
+            for (kind, (scoped, full)) in cases {
+                assert!(full.len() > 10, "{kind}: the fixture lists nothing: {full}");
+                assert_eq!(scoped, full, "{kind}");
+            }
+        }
+
+        #[test]
+        fn removing_and_restarting_find_what_a_full_refresh_finds() {
+            let full = cluster();
+            let scoped = full.scoped(&InfoScope::removing(&[PersistentVolumeClaim]));
+            let mounts = |s: &ClusterState| describe_pvc(s, "web", "data");
+            assert!(mounts(&full).is_some_and(|d| !d.pods.is_empty()));
+            assert_eq!(mounts(&scoped), mounts(&full));
+
+            for kind in [Deployment, DaemonSet] {
+                let scoped = full.scoped(&InfoScope::placing(std::slice::from_ref(&kind)));
+                let targets =
+                    |s: &ClusterState| format!("{:?}", restart_targets(s, &kind, "web", None));
+                assert_eq!(targets(&scoped), targets(&full), "{kind}");
+            }
+        }
+    }
+
     /// Connects to `client` as every node of the cluster, so tests can read its calls.
     #[derive(Clone)]
     struct Recording(MockNodeClient);
@@ -221,9 +342,14 @@ mod tests {
         assert!(ops(&client).contains(&"get_node_details".to_string()));
 
         let client = MockNodeClient::new("a1");
-        let r = refreshed_state(&Recording(client.clone()), &config(), a)
-            .await
-            .unwrap();
+        let r = refreshed_state(
+            &Recording(client.clone()),
+            &config(),
+            a,
+            &InfoScope::everything(),
+        )
+        .await
+        .unwrap();
         assert!(r.node_details.is_empty());
         assert!(
             !ops(&client).contains(&"get_node_details".to_string()),
@@ -311,7 +437,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(names(r), vec!["b1"]);
-        let r = refreshed_state(&Deps, &config(), b).await.unwrap();
+        let r = refreshed_state(&Deps, &config(), b, &InfoScope::everything())
+            .await
+            .unwrap();
         assert_eq!(names(r), vec!["b1"]);
         // without a context, the current one
         let r = refreshed_state_per_node(&Deps, &config(), None)

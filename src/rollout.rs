@@ -4,6 +4,7 @@ use crate::errors::SkateError;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skate::ConfigFileArgs;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::protocol::InfoScope;
 use anyhow::anyhow;
 use clap::{Args, Subcommand};
 use dialoguer::Confirm;
@@ -67,7 +68,9 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         let (conns, _) = mgr.cluster_connect(cluster).await;
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
-        let state = &mut Refresh::<D>::refreshed_state(&cluster.name, &conns, &config).await?;
+        let scope = InfoScope::placing(std::slice::from_ref(&resource_type));
+        let state =
+            &mut Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
 
         let targets =
             crate::api::restart_targets(state, &resource_type, &args.namespace, name.as_deref())?;

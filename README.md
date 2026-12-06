@@ -89,6 +89,12 @@ To install a skatelet you built yourself instead, for any skate version, pass it
 skate upgrade node node-1 --skatelet-binary ./target/x86_64-unknown-linux-gnu/release/skatelet
 ```
 
+Upgrade the nodes whenever you upgrade `skate`: a `skate` and a skatelet from different
+versions may not understand each other, and then commands that read the cluster fail on
+that node until it's upgraded. Commands ask each node only for what they use: `skate get
+pods` reads pods and not Secrets, and applying a Deployment skips Ingresses and Secrets.
+`skate get all` and `skate ui` read everything.
+
 ### Built on
 - Podman
 - Openresty

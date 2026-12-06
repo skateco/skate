@@ -16,7 +16,7 @@
 //! let session = GatewaySession::new(transport, deployer_id);
 //!
 //! // collect everything (apply, delete, info, cordon, create job)
-//! let out = session.collect(Request::GetInfo {}).await?;
+//! let out = session.collect(Request::GetInfo { scope: crate::skatelet::protocol::InfoScope::everything() }).await?;
 //!
 //! // or stream (logs)
 //! session
@@ -477,7 +477,9 @@ mod tests {
             ChannelEvent::Exit(1),
         ]);
         let err = GatewaySession::new(&t, "deploy")
-            .collect(Request::GetInfo {})
+            .collect(Request::GetInfo {
+                scope: crate::skatelet::protocol::InfoScope::everything(),
+            })
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -495,7 +497,9 @@ mod tests {
             ((protocol::MAX_FRAME as u32) + 1).to_be_bytes().to_vec(),
         )]);
         let err = GatewaySession::new(&t, "deploy")
-            .collect(Request::GetInfo {})
+            .collect(Request::GetInfo {
+                scope: crate::skatelet::protocol::InfoScope::everything(),
+            })
             .await
             .unwrap_err();
         assert!(err.to_string().contains("maximum size"));

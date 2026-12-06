@@ -1,10 +1,40 @@
 //! Framed protocol used by deploy clients and the privileged gateway.
+use crate::skatelet::database::resource::ResourceType;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_TOTAL: usize = 8 * 1024 * 1024;
+
+/// What a `GetInfo` gathers: only the parts a command uses are worked out on the node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfoScope {
+    /// The stored object kinds to report, `None` for every kind. Secrets are read from
+    /// podman only when they're included.
+    pub kinds: Option<Vec<ResourceType>>,
+    /// List the node's pods.
+    pub pods: bool,
+    /// Report memory, CPU, disk, the internal IP and the podman and OVS versions.
+    pub host: bool,
+}
+
+impl InfoScope {
+    /// Everything the node knows.
+    pub fn everything() -> Self {
+        InfoScope {
+            kinds: None,
+            pods: true,
+            host: true,
+        }
+    }
+
+    /// Whether objects of `kind` are included.
+    pub fn includes(&self, kind: &ResourceType) -> bool {
+        self.kinds.as_ref().is_none_or(|k| k.contains(kind))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,9 +56,12 @@ pub enum Request {
         name: Option<String>,
         namespace: Option<String>,
     },
+    /// What the node knows, limited to `scope` (openspec change `scoped-refresh`, D1).
+    GetInfo {
+        scope: InfoScope,
+    },
     // Empty struct variants, not unit variants: serde ignores deny_unknown_fields on
     // unit variants of internally tagged enums, so extra fields would be accepted.
-    GetInfo {},
     /// Figures only `skate ui`'s refresh asks for, kept off `GetInfo`'s path so commands
     /// and actions aren't slowed (openspec change `web-ui-node-detail`, design D1).
     GetNodeDetails {},
@@ -292,7 +325,10 @@ mod tests {
         for json in [
             r#"{"operation":"apply","manifest":"x","prune":false,"extra":1}"#,
             r#"{"operation":"delete","manifest":null,"kind":null,"name":null,"namespace":null,"extra":1}"#,
-            r#"{"operation":"get-info","extra":1}"#,
+            r#"{"operation":"get-info","scope":{"kinds":null,"pods":true,"host":true},"extra":1}"#,
+            r#"{"operation":"get-info","scope":{"kinds":null,"pods":true,"host":true,"extra":1}}"#,
+            // the scope is required: older CLIs' empty requests are refused
+            r#"{"operation":"get-info"}"#,
             r#"{"operation":"get-node-details","extra":1}"#,
             r#"{"operation":"logs","kind":"pod","name":"a","namespace":"b","follow":false,"extra":1}"#,
             r#"{"operation":"cordon","extra":1}"#,
@@ -310,7 +346,7 @@ mod tests {
         }
         // the plain forms still decode
         for json in [
-            r#"{"operation":"get-info"}"#,
+            r#"{"operation":"get-info","scope":{"kinds":["Pod","Secret"],"pods":false,"host":false}}"#,
             r#"{"operation":"get-node-details"}"#,
             r#"{"operation":"cordon"}"#,
             r#"{"operation":"uncordon"}"#,
