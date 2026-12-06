@@ -1,0 +1,26 @@
+# Tasks
+
+## 1. Skatelet and CLI data
+
+- [ ] 1.1 Add `load_average`, `uptime_secs` and `kernel_version` to `SystemInfo` with `#[serde(default)]`, fill them in `info_json`, and report SSDs as `ssd` (D1, D3). Verify with unit tests that `SystemInfo` without the fields deserializes to `None`, and that one with extra unknown fields still deserializes
+- [ ] 1.2 Parse `PRETTY_NAME` (falling back to `NAME`) into `HostInfo.os_name` in `gateway_host_info` (D2). Verify with a unit test of `OsRelease` and the existing `info_uses_get_info_and_host_facts` test
+
+## 2. Node detail
+
+- [ ] 2.1 Add `api::NodeDetail` and `node_detail()` with `skatelet_outdated` and the node's pods in every namespace (D4). Verify with unit tests for a current node, an old-skatelet node, a node without system info, an unknown node, and that `NodeSummary` is unchanged
+- [ ] 2.2 Add the page and fragment routes, the view model with formatted figures, `node.hbs`, and the link from each name in the Nodes table (D5). Verify with router tests:
+  - the card shows the facts, the status chip and Cordon or Uncordon
+  - the pods on the node are listed and linked
+  - the old-skatelet hint appears only when it applies
+  - an unknown node says it doesn't exist
+  - the sidebar marks Nodes, and node names in links are escaped
+
+## 3. Docs and checks
+
+- [ ] 3.1 Update the README's Web UI section for the node page. Verify by reading it against the spec
+- [ ] 3.2 Run `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test` (inside `devenv shell` with `SQLX_OFFLINE=1`) and `npm run lint`, then check in a browser against `home`, read-only, in light and dark and at 375px. Its nodes run the old skatelet, so check that their pages show the facts already collected and the upgrade hint. Note what the check found. Upgrading `home`'s skatelets to see the new facts needs the user's go-ahead
+
+## Workflow follow-up
+
+- Open the PR from `feat/web-ui-node-detail` against `main`.
+- Archive the change once it has merged.
