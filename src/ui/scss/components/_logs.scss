@@ -1,0 +1,53 @@
+@use "../abstracts" as *;
+
+.logs {
+  margin-top: space(7);
+
+  h2 {
+    display: flex;
+    gap: space(3);
+    align-items: center;
+  }
+
+  h2 button {
+    @include control;
+    @include font;
+
+    &:hover { border-color: var(--muted); }
+  }
+}
+
+.log-controls {
+  display: flex;
+  gap: space(3);
+  align-items: center;
+  margin-bottom: space(2);
+  color: var(--muted);
+
+  select,
+  button { @include control; }
+
+  button:hover { border-color: var(--muted); }
+}
+
+.log-status.problem { color: var(--bad); }
+
+.log {
+  @include hairline;
+  @include font("xs", "tight", $font-mono);
+
+  height: size("log");
+  overflow: auto;
+  padding: space(2) space(3);
+  background: var(--header);
+  border-radius: radius("md");
+  white-space: pre-wrap;
+  word-break: break-all;
+
+  // The gateway sends many pods' ordinary output on stderr, so stderr isn't singled out.
+  .node {
+    color: var(--muted);
+    margin-right: space(3);
+    user-select: none;
+  }
+}

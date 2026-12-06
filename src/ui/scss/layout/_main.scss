@@ -1,0 +1,10 @@
+@use "../abstracts" as *;
+
+main {
+  padding: space(6);
+  max-width: size("content");
+
+  > h1 { margin-bottom: space(4); }
+}
+
+section + section { margin-top: space(7); }

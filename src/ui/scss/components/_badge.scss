@@ -1,0 +1,10 @@
+@use "../abstracts" as *;
+
+.badge {
+  font-size: font-size("xs");
+  font-weight: 500;
+  padding: size("hairline") space(1.5);
+  border: size("hairline") solid var(--warn);
+  color: var(--warn);
+  border-radius: radius("md");
+}

@@ -1,0 +1,35 @@
+@use "../abstracts" as *;
+
+.button,
+.confirm button {
+  @include control;
+  @include font;
+
+  display: inline-block;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+
+  &:hover { border-color: var(--muted); }
+
+  &.danger {
+    color: var(--bad);
+    border-color: var(--bad);
+  }
+}
+
+// The actions bar on detail pages.
+.actions {
+  display: flex;
+  gap: space(2);
+  margin: 0 0 space(4);
+
+  // Delete is set apart from the other actions.
+  .danger { margin-left: space(4); }
+  .danger:first-child { margin-left: 0; }
+}
+
+td .button {
+  font-size: font-size("xs");
+  padding: 0 space(2);
+}

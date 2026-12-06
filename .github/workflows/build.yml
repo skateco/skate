@@ -321,6 +321,15 @@ jobs:
           EOF
       - name: Install rust target
         run: rustup target add $TARGET
+      # sass and stylelint need Node.js 20.19 or newer
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lint the UI's SCSS
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run lint
       - name: Normal Tests
         run:
           cargo test

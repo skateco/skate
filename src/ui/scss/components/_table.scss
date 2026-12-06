@@ -1,0 +1,37 @@
+@use "../abstracts" as *;
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  @include hairline(bottom);
+
+  text-align: left;
+  padding: space(2) space(3);
+  vertical-align: top;
+}
+
+th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+td a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  border-bottom: size("hairline") dotted var(--muted);
+
+  &:hover { border-bottom-style: solid; }
+}
+
+// The key-value table on detail pages.
+.fields {
+  width: auto;
+  margin-bottom: space(6);
+
+  th { padding-right: space(8); }
+}

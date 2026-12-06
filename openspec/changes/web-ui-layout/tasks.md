@@ -2,9 +2,9 @@
 
 ## 1. SCSS build
 
-- [ ] 1.1 Add the dev dependencies `sass`, `stylelint` and `stylelint-config-standard-scss`, and the scripts `build:ts`, `build:css`, `build` and `lint`. Add `.stylelintrc.json` with the D4 rules. Verify that `npm ci && npm run build && npm run lint` succeeds
-- [ ] 1.2 Port today's `skate.css` into the D4 structure with no visual change: tokens, theme, base and one partial per existing component. Delete `src/ui/css/`, and embed the generated `ui/static/skate.css`. Verify that `npm run lint` passes, that `cargo test` passes, and that a side-by-side browser check of the Nodes and Workloads pages shows no difference
-- [ ] 1.3 Extend `build.rs` so the freshness check and `rerun-if-changed` cover `src/ui/scss/`, with the same npm fallback as the TS (D5). Add `npm run lint` to CI, and a line to the README's build notes. Verify that touching a partial rebuilds the CSS on `cargo build`, and that a build with `PATH` lacking npm and an existing output only warns
+- [x] 1.1 Add the dev dependencies `sass`, `stylelint` and `stylelint-config-standard-scss`, and the scripts `build:ts`, `build:css`, `build` and `lint`. Add `.stylelintrc.json` with the D4 rules. Verify that `npm ci && npm run build && npm run lint` succeeds
+- [x] 1.2 Port today's `skate.css` into the D4 structure with no visual change: tokens, theme, base and one partial per existing component. Delete `src/ui/css/`, and embed the generated `ui/static/skate.css`. Verify that `npm run lint` passes, that `cargo test` passes, and that a side-by-side browser check of the Nodes and Workloads pages shows no difference. Checked on 2026-12-06 against `home`, read-only: the computed styles of every element under the old and new CSS matched on the Nodes, Workloads, Deployment detail (logs open) and delete confirm pages. The only difference was the letter case of the monospace font names, which doesn't change the font
+- [x] 1.3 Extend `build.rs` so the freshness check and `rerun-if-changed` cover `src/ui/scss/`, with the same npm fallback as the TS (D5). Add `npm run lint` to CI, and a line to the README's build notes. Verify that touching a partial rebuilds the CSS on `cargo build`, and that a build with `PATH` lacking npm and an existing output only warns
 
 ## 2. Routes and navigation
 

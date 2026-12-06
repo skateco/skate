@@ -1,0 +1,76 @@
+@use "../abstracts" as *;
+
+header {
+  @include hairline(bottom);
+
+  display: flex;
+  flex-wrap: wrap;
+  gap: space(4);
+  align-items: baseline;
+  padding: space(3) space(6);
+  background: var(--header);
+}
+
+.brand {
+  font-weight: 700;
+  font-size: font-size("lg");
+}
+
+.cluster {
+  color: var(--muted);
+
+  select {
+    font: inherit;
+    color: var(--muted);
+    background: transparent;
+    border: size("hairline") solid transparent;
+    border-radius: radius("sm");
+    padding: space(0.5) space(1);
+
+    &:hover,
+    &:focus {
+      color: var(--fg);
+      border-color: var(--line);
+    }
+  }
+}
+
+.tabs {
+  display: flex;
+  gap: space(1);
+
+  a {
+    color: var(--muted);
+    text-decoration: none;
+    padding: space(0.5) space(2.5);
+    border-radius: radius("sm");
+
+    &:hover { color: var(--fg); }
+  }
+
+  .active {
+    color: var(--fg);
+    background: var(--bg);
+    font-weight: 600;
+  }
+}
+
+.namespace {
+  margin-left: auto;
+  color: var(--muted);
+
+  select {
+    @include control;
+
+    margin-left: space(1.5);
+    padding: space(0.5) space(1.5);
+  }
+}
+
+.offline-badge {
+  display: none;
+  color: var(--bad);
+  font-weight: 600;
+
+  .offline & { display: inline; }
+}

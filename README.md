@@ -452,7 +452,9 @@ an optional `?namespace=`.
 
 Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
 npm, and the build copies them into the binary (`npm ci` runs on its own if
-`node_modules` is missing). The built binary doesn't need them.
+`node_modules` is missing). The build also compiles the UI's TypeScript (`src/ui/ts/`) and
+SCSS (`src/ui/scss/`) with `npm run build`; `npm run lint` checks the SCSS. The built
+binary doesn't need any of them.
 
 ## Exporting resources
 

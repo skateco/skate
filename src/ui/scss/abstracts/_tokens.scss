@@ -1,0 +1,78 @@
+// Compile-time scales. Colours are not here: they are CSS custom properties in
+// base/_theme.scss so the theme can change at runtime. Components read these through the
+// functions below and never write raw pixel values (stylelint enforces it).
+@use "sass:map";
+@use "sass:math";
+
+// Spacing is a multiple of one 4px unit; half steps are allowed (space(0.5) is 2px).
+$space-unit: 4px;
+
+$font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+$font-mono: ui-monospace, sfmono-regular, menlo, monospace;
+
+$font-sizes: (
+  "xs": 12px,
+  "sm": 13px,
+  "md": 14px,
+  "lg": 16px,
+  "xl": 18px,
+);
+
+$line-heights: (
+  "tight": 1.45,
+  "normal": 1.5,
+);
+
+$radii: (
+  "sm": 6px,
+  "md": 8px,
+  "round": 50%,
+);
+
+// Fixed lengths for particular parts of the UI.
+$sizes: (
+  "hairline": 1px,
+  "ring": 2px,
+  "spinner": 12px,
+  "field": 360px,
+  "panel": 640px,
+  "content": 1200px,
+  "log": 480px,
+);
+
+$breakpoints: (
+  "md": 768px,
+);
+
+$z-layers: (
+  "header": 10,
+  "drawer": 20,
+);
+
+@function -lookup($map, $key, $name) {
+  @if not map.has-key($map, $key) {
+    @error "Unknown #{$name} `#{$key}`; expected one of #{map.keys($map)}.";
+  }
+
+  @return map.get($map, $key);
+}
+
+@function space($steps) {
+  @if math.round($steps * 2) != $steps * 2 {
+    @error "space(#{$steps}): use whole or half steps.";
+  }
+
+  @return $steps * $space-unit;
+}
+
+@function font-size($key) { @return -lookup($font-sizes, $key, "font size"); }
+
+@function line-height($key) { @return -lookup($line-heights, $key, "line height"); }
+
+@function radius($key) { @return -lookup($radii, $key, "radius"); }
+
+@function size($key) { @return -lookup($sizes, $key, "size"); }
+
+@function breakpoint($key) { @return -lookup($breakpoints, $key, "breakpoint"); }
+
+@function z($key) { @return -lookup($z-layers, $key, "z layer"); }

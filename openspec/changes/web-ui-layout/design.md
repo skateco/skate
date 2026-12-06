@@ -88,11 +88,12 @@ Rules:
   - One block per partial, named after it.
   - Nesting goes at most two levels deep, and is used only for `&__element`, `&--modifier` and states.
 - **Templates and state.** Templates use classes only. State goes in attributes (`aria-current`, `[open]`, `.htmx-request`), not in extra classes.
-- **Enforcement.** Stylelint with `stylelint-config-standard-scss`, plus:
+- **Enforcement.** Stylelint 17 with `stylelint-config-standard-scss` 17, plus:
   - `max-nesting-depth: 2`
   - `selector-class-pattern` for BEM
-  - `color-no-hex` outside `base/_theme.scss`
-  - `scss/at-import-no-partial-leading-underscore`
+  - `color-no-hex` and `color-named` outside `base/_theme.scss`
+  - `unit-disallowed-list: px` outside `abstracts/` and the theme, so lengths come from tokens
+  - Version 17 because stylelint 18 needs Node 22.22, newer than the devenv's 22.21.
 
 Alternatives considered:
 - **Plain CSS with nesting.** Workable, but there are no maps or mixins for the breakpoint and spacing scales.

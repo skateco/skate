@@ -1,0 +1,40 @@
+@use "../abstracts" as *;
+
+h1 {
+  font-size: font-size("xl");
+  margin: 0 0 space(2);
+}
+
+h2 {
+  font-size: font-size("lg");
+  margin: 0 0 space(2);
+}
+
+.meta {
+  color: var(--muted);
+  margin: 0 0 space(3);
+}
+
+.error {
+  color: var(--bad);
+  white-space: pre-line;
+}
+
+.warn {
+  color: var(--warn);
+  white-space: pre-line;
+}
+
+.empty {
+  color: var(--muted);
+  margin: 0;
+}
+
+.message {
+  color: var(--muted);
+  font-size: font-size("xs");
+}
+
+.name { font-weight: 600; }
+.num { text-align: right; }
+.visually-hidden { @include visually-hidden; }

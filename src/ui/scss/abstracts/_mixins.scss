@@ -1,0 +1,43 @@
+@use "tokens" as *;
+
+// Styles from the given breakpoint up.
+@mixin from($bp) {
+  @media (width >= breakpoint($bp)) { @content; }
+}
+
+// Styles below the given breakpoint.
+@mixin below($bp) {
+  @media (width < breakpoint($bp)) { @content; }
+}
+
+@mixin hairline($side: null, $colour: var(--line)) {
+  @if $side {
+    border-#{$side}: size("hairline") solid $colour;
+  } @else {
+    border: size("hairline") solid $colour;
+  }
+}
+
+@mixin font($size: "md", $leading: "normal", $family: $font-sans) {
+  font: font-size($size) #{"/"} line-height($leading) $family;
+}
+
+// The shared look of form controls and buttons.
+@mixin control {
+  @include hairline;
+
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border-radius: radius("sm");
+  padding: space(0.5) space(2.5);
+}
+
+@mixin visually-hidden {
+  position: absolute;
+  width: size("hairline");
+  height: size("hairline");
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

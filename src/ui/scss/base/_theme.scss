@@ -1,0 +1,27 @@
+// Colours, as custom properties so dark mode switches at runtime. The only file allowed
+// to hold colour literals.
+:root {
+  color-scheme: light dark;
+
+  --bg: #fff;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #e5e5ea;
+  --header: #f5f5f7;
+  --good: #1a7f37;
+  --bad: #cf222e;
+  --warn: #9a6700;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161618;
+    --fg: #f2f2f7;
+    --muted: #a1a1a6;
+    --line: #2c2c2e;
+    --header: #1f1f22;
+    --good: #3fb950;
+    --bad: #f85149;
+    --warn: #d29922;
+  }
+}

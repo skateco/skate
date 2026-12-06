@@ -44,7 +44,7 @@ const HTMX_JS: &str = include_str!("ui/static/htmx.min.js");
 const SSE_JS: &str = include_str!("ui/static/sse.min.js");
 const UI_JS: &str = include_str!("ui/static/ui.js");
 const MORPH_JS: &str = include_str!("ui/static/idiomorph-ext.min.js");
-const SKATE_CSS: &str = include_str!("ui/css/skate.css");
+const SKATE_CSS: &str = include_str!("ui/static/skate.css");
 
 #[derive(Debug, Clone, Args)]
 pub struct UiArgs {
