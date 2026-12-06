@@ -33,7 +33,7 @@ See proposal.md for the motivation.
   - Each kind gets a page at `/{group}/{kind}`, for example `/workloads/deployments` or `/cluster/nodes`.
   - Its fragment is served at `/fragments/{kind}`. The kind ids match the `/api/{kind}` ids that already exist.
   - The namespace stays in the `?namespace=` query.
-- **Typed navigation:** a `Group` enum with the variants Cluster, Workloads, Network, Storage and Config replaces `Tab`. Each `Kind` names its group, so the sidebar is generated from `Kind`, and adding a kind adds its link.
+- **Typed navigation:** a `Group` enum (Cluster, Workloads, Network, Storage, Config) and a `Listing` enum, one variant per list page, replace `Tab`. Each `Listing` names its group, and the sidebar is generated from `Listing::ALL`, so adding a list page adds its link. `Listing` is separate from `Kind` because `Kind` only covers kinds with detail pages, and Nodes and Secrets have none; `Kind::listing()` maps a detail page to its list.
 - **`/` redirects** to `/cluster/nodes` until the overview change claims it.
 - **Old tab URLs:**
   - `/?tab=<id>` gets a 308 redirect to that tab's first kind.

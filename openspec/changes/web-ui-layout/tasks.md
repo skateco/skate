@@ -8,15 +8,15 @@
 
 ## 2. Routes and navigation
 
-- [ ] 2.1 Replace `Tab` with `Group`, and give each `Kind` its group, its page path and its fragment path (D1). Verify with unit tests that each kind maps to its group and paths, and that the sidebar order matches the spec
-- [ ] 2.2 Add the `/{group}/{kind}` page routes and `/fragments/{kind}`, make `/` redirect to `/cluster/nodes`, and send 308 from `/?tab=` to the tab's first kind, keeping `namespace`. Verify with router tests:
+- [x] 2.1 Replace `Tab` with `Group`, and give each `Kind` its group, its page path and its fragment path (D1). Verify with unit tests that each kind maps to its group and paths, and that the sidebar order matches the spec
+- [x] 2.2 Add the `/{group}/{kind}` page routes and `/fragments/{kind}`, make `/` redirect to `/cluster/nodes`, and send 308 from `/?tab=` to the tab's first kind, keeping `namespace`. Verify with router tests:
   - each kind page lists only its kind
   - an empty kind shows its message
   - the Secrets page has no values
   - every old tab id redirects correctly, keeping the namespace
   - an unknown kind gives 404
   - the namespace filter and the snapshot time work per page
-- [ ] 2.3 Update `fragment_url` and the SSE refresh to work per kind. Verify with a router test that `/fragments/pods` returns the Pods table, and with the browser check in 4.2 that a new pod appears without a reload
+- [x] 2.3 Update `fragment_url` and the SSE refresh to work per kind. Verify with a router test that `/fragments/pods` returns the Pods table, and with the browser check in 4.2 that a new pod appears without a reload
 
 ## 3. Shell, dialog and reskin
 

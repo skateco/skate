@@ -17,50 +17,171 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use tabled::Tabled;
 
+/// A sidebar group of list pages (openspec change `web-ui-layout`, design D1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tab {
-    Nodes,
+pub(crate) enum Group {
+    Cluster,
     Workloads,
-    Networking,
+    Network,
     Storage,
     Config,
 }
 
-impl Tab {
-    pub(crate) const ALL: [Tab; 5] = [
-        Tab::Nodes,
-        Tab::Workloads,
-        Tab::Networking,
-        Tab::Storage,
-        Tab::Config,
+impl Group {
+    pub(crate) const ALL: [Group; 5] = [
+        Group::Cluster,
+        Group::Workloads,
+        Group::Network,
+        Group::Storage,
+        Group::Config,
     ];
 
     pub(crate) fn id(self) -> &'static str {
         match self {
-            Tab::Nodes => "nodes",
-            Tab::Workloads => "workloads",
-            Tab::Networking => "networking",
-            Tab::Storage => "storage",
-            Tab::Config => "config",
+            Group::Cluster => "cluster",
+            Group::Workloads => "workloads",
+            Group::Network => "network",
+            Group::Storage => "storage",
+            Group::Config => "config",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Tab::Nodes => "Nodes",
-            Tab::Workloads => "Workloads",
-            Tab::Networking => "Networking",
-            Tab::Storage => "Storage",
-            Tab::Config => "Config",
+            Group::Cluster => "Cluster",
+            Group::Workloads => "Workloads",
+            Group::Network => "Network",
+            Group::Storage => "Storage",
+            Group::Config => "Config",
         }
     }
 
-    pub(crate) fn parse(id: &str) -> Option<Tab> {
-        Tab::ALL.into_iter().find(|t| t.id() == id)
+    /// The list pages in this group, in sidebar order.
+    pub(crate) fn listings(self) -> impl Iterator<Item = Listing> {
+        Listing::ALL.into_iter().filter(move |l| l.group() == self)
     }
 }
 
-/// One table in a tab: a kind's rows, or a message when it has none.
+/// A list page: one kind's table, at `/{group}/{id}` (design D1). Unlike [`Kind`] it
+/// covers Nodes and Secrets, which have lists but no detail pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Listing {
+    Nodes,
+    Deployments,
+    DaemonSets,
+    CronJobs,
+    Pods,
+    Services,
+    Ingresses,
+    Pvcs,
+    ConfigMaps,
+    Secrets,
+}
+
+impl Listing {
+    /// Every list page, in sidebar order.
+    pub(crate) const ALL: [Listing; 10] = [
+        Listing::Nodes,
+        Listing::Deployments,
+        Listing::DaemonSets,
+        Listing::CronJobs,
+        Listing::Pods,
+        Listing::Services,
+        Listing::Ingresses,
+        Listing::Pvcs,
+        Listing::ConfigMaps,
+        Listing::Secrets,
+    ];
+
+    /// Its id in page and fragment paths, the same as in `/api/{id}`.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Listing::Nodes => "nodes",
+            Listing::Deployments => "deployments",
+            Listing::DaemonSets => "daemonsets",
+            Listing::CronJobs => "cronjobs",
+            Listing::Pods => "pods",
+            Listing::Services => "services",
+            Listing::Ingresses => "ingresses",
+            Listing::Pvcs => "pvcs",
+            Listing::ConfigMaps => "configmaps",
+            Listing::Secrets => "secrets",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Listing::Nodes => "Nodes",
+            Listing::Deployments => "Deployments",
+            Listing::DaemonSets => "DaemonSets",
+            Listing::CronJobs => "CronJobs",
+            Listing::Pods => "Pods",
+            Listing::Services => "Services",
+            Listing::Ingresses => "Ingresses",
+            Listing::Pvcs => "PVCs",
+            Listing::ConfigMaps => "ConfigMaps",
+            Listing::Secrets => "Secrets",
+        }
+    }
+
+    pub(crate) fn group(self) -> Group {
+        match self {
+            Listing::Nodes => Group::Cluster,
+            Listing::Deployments | Listing::DaemonSets | Listing::CronJobs | Listing::Pods => {
+                Group::Workloads
+            }
+            Listing::Services | Listing::Ingresses => Group::Network,
+            Listing::Pvcs => Group::Storage,
+            Listing::ConfigMaps | Listing::Secrets => Group::Config,
+        }
+    }
+
+    /// The page's path, without a query.
+    pub(crate) fn path(self) -> String {
+        format!("/{}/{}", self.group().id(), self.id())
+    }
+
+    /// The page's URL with `namespace` chosen.
+    pub(crate) fn url(self, namespace: &str) -> String {
+        format!("{}{}", self.path(), namespace_query(namespace))
+    }
+
+    /// The URL of the page's refreshing part with `namespace` chosen.
+    pub(crate) fn fragment_url(self, namespace: &str) -> String {
+        format!("/fragments/{}{}", self.id(), namespace_query(namespace))
+    }
+
+    /// The page at `/{group}/{id}`.
+    pub(crate) fn parse(group: &str, id: &str) -> Option<Listing> {
+        Listing::parse_id(id).filter(|l| l.group().id() == group)
+    }
+
+    pub(crate) fn parse_id(id: &str) -> Option<Listing> {
+        Listing::ALL.into_iter().find(|l| l.id() == id)
+    }
+
+    /// Where a former `/?tab={tab}` URL now goes: the tab's first kind.
+    pub(crate) fn from_tab(tab: &str) -> Option<Listing> {
+        match tab {
+            "nodes" => Some(Listing::Nodes),
+            "workloads" => Some(Listing::Deployments),
+            "networking" => Some(Listing::Services),
+            "storage" => Some(Listing::Pvcs),
+            "config" => Some(Listing::ConfigMaps),
+            _ => None,
+        }
+    }
+}
+
+/// `?namespace=…` for a chosen namespace, or nothing for all.
+pub(crate) fn namespace_query(namespace: &str) -> String {
+    match namespace {
+        "" => String::new(),
+        ns => format!("?namespace={}", query_value(ns)),
+    }
+}
+
+/// One kind's table: its rows, or a message when it has none.
 #[derive(Debug, Serialize, PartialEq)]
 pub(crate) struct Section {
     pub title: &'static str,
@@ -137,13 +258,17 @@ impl Kind {
         }
     }
 
-    /// The tab whose list shows this kind.
-    pub(crate) fn tab(self) -> Tab {
+    /// The list page that shows this kind.
+    pub(crate) fn listing(self) -> Listing {
         match self {
-            Kind::Deployment | Kind::DaemonSet | Kind::CronJob | Kind::Pod => Tab::Workloads,
-            Kind::Service | Kind::Ingress => Tab::Networking,
-            Kind::Pvc => Tab::Storage,
-            Kind::ConfigMap => Tab::Config,
+            Kind::Deployment => Listing::Deployments,
+            Kind::DaemonSet => Listing::DaemonSets,
+            Kind::CronJob => Listing::CronJobs,
+            Kind::Pod => Listing::Pods,
+            Kind::Service => Listing::Services,
+            Kind::Ingress => Listing::Ingresses,
+            Kind::Pvc => Listing::Pvcs,
+            Kind::ConfigMap => Listing::ConfigMaps,
         }
     }
 
@@ -302,29 +427,33 @@ fn kind_section(kind: Kind, state: &ClusterState, filter: &Filter) -> Section {
     }
 }
 
-/// The tables `tab` shows for `filter`. The nodes tab has its own view and returns none.
-pub(crate) fn sections(tab: Tab, state: &ClusterState, filter: &Filter) -> Vec<Section> {
-    let kinds: &[Kind] = match tab {
-        Tab::Nodes => &[],
-        Tab::Workloads => &[Kind::Deployment, Kind::DaemonSet, Kind::CronJob, Kind::Pod],
-        Tab::Networking => &[Kind::Service, Kind::Ingress],
-        Tab::Storage => &[Kind::Pvc],
-        Tab::Config => &[Kind::ConfigMap],
+/// The table `listing` shows for `filter`. Nodes have their own view and get none.
+pub(crate) fn listing_section(
+    listing: Listing,
+    state: &ClusterState,
+    filter: &Filter,
+) -> Option<Section> {
+    let kind = match listing {
+        Listing::Nodes => return None,
+        Listing::Secrets => {
+            return Some(section::<_, SecretListItem>(
+                "Secrets",
+                api::secrets(state, filter),
+                filter,
+                Some(("KEYS", |s| s.keys.join(", "))),
+                None,
+            ));
+        }
+        Listing::Deployments => Kind::Deployment,
+        Listing::DaemonSets => Kind::DaemonSet,
+        Listing::CronJobs => Kind::CronJob,
+        Listing::Pods => Kind::Pod,
+        Listing::Services => Kind::Service,
+        Listing::Ingresses => Kind::Ingress,
+        Listing::Pvcs => Kind::Pvc,
+        Listing::ConfigMaps => Kind::ConfigMap,
     };
-    let mut sections: Vec<Section> = kinds
-        .iter()
-        .map(|k| kind_section(*k, state, filter))
-        .collect();
-    if tab == Tab::Config {
-        sections.push(section::<_, SecretListItem>(
-            "Secrets",
-            api::secrets(state, filter),
-            filter,
-            Some(("KEYS", |s| s.keys.join(", "))),
-            None,
-        ));
-    }
-    sections
+    Some(kind_section(kind, state, filter))
 }
 
 /// One header and value of an object's row.
@@ -503,10 +632,62 @@ pub(crate) fn query_value(s: &str) -> String {
         .collect()
 }
 
-/// The query string for `tab` and `namespace`, as the page's URL carries them.
-pub(crate) fn view_query(tab: Tab, namespace: &str) -> String {
-    match namespace {
-        "" => format!("tab={}", tab.id()),
-        ns => format!("tab={}&namespace={}", tab.id(), query_value(ns)),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sidebar_groups_list_pages_in_the_spec_s_order() {
+        let sidebar: Vec<(&str, Vec<&str>)> = Group::ALL
+            .into_iter()
+            .map(|g| (g.label(), g.listings().map(Listing::label).collect()))
+            .collect();
+        assert_eq!(
+            sidebar,
+            vec![
+                ("Cluster", vec!["Nodes"]),
+                (
+                    "Workloads",
+                    vec!["Deployments", "DaemonSets", "CronJobs", "Pods"]
+                ),
+                ("Network", vec!["Services", "Ingresses"]),
+                ("Storage", vec!["PVCs"]),
+                ("Config", vec!["ConfigMaps", "Secrets"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_pages_have_their_group_s_path_and_round_trip() {
+        assert_eq!(Listing::Pvcs.path(), "/storage/pvcs");
+        assert_eq!(Listing::Pods.url("a b"), "/workloads/pods?namespace=a%20b");
+        assert_eq!(
+            Listing::Secrets.fragment_url("web"),
+            "/fragments/secrets?namespace=web"
+        );
+        for l in Listing::ALL {
+            assert_eq!(Listing::parse(l.group().id(), l.id()), Some(l));
+            assert_eq!(Listing::parse_id(l.id()), Some(l));
+        }
+        // a page only exists under its own group
+        assert_eq!(Listing::parse("network", "pods"), None);
+    }
+
+    #[test]
+    fn each_kind_is_listed_on_its_own_page() {
+        let listed: Vec<&str> = Kind::ALL.into_iter().map(|k| k.listing().id()).collect();
+        assert_eq!(
+            listed,
+            vec![
+                "deployments",
+                "daemonsets",
+                "cronjobs",
+                "pods",
+                "services",
+                "ingresses",
+                "pvcs",
+                "configmaps"
+            ]
+        );
     }
 }

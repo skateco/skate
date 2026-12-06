@@ -11,22 +11,21 @@
 <script src="/static/idiomorph-ext.min.js"></script>
 <script src="/static/ui.js" defer></script>
 </head>
-<body hx-boost="true" hx-ext="sse, morph" sse-connect="/events">
-<header>
-<span class="brand">skate</span>
-<form class="cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">
-<input type="hidden" name="tab" value="{{tab}}">
+<body class="shell" hx-boost="true" hx-ext="sse, morph" sse-connect="/events">
+<header class="app-bar">
+<button type="button" class="app-bar__menu" data-drawer-toggle aria-controls="sidebar" aria-expanded="false" title="Menu">
+<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg><span class="visually-hidden">Menu</span>
+</button>
+<a class="app-bar__brand" href="/">skate</a>
+<form class="app-bar__cluster" action="/cluster" method="post" hx-post="/cluster" hx-trigger="change">
+<input type="hidden" name="listing" value="{{listing}}">
 <select name="name" aria-label="Cluster" title="Cluster">
 {{#each clusters}}<option value="{{name}}"{{#if selected}} selected{{/if}}>{{name}}</option>
 {{/each}}</select>
 <noscript><button type="submit">Switch</button></noscript>
 </form>
-<span class="offline-badge" role="status">Not live, reconnecting…</span>
-<nav class="tabs">
-{{#each tabs}}<a href="{{href}}"{{#if active}} class="active" aria-current="page"{{/if}}>{{label}}</a>
-{{/each}}</nav>
-<form class="namespace" action="/" method="get" hx-get="/" hx-trigger="change" hx-target="body" hx-push-url="true">
-<input type="hidden" name="tab" value="{{tab}}">
+<span class="app-bar__offline" role="status">Not live, reconnecting…</span>
+<form class="app-bar__namespace" action="{{listing_path}}" method="get" hx-get="{{listing_path}}" hx-trigger="change" hx-target="body" hx-push-url="true">
 <label>Namespace
 <select name="namespace">
 <option value="">All</option>
@@ -36,13 +35,24 @@
 <noscript><button type="submit">Show</button></noscript>
 </form>
 </header>
-<main>
+<nav class="sidebar" id="sidebar" aria-label="Resources">
+{{#each sidebar}}<details class="sidebar__group" open>
+<summary class="sidebar__heading">{{label}}</summary>
+<ul class="sidebar__links">
+{{#each links}}<li><a class="sidebar__link" href="{{href}}"{{#if current}} aria-current="page"{{/if}}>{{label}}</a></li>
+{{/each}}</ul>
+</details>
+{{/each}}</nav>
+<div class="shell__scrim" data-drawer-close></div>
+<main class="content">
 {{#if heading}}<h1>{{heading}}</h1>{{/if}}
 {{#if actions}}<nav class="actions" aria-label="Actions">
-{{#each actions}}<a class="button{{#if destructive}} danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
+{{#each actions}}<a class="button{{#if destructive}} button--danger{{/if}}" href="{{url}}" hx-get="{{url}}" hx-target="#action-panel" hx-push-url="false">{{label}}</a>
 {{/each}}</nav>{{/if}}
+<dialog class="dialog" id="action-dialog"{{#if panel}} open{{/if}}>
 <div id="action-panel" aria-live="polite">{{{panel}}}</div>
-<div id="tab" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML">
+</dialog>
+<div id="view" hx-get="{{fragment_url}}" hx-trigger="sse:snapshot" hx-swap="morph:innerHTML">
 {{{body}}}
 </div>
 {{#if logs_url}}
