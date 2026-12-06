@@ -63,9 +63,11 @@ impl Group {
 }
 
 /// A list page: one kind's table, at `/{group}/{id}` (design D1). Unlike [`Kind`] it
-/// covers Nodes and Secrets, which have lists but no detail pages.
+/// covers Nodes and Secrets, which have lists but no detail pages. The overview is one
+/// too, at `/` (openspec change `web-ui-overview`, design D1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Listing {
+    Overview,
     Nodes,
     Deployments,
     DaemonSets,
@@ -80,7 +82,8 @@ pub(crate) enum Listing {
 
 impl Listing {
     /// Every list page, in sidebar order.
-    pub(crate) const ALL: [Listing; 10] = [
+    pub(crate) const ALL: [Listing; 11] = [
+        Listing::Overview,
         Listing::Nodes,
         Listing::Deployments,
         Listing::DaemonSets,
@@ -96,6 +99,7 @@ impl Listing {
     /// Its id in page and fragment paths, the same as in `/api/{id}`.
     pub(crate) fn id(self) -> &'static str {
         match self {
+            Listing::Overview => "overview",
             Listing::Nodes => "nodes",
             Listing::Deployments => "deployments",
             Listing::DaemonSets => "daemonsets",
@@ -111,6 +115,7 @@ impl Listing {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Listing::Overview => "Overview",
             Listing::Nodes => "Nodes",
             Listing::Deployments => "Deployments",
             Listing::DaemonSets => "DaemonSets",
@@ -126,7 +131,7 @@ impl Listing {
 
     pub(crate) fn group(self) -> Group {
         match self {
-            Listing::Nodes => Group::Cluster,
+            Listing::Overview | Listing::Nodes => Group::Cluster,
             Listing::Deployments | Listing::DaemonSets | Listing::CronJobs | Listing::Pods => {
                 Group::Workloads
             }
@@ -138,7 +143,10 @@ impl Listing {
 
     /// The page's path, without a query.
     pub(crate) fn path(self) -> String {
-        format!("/{}/{}", self.group().id(), self.id())
+        match self {
+            Listing::Overview => "/".to_string(),
+            _ => format!("/{}/{}", self.group().id(), self.id()),
+        }
     }
 
     /// The page's URL with `namespace` chosen.
@@ -151,9 +159,9 @@ impl Listing {
         format!("/fragments/{}{}", self.id(), namespace_query(namespace))
     }
 
-    /// The page at `/{group}/{id}`.
+    /// The page at `/{group}/{id}`. The overview is only at `/`.
     pub(crate) fn parse(group: &str, id: &str) -> Option<Listing> {
-        Listing::parse_id(id).filter(|l| l.group().id() == group)
+        Listing::parse_id(id).filter(|l| *l != Listing::Overview && l.group().id() == group)
     }
 
     pub(crate) fn parse_id(id: &str) -> Option<Listing> {
@@ -466,7 +474,7 @@ pub(crate) fn listing_section(
     filter: &Filter,
 ) -> Option<Section> {
     let kind = match listing {
-        Listing::Nodes => return None,
+        Listing::Overview | Listing::Nodes => return None,
         Listing::Secrets => {
             return Some(section::<_, SecretListItem>(
                 "Secrets",
@@ -666,6 +674,210 @@ pub(crate) fn query_value(s: &str) -> String {
         .collect()
 }
 
+/// The overview's figures as the template shows them (openspec change `web-ui-overview`,
+/// design D2, D3). The JSON keeps the raw [`api::Overview`].
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct OverviewView {
+    /// CPU, memory and disk; empty when no node reported its figures.
+    pub gauges: Vec<Gauge>,
+    /// Which nodes the gauges cover, eg `From 2 of 3 nodes`.
+    pub coverage: String,
+    pub stats: Vec<Stat>,
+    pub attention: Vec<AttentionItem>,
+    /// `And 4 more.` when the list was cut short, else empty.
+    pub attention_more: String,
+}
+
+/// A usage gauge: a percentage with its tone and the figures behind it.
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct Gauge {
+    pub label: &'static str,
+    /// Rounded, from 0 to 100, for the `<meter>`.
+    pub percent: u32,
+    /// eg `4.0 of 16.0 GiB`.
+    pub detail: String,
+    pub tone: &'static str,
+}
+
+/// A count with its breakdown, linking to the page that lists it.
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct Stat {
+    pub title: &'static str,
+    pub href: String,
+    pub total: usize,
+    pub parts: Vec<StatPart>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct StatPart {
+    pub label: String,
+    pub count: usize,
+    pub href: Option<String>,
+    pub tone: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub(crate) struct AttentionItem {
+    pub title: String,
+    pub detail: String,
+    pub href: Option<String>,
+    pub tone: &'static str,
+}
+
+/// How full a gauge reads: `good` under 70%, `warn` from 70% and `bad` from 90%.
+pub(crate) fn gauge_tone(percent: f64) -> &'static str {
+    match percent {
+        p if p >= 90.0 => "bad",
+        p if p >= 70.0 => "warn",
+        _ => "good",
+    }
+}
+
+fn gauge(label: &'static str, percent: f64, detail: String) -> Gauge {
+    Gauge {
+        label,
+        percent: percent.round().clamp(0.0, 100.0) as u32,
+        detail,
+        tone: gauge_tone(percent),
+    }
+}
+
+fn gib(mib: u64) -> String {
+    format!("{:.1} GiB", mib as f64 / 1024.0)
+}
+
+fn percent_of(used: u64, total: u64) -> f64 {
+    used as f64 * 100.0 / total as f64
+}
+
+/// `overview` as the page shows it, with links keeping `namespace`.
+pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView {
+    let u = &o.usage;
+    let mut gauges = vec![];
+    if u.reporting > 0 {
+        gauges.push(gauge(
+            "CPU",
+            u.cpu_percent as f64,
+            format!("{:.0}% of {} CPUs", u.cpu_percent, u.cpus),
+        ));
+        if u.memory_total_mib > 0 {
+            gauges.push(gauge(
+                "Memory",
+                percent_of(u.memory_used_mib, u.memory_total_mib),
+                format!("{} of {}", gib(u.memory_used_mib), gib(u.memory_total_mib)),
+            ));
+        }
+        if u.disk_total_mib > 0 {
+            gauges.push(gauge(
+                "Disk",
+                percent_of(u.disk_used_mib, u.disk_total_mib),
+                format!("{} of {}", gib(u.disk_used_mib), gib(u.disk_total_mib)),
+            ));
+        }
+    }
+    let coverage = match u.reporting {
+        0 => "No node reported its usage.".to_string(),
+        r => format!("From {r} of {} nodes", u.nodes),
+    };
+
+    let part =
+        |label: &str, count: usize, href: Option<String>, tone: Option<&'static str>| StatPart {
+            label: label.to_string(),
+            count,
+            href,
+            tone,
+        };
+    let n = &o.nodes;
+    let nodes = Stat {
+        title: "Nodes",
+        href: Listing::Nodes.url(""),
+        total: n.total,
+        parts: [
+            part("Healthy", n.healthy, None, Some("good")),
+            part("Unhealthy", n.unhealthy, None, Some("bad")),
+            part("Cordoned", n.cordoned, None, Some("warn")),
+        ]
+        .into_iter()
+        .filter(|p| p.count > 0)
+        .collect(),
+    };
+    let pods = Stat {
+        title: "Pods",
+        href: Listing::Pods.url(namespace),
+        total: o.pods.total,
+        parts: o
+            .pods
+            .by_status
+            .iter()
+            .map(|c| part(&c.status, c.count, None, Some(status_tone(&c.status))))
+            .collect(),
+    };
+    let w = &o.workloads;
+    let workloads = Stat {
+        title: "Workloads",
+        href: Listing::Deployments.url(namespace),
+        total: w.deployments + w.daemonsets + w.cronjobs,
+        parts: [
+            (Listing::Deployments, w.deployments),
+            (Listing::DaemonSets, w.daemonsets),
+            (Listing::CronJobs, w.cronjobs),
+        ]
+        .into_iter()
+        .map(|(l, count)| part(l.label(), count, Some(l.url(namespace)), None))
+        .collect(),
+    };
+
+    let attention = o
+        .attention
+        .iter()
+        .map(|a| match a {
+            api::Attention::RefreshError { message } => AttentionItem {
+                title: "The last refresh failed".to_string(),
+                detail: message.clone(),
+                href: None,
+                tone: "bad",
+            },
+            api::Attention::NotConnected { message } => AttentionItem {
+                title: "Some nodes didn't connect".to_string(),
+                detail: message.clone(),
+                href: Some(Listing::Nodes.url("")),
+                tone: "warn",
+            },
+            api::Attention::Node { name, message } => AttentionItem {
+                title: format!("Node {name} is unhealthy"),
+                detail: message.clone(),
+                href: Some(Listing::Nodes.url("")),
+                tone: "bad",
+            },
+            api::Attention::Pod {
+                namespace,
+                name,
+                status,
+            } => AttentionItem {
+                title: format!("Pod {namespace}/{name}"),
+                detail: status.clone(),
+                href: Some(format!("/view/{}", detail_path(Kind::Pod, namespace, name))),
+                tone: match status_tone(status) {
+                    "bad" => "bad",
+                    _ => "warn",
+                },
+            },
+        })
+        .collect();
+    let attention_more = match o.attention_omitted {
+        0 => String::new(),
+        more => format!("And {more} more."),
+    };
+
+    OverviewView {
+        gauges,
+        coverage,
+        stats: vec![nodes, pods, workloads],
+        attention,
+        attention_more,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -694,7 +906,7 @@ mod tests {
         assert_eq!(
             sidebar,
             vec![
-                ("Cluster", vec!["Nodes"]),
+                ("Cluster", vec!["Overview", "Nodes"]),
                 (
                     "Workloads",
                     vec!["Deployments", "DaemonSets", "CronJobs", "Pods"]
@@ -714,12 +926,25 @@ mod tests {
             Listing::Secrets.fragment_url("web"),
             "/fragments/secrets?namespace=web"
         );
-        for l in Listing::ALL {
+        for l in Listing::ALL.into_iter().filter(|l| *l != Listing::Overview) {
             assert_eq!(Listing::parse(l.group().id(), l.id()), Some(l));
             assert_eq!(Listing::parse_id(l.id()), Some(l));
         }
         // a page only exists under its own group
         assert_eq!(Listing::parse("network", "pods"), None);
+    }
+
+    #[test]
+    fn the_overview_is_at_the_root_only() {
+        assert_eq!(Listing::Overview.path(), "/");
+        assert_eq!(Listing::Overview.url(""), "/");
+        assert_eq!(Listing::Overview.url("web"), "/?namespace=web");
+        assert_eq!(
+            Listing::Overview.fragment_url("web"),
+            "/fragments/overview?namespace=web"
+        );
+        assert_eq!(Listing::parse_id("overview"), Some(Listing::Overview));
+        assert_eq!(Listing::parse("cluster", "overview"), None);
     }
 
     #[test]
@@ -738,5 +963,108 @@ mod tests {
                 "configmaps"
             ]
         );
+    }
+
+    #[test]
+    fn gauges_turn_warn_at_70_and_bad_at_90_percent() {
+        assert_eq!(gauge_tone(0.0), "good");
+        assert_eq!(gauge_tone(69.9), "good");
+        assert_eq!(gauge_tone(70.0), "warn");
+        assert_eq!(gauge_tone(89.9), "warn");
+        assert_eq!(gauge_tone(90.0), "bad");
+        assert_eq!(gauge_tone(100.0), "bad");
+    }
+
+    #[test]
+    fn the_overview_view_formats_gauges_counts_and_links() {
+        let o = api::Overview {
+            usage: api::overview::Usage {
+                reporting: 2,
+                nodes: 3,
+                cpus: 8,
+                cpu_percent: 20.4,
+                memory_used_mib: 4096,
+                memory_total_mib: 16384,
+                disk_used_mib: 0,
+                disk_total_mib: 0,
+            },
+            nodes: api::overview::NodeCounts {
+                total: 3,
+                healthy: 2,
+                unhealthy: 1,
+                cordoned: 0,
+            },
+            pods: api::overview::PodCounts {
+                total: 2,
+                by_status: vec![api::overview::StatusCount {
+                    status: "Error".to_string(),
+                    count: 2,
+                }],
+            },
+            workloads: api::overview::WorkloadCounts {
+                deployments: 1,
+                daemonsets: 0,
+                cronjobs: 2,
+            },
+            attention: vec![
+                api::Attention::Node {
+                    name: "n3".to_string(),
+                    message: "unreachable".to_string(),
+                },
+                api::Attention::Pod {
+                    namespace: "web".to_string(),
+                    name: "api 1".to_string(),
+                    status: "Degraded".to_string(),
+                },
+            ],
+            attention_omitted: 4,
+        };
+        let v = overview_view(&o, "web");
+        assert_eq!(
+            v.gauges,
+            vec![
+                Gauge {
+                    label: "CPU",
+                    percent: 20,
+                    detail: "20% of 8 CPUs".to_string(),
+                    tone: "good"
+                },
+                Gauge {
+                    label: "Memory",
+                    percent: 25,
+                    detail: "4.0 GiB of 16.0 GiB".to_string(),
+                    tone: "good"
+                },
+            ]
+        );
+        assert_eq!(v.coverage, "From 2 of 3 nodes");
+        let nodes = &v.stats[0];
+        assert_eq!((nodes.total, nodes.href.as_str()), (3, "/cluster/nodes"));
+        let labels: Vec<&str> = nodes.parts.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["Healthy", "Unhealthy"]);
+        assert_eq!(v.stats[1].href, "/workloads/pods?namespace=web");
+        assert_eq!(v.stats[1].parts[0].tone, Some("bad"));
+        assert_eq!(v.stats[2].total, 3);
+        assert_eq!(
+            v.stats[2].parts[2].href.as_deref(),
+            Some("/workloads/cronjobs?namespace=web")
+        );
+        assert_eq!(v.attention[0].title, "Node n3 is unhealthy");
+        assert_eq!(v.attention[0].href.as_deref(), Some("/cluster/nodes"));
+        assert_eq!(v.attention[1].title, "Pod web/api 1");
+        assert_eq!(
+            v.attention[1].href.as_deref(),
+            Some("/view/pod/web/api%201")
+        );
+        assert_eq!(v.attention[1].tone, "warn");
+        assert_eq!(v.attention_more, "And 4 more.");
+    }
+
+    #[test]
+    fn no_reporting_nodes_means_no_gauges() {
+        let v = overview_view(&api::Overview::default(), "");
+        assert!(v.gauges.is_empty());
+        assert_eq!(v.coverage, "No node reported its usage.");
+        assert_eq!(v.attention_more, "");
     }
 }

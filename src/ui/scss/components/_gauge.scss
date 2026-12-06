@@ -1,0 +1,57 @@
+// A usage gauge: a <meter> whose tone the server sets in data-tone (web-ui-overview D3).
+@use "../abstracts" as *;
+
+.gauge {
+  --tone: var(--good);
+
+  &[data-tone="warn"] { --tone: var(--warn); }
+  &[data-tone="bad"] { --tone: var(--bad); }
+
+  &__head {
+    display: flex;
+    justify-content: space-between;
+    margin: 0 0 space(1.5);
+    font-weight: 600;
+  }
+
+  &__value { color: var(--tone); }
+
+  &__meter {
+    appearance: none;
+    display: block;
+    width: 100%;
+    height: size("meter");
+    border: 0;
+    border-radius: radius("pill");
+    background: var(--sunken);
+    overflow: hidden;
+  }
+
+  &__detail {
+    color: var(--muted);
+    font-size: font-size("xs");
+    margin: space(1.5) 0 0;
+  }
+}
+
+// A meter's bar is only reachable through each engine's own pseudo-elements.
+/* stylelint-disable selector-no-vendor-prefix */
+.gauge__meter::-webkit-meter-bar {
+  height: size("meter");
+  border: 0;
+  border-radius: radius("pill");
+  background: var(--sunken);
+}
+
+.gauge__meter::-webkit-meter-optimum-value,
+.gauge__meter::-webkit-meter-suboptimum-value,
+.gauge__meter::-webkit-meter-even-less-good-value {
+  border-radius: radius("pill");
+  background: var(--tone);
+}
+
+.gauge__meter::-moz-meter-bar {
+  border-radius: radius("pill");
+  background: var(--tone);
+}
+/* stylelint-enable selector-no-vendor-prefix */

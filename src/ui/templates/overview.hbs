@@ -1,0 +1,39 @@
+{{> status}}
+{{#if overview}}{{#with overview}}
+<div class="overview">
+<section class="card overview__usage">
+<h2 class="card__title">Usage</h2>
+<div class="card__body">
+{{#if gauges}}<div class="overview__gauges">
+{{#each gauges}}
+<div class="gauge" data-tone="{{tone}}">
+<p class="gauge__head"><span id="gauge-{{label}}">{{label}}</span> <span class="gauge__value">{{percent}}%</span></p>
+<meter class="gauge__meter" min="0" max="100" value="{{percent}}" aria-labelledby="gauge-{{label}}">{{percent}}%</meter>
+<p class="gauge__detail">{{detail}}</p>
+</div>
+{{/each}}
+</div>{{/if}}
+<p class="overview__note">{{coverage}}</p>
+</div>
+</section>
+{{#each stats}}
+<section class="card stat">
+<h2 class="card__title"><a class="stat__link" href="{{href}}">{{title}}</a></h2>
+<div class="card__body">
+<p class="stat__total">{{total}}</p>
+{{#if parts}}<ul class="stat__parts">
+{{#each parts}}<li class="stat__part">{{#if href}}<a class="stat__part-link" href="{{href}}">{{label}}</a>{{else}}{{#if tone}}<span class="chip chip--{{tone}}">{{label}}</span>{{else}}{{label}}{{/if}}{{/if}} <span class="stat__count">{{count}}</span></li>
+{{/each}}</ul>{{/if}}
+</div>
+</section>
+{{/each}}
+<section class="card overview__attention">
+<h2 class="card__title">Needs attention</h2>
+{{#if attention}}<ul class="attention">
+{{#each attention}}<li class="attention__item" data-tone="{{tone}}">{{#if href}}<a class="attention__title" href="{{href}}">{{title}}</a>{{else}}<span class="attention__title">{{title}}</span>{{/if}}{{#if detail}} <span class="attention__detail">{{detail}}</span>{{/if}}</li>
+{{/each}}</ul>
+{{#if attention_more}}<p class="card__body overview__note">{{attention_more}}</p>{{/if}}
+{{else}}<p class="card__body empty">Nothing needs attention.</p>{{/if}}
+</section>
+</div>
+{{/with}}{{/if}}

@@ -16,6 +16,7 @@ $font-sizes: (
   "md": 14px,
   "lg": 16px,
   "xl": 18px,
+  "display": 28px,
 );
 
 $line-heights: (
@@ -36,9 +37,11 @@ $sizes: (
   "ring": 2px,
   "marker": 3px,
   "spinner": 12px,
+  "meter": 8px,
   "icon": 20px,
   "bar": 52px,
   "sidebar": 224px,
+  "gauge": 200px,
   "field": 360px,
   "panel": 640px,
   "content": 1200px,
