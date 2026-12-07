@@ -169,8 +169,7 @@ impl<D: CreateDeps> Create<D> {
             &config,
             &InfoScope::of(&[ResourceType::CronJob]),
         )
-        .await
-        .expect("failed to refresh state");
+        .await?;
 
         crate::api::run_cronjob(
             &conns,
@@ -269,6 +268,32 @@ spec:
                 "shop cronjob/nightly nightly-manual false",
                 "shop cronjob/nightly nightly-manual true"
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_returns_an_error() {
+        let dir = TempDir::new();
+        let nodes = Nodes::new(vec![
+            MockNodeClient::new("n1").failing_system_info("podman timed out"),
+            MockNodeClient::new("n2").with_host_info(host_with_cronjob()),
+        ]);
+        let create = Create {
+            deps: nodes.clone(),
+        };
+        let err = create
+            .create(job_args(&dir, "cronjob/nightly", false))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("podman timed out"), "{err}");
+        assert!(
+            !nodes.current[1]
+                .calls()
+                .iter()
+                .any(|(op, _)| op == "create_job"),
+            "{:?}",
+            nodes.current[1].calls()
         );
     }
 
