@@ -556,7 +556,7 @@ mod tests {
     fn enable_survives_a_timed_out_inspect() {
         let dir = setup();
         let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()])
-            .fail_first("timeout 5 podman inspect C", 1);
+            .fail_first("podman inspect C", 1);
         run(&dir, &exec).unwrap();
         assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
     }
@@ -565,7 +565,7 @@ mod tests {
     fn enable_keeps_polling_when_a_health_inspect_fails() {
         let dir = setup();
         let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()])
-            .fail_first("timeout 5 podman inspect C D", 1);
+            .fail_first("podman inspect C D", 1);
         run(&dir, &exec).unwrap();
         assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
     }
