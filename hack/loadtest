@@ -32,11 +32,11 @@ spec:
   replicas: 1
   selector:
     matchLabels:
-      app: lt-$i
+      app.kubernetes.io/name: lt-$i
   template:
     metadata:
       labels:
-        app: lt-$i
+        app.kubernetes.io/name: lt-$i
     spec:
       containers:
         - name: sleep
@@ -57,7 +57,7 @@ metadata:
   namespace: $NAMESPACE
 spec:
   selector:
-    app: lt-$i
+    app.kubernetes.io/name: lt-$i
   ports:
     - port: 80
       targetPort: 80
@@ -87,9 +87,9 @@ TIMEOUT=120
 # timed <outfile> <logfile> <stdin-file|-> cmd...: run cmd with a timeout, output to the
 # log; prints "<seconds> <exit-code>" (124 on timeout, 130 on interrupt).
 timed() {
-  local log=$1 in=$2
+  local log=$1 in=$2 limit=${TIMEOUT_S:-$TIMEOUT}
   shift 2
-  python3 -I - "$log" "$in" "$TIMEOUT" "$@" <<'PY'
+  python3 -I - "$log" "$in" "$limit" "$@" <<'PY'
 import subprocess, sys, time
 log, inp, limit, cmd = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
 stdin = subprocess.DEVNULL if inp == "-" else open(inp, "rb")
@@ -99,7 +99,7 @@ with open(log, "ab") as out:
     out.write(("$ " + " ".join(cmd) + "\n").encode())
     p = subprocess.Popen(cmd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT)
     try:
-        rc = p.wait(timeout=limit)
+        rc = p.wait(timeout=limit or None)
     except subprocess.TimeoutExpired:
         p.kill(); p.wait(); rc = 124
     except KeyboardInterrupt:
@@ -123,7 +123,7 @@ cleanup() {
   trap - EXIT INT TERM
   if [[ ${CREATED:-0} -eq 1 ]]; then
     echo "cleaning up: deleting namespace $NAMESPACE" >&2
-    res=$(timed "$OUT/delete.log" - "$SKATE" delete namespace --context "$CTX" "$NAMESPACE")
+    res=$(TIMEOUT_S=0 timed "$OUT/delete.log" - "$SKATE" delete namespace --context "$CTX" "$NAMESPACE")
     local status=ok
     [[ ${res#* } -eq 0 ]] || { status=fail; rc=1; }
     echo "cleanup,0,delete-namespace,${res% *},$status" >>"$OUT/results.csv"
@@ -179,7 +179,7 @@ run() {
   local root sha
   root=$(git rev-parse --show-toplevel)
   sha=$(git rev-parse --short HEAD)
-  OUT="$root/loadtest-results/$(date +%Y-%m-%d-%H%M)-$sha"
+  OUT="$root/loadtest-results/$(date +%Y-%m-%d-%H%M%S)-$sha"
   mkdir -p "$OUT"
   echo "step_total,objects,command,seconds,status" >"$OUT/results.csv"
 
@@ -205,7 +205,7 @@ run() {
     step_cmd "$total" $((total * 4)) get-pods - "$SKATE" get pods --context "$CTX" -n "$NAMESPACE"
     step_cmd "$total" $((total * 4)) get-deployments - "$SKATE" get deployments --context "$CTX" -n "$NAMESPACE"
     step_cmd "$total" $((total * 4)) get-secrets - "$SKATE" get secrets --context "$CTX" -n "$NAMESPACE"
-    step_cmd "$total" $((total * 4)) rollout-restart - "$SKATE" rollout restart --context "$CTX" -n "$NAMESPACE" deployment/lt-1
+    step_cmd "$total" $((total * 4)) rollout-restart - "$SKATE" rollout restart -y --context "$CTX" -n "$NAMESPACE" deployment/lt-1
     top_nodes "$total" $((total * 4))
     prev=$total
   done
