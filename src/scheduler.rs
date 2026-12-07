@@ -675,7 +675,19 @@ impl DefaultScheduler {
 
         let name = metadata_name(object);
 
-        // smuggle node selectors as labels
+        // podman keeps neither node selectors nor requests: smuggle them as labels,
+        // after hashing so they don't change the pod's hash
+        if let Some(spec) = new_pod.spec.as_ref() {
+            let requests = crate::spec::pod_helpers::get_requests(spec)?;
+            let request_labels = crate::spec::node_helpers::requests_labels(&requests);
+            if !request_labels.is_empty() {
+                new_pod
+                    .metadata_mut()
+                    .labels
+                    .get_or_insert_default()
+                    .extend(request_labels);
+            }
+        }
         if let Some(spec) = new_pod.spec.as_ref() {
             if let Some(ns) = &spec.node_selector {
                 let selector_labels = ns
@@ -3657,6 +3669,54 @@ volumes:
             .await
             .unwrap();
         assert_eq!(overlap.max_in_flight(), 1);
+    }
+
+    #[test]
+    fn planned_pods_record_their_requests_and_read_back_counting_them() {
+        let mut state = ClusterState {
+            cluster_name: "c".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![test_helpers::objects::node_state("node-1")],
+        };
+        let deployment = fixed_up(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: apps}\nspec:\n  replicas: 1\n  selector: {matchLabels: {app.kubernetes.io/name: web}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: web}}\n    spec:\n      containers:\n      - name: c\n        image: busybox\n        resources: {requests: {cpu: 5m, memory: 8Mi}}\n",
+        );
+        let SupportedResources::Deployment(d) = &deployment[0] else {
+            unreachable!()
+        };
+        let pods = planned_pods(DefaultScheduler::plan_deployment(&state, d).unwrap());
+        let SupportedResources::Pod(pod) = &pods[0] else {
+            unreachable!()
+        };
+        let labels = pod.metadata.labels.clone().unwrap();
+        assert_eq!(labels["requests/cpu-millis"], "5");
+        assert_eq!(labels["requests/memory-bytes"], "8388608");
+
+        // the pod as a refresh reads it back from podman: the labels are gone from
+        // its manifest, but the node counts its requests, not the 100m default
+        let running = crate::skatelet::system::podman::PodmanPodInfo::from(pod.clone());
+        let read_back: Pod = (&running).into();
+        assert!(
+            !read_back
+                .metadata
+                .labels
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with("requests/"))
+        );
+        state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .pods = Some(vec![running]);
+        assert_eq!(
+            crate::spec::node_helpers::get_node_requests(&state.nodes[0], Some((100, 1))).unwrap(),
+            (5, 8388608)
+        );
     }
 
     // --- persistent volumes (openspec add-local-storage-class) ---------------------
