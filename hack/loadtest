@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Load test for a skate cluster.
+#
+#   hack/loadtest gen <from> <to>   print manifests for deployments lt-<from+1>..lt-<to>
+#
+# Each deployment lt-<i> is a Deployment, Service, Secret and ConfigMap, all in the
+# skate-load-test namespace.
+set -euo pipefail
+
+NAMESPACE=skate-load-test
+
+usage() {
+  echo "usage: ${0##*/} gen <from> <to>" >&2
+  exit 2
+}
+
+gen() {
+  [[ $# -eq 2 && $1 =~ ^[0-9]+$ && $2 =~ ^[0-9]+$ ]] || usage
+  local from=$((10#$1)) to=$((10#$2)) i
+  ((from < to)) || usage
+  for ((i = from + 1; i <= to; i++)); do
+    cat <<YAML
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lt-$i
+  namespace: $NAMESPACE
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lt-$i
+  template:
+    metadata:
+      labels:
+        app: lt-$i
+    spec:
+      containers:
+        - name: sleep
+          image: docker.io/library/busybox:1.36
+          command: ["sleep", "infinity"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lt-$i
+  namespace: $NAMESPACE
+spec:
+  selector:
+    app: lt-$i
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: lt-$i
+  namespace: $NAMESPACE
+stringData:
+  k: v$i
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lt-$i
+  namespace: $NAMESPACE
+data:
+  k: v$i
+YAML
+  done
+}
+
+case "${1:-}" in
+  gen) shift; gen "$@" ;;
+  *) usage ;;
+esac
