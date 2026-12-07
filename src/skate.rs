@@ -537,7 +537,7 @@ mod tests {
                 (
                     &["delete", "pvc", "data", "--namespace", "web"],
                     "",
-                    scope("Some([PersistentVolumeClaim])", true, false),
+                    scope("Some([PersistentVolumeClaim, CronJob])", true, false),
                 ),
                 (
                     &[

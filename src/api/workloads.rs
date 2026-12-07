@@ -139,6 +139,8 @@ pub(crate) struct CronJobSummary {
     pub name: String,
     pub schedule: String,
     pub time_zone: Option<String>,
+    /// `spec.suspend`: a suspended CronJob doesn't run.
+    pub suspend: bool,
     pub created_at: DateTime<Local>,
     /// The stored manifest.
     #[serde(skip)]
@@ -157,6 +159,7 @@ impl From<&ObjectListItem> for CronJobSummary {
             name: item.name.name.clone(),
             schedule: spec.schedule,
             time_zone: spec.time_zone,
+            suspend: spec.suspend.unwrap_or(false),
             created_at: item.created_at,
             manifest,
         }
@@ -401,5 +404,29 @@ mod tests {
             workload_pods(&state, "deployment", "team", "api")[0].name,
             "api-9"
         );
+    }
+
+    #[test]
+    fn cronjob_summary_reads_suspend() {
+        let item = |suspend: &str| {
+            ObjectListItem {
+            resource_type: ResourceType::CronJob,
+            name: crate::util::NamespacedName::new("backup", "web"),
+            manifest_hash: String::new(),
+            manifest: Some(
+                serde_yaml::from_str(&format!(
+                    "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: backup}}\nspec:\n  schedule: '0 * * * *'\n  {}\n  jobTemplate: {{}}\n",
+                    suspend
+                ))
+                .unwrap(),
+            ),
+            generation: 1,
+            updated_at: chrono::Local::now(),
+            created_at: chrono::Local::now(),
+        }
+        };
+        assert!(CronJobSummary::from(&item("suspend: true")).suspend);
+        assert!(!CronJobSummary::from(&item("suspend: false")).suspend);
+        assert!(!CronJobSummary::from(&item("")).suspend);
     }
 }

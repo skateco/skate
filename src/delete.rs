@@ -340,6 +340,35 @@ mod tests {
     }
 
     #[test]
+    fn pvc_a_cronjob_mounts_is_not_deleted_between_runs() {
+        let mut state = state_with_pvc(&[]);
+        let v: serde_yaml::Value = serde_yaml::from_str(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: '0 * * * *'\n  jobTemplate:\n    spec:\n      template:\n        metadata:\n          labels: {pvc.skate.io/db-data: \"true\"}\n        spec:\n          containers: [{name: job, image: busybox}]\n",
+        )
+        .unwrap();
+        let mut r = SupportedResources::try_from(&v).unwrap().fixup().unwrap();
+        if let SupportedResources::CronJob(c) = &mut r {
+            hash_k8s_resource(c);
+        }
+        state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push((&r).try_into().unwrap());
+        let err = check_pvc_deletable(&state, "web", "db-data")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mounted by cronjob web/backup on node slop"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn unused_pvc_can_be_deleted() {
         let state = state_with_pvc(&[("pvc.skate.io/other", "true")]);
         check_pvc_deletable(&state, "web", "db-data").unwrap();

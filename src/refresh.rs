@@ -189,13 +189,18 @@ impl InfoScope {
     }
 
     /// What removing `kinds` uses: the kinds, plus pods for workloads and PVCs, whose
-    /// delete checks what mounts them.
+    /// delete checks what mounts them, and CronJobs for PVCs, which they mount between
+    /// runs too.
     pub fn removing(kinds: &[ResourceType]) -> Self {
+        let pvc = kinds.contains(&ResourceType::PersistentVolumeClaim);
+        let kinds = if pvc {
+            [kinds, &[ResourceType::CronJob]].concat()
+        } else {
+            kinds.to_vec()
+        };
         InfoScope {
-            pods: kinds
-                .iter()
-                .any(|k| WORKLOADS.contains(k) || *k == ResourceType::PersistentVolumeClaim),
-            ..InfoScope::of(kinds)
+            pods: pvc || kinds.iter().any(|k| WORKLOADS.contains(k)),
+            ..InfoScope::of(&kinds)
         }
     }
 }
@@ -260,6 +265,8 @@ mod tests {
     #[test]
     fn removing_a_workload_or_pvc_lists_pods() {
         assert!(InfoScope::removing(&[PersistentVolumeClaim]).pods);
+        assert!(InfoScope::removing(&[PersistentVolumeClaim]).includes(&CronJob));
+        assert!(!InfoScope::removing(&[DaemonSet]).includes(&CronJob));
         assert!(InfoScope::removing(&[DaemonSet]).pods);
         let s = InfoScope::removing(&[ConfigMap]);
         assert_eq!((kinds(&s), s.pods, s.host), (vec![ConfigMap], false, false));
