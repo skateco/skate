@@ -55,20 +55,14 @@ impl Filter for NodeResourcesFit {
 
         let si = node.system_info().ok_or("no node system info")?;
 
-        let mut total_cpu = 0;
-        let mut total_mem = 0;
+        let (total_cpu, total_mem) = crate::spec::node_helpers::get_node_requests(
+            node,
+            Some((DEFAULT_MILLI_CPU_REQUEST, DEFAULT_MEMORY_REQUEST)),
+        )
+        .map_err(|e| e.to_string())?;
 
-        for p in &node.filter_pods(&|_| true) {
-            let k8s_pod: Pod = p.into();
-            let spec = k8s_pod.spec.as_ref().ok_or("no pod spec")?;
-            // TODO - I'm not sure if we should be defaulting here of should just ignore pods without requests
-            let (pod_cpu, pod_mem) = requests_or_default(spec).map_err(|e| e.to_string())?;
-            total_cpu += pod_cpu;
-            total_mem += pod_mem;
-        }
-
-        let available_cpu_millis = (si.num_cpus as u64) * 1000 - total_cpu; // convert cores to milliCPU
-        let available_mem_bytes = (si.total_memory_mib) * 1024 * 1024 - total_mem; // convert MiB to bytes
+        let available_cpu_millis = ((si.num_cpus as u64) * 1000).saturating_sub(total_cpu);
+        let available_mem_bytes = (si.total_memory_mib * 1024 * 1024).saturating_sub(total_mem);
 
         if let Some(cpu_request) = requests.cpu_millis {
             if available_cpu_millis < cpu_request {

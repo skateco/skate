@@ -228,7 +228,11 @@ impl From<&PodmanPodInfo> for Pod {
                         val.labels
                             .iter()
                             .filter_map(|(k, v)| {
-                                if k.starts_with("nodeselector/") {
+                                if k.starts_with("nodeselector/")
+                                    || k.starts_with(
+                                        crate::spec::node_helpers::REQUESTS_LABEL_PREFIX,
+                                    )
+                                {
                                     None
                                 } else {
                                     Some((k.clone(), v.clone()))

@@ -38,6 +38,7 @@ fn record_name(pod: &Pod) -> (String, String) {
 
 /// Stores a directly applied pod's manifest so `skate get pods` can find its original.
 /// Pods generated from workloads are not stored: their workload is. The `nodeselector/*`
+/// and `requests/*`
 /// labels the scheduler adds after hashing are dropped, so the record is the hashed pod.
 pub async fn store_standalone_pod(db: &SqlitePool, pod: &Pod) -> Result<(), Box<dyn Error>> {
     if !is_standalone_pod(pod) {
@@ -45,7 +46,10 @@ pub async fn store_standalone_pod(db: &SqlitePool, pod: &Pod) -> Result<(), Box<
     }
     let mut pod = pod.clone();
     if let Some(labels) = pod.metadata.labels.as_mut() {
-        labels.retain(|k, _| !k.starts_with("nodeselector/"));
+        labels.retain(|k, _| {
+            !k.starts_with("nodeselector/")
+                && !k.starts_with(crate::spec::node_helpers::REQUESTS_LABEL_PREFIX)
+        });
     }
     let (name, namespace) = record_name(&pod);
     let hash = get_skate_label_value(&pod.metadata.labels, &SkateLabels::Hash).unwrap_or_default();
