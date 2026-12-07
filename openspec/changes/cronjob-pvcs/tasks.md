@@ -12,10 +12,11 @@
 - [ ] 2.3 Count CronJobs that mount the claims as sharing in `pvc_placement`, but not a CronJob's own run pod (D6). Verify with scheduler tests: a pod whose movable PVC a CronJob mounts stays home instead of moving, and a CronJob whose run pod is active still moves
 - [ ] 2.4 Print the DaemonSet claim warning in `plan_daemonset` (D5). Verify with a test that the warning names the DaemonSet and claim, and that the DaemonSet's claim stays unchanged
 
-## 3. CLI: moving a CronJob
+## 3. Suspend and moving a CronJob
 
-- [ ] 3.1 Make `VolumeMove.stop` a `Vec<SupportedResources>`, and plan a CronJob `Move` that stops the run pod (if running) and then the CronJob on the source (D6). Verify with scheduler tests: a CronJob with a movable PVC and a cordoned home plans a move with both stops; `--dry-run` shows the move and changes nothing
-- [ ] 3.2 Run CronJob moves in `run_move`: stop in order, start the CronJob on the target, restore it on the source on failure, and record the home node in `switch_home` (D6). Verify with `volume_move.rs` tests on mock clients: the run pod and CronJob are removed on the source before the send, the CronJob is applied on the target, and a failed send re-applies it on the source with the home node unchanged
+- [ ] 3.1 Honour `spec.suspend` in `CronjobController::apply`, and show it in `skate get cronjob` (D7). Verify with cronjob tests on the recording executor: a suspended apply stops and disables the timer, stops the service, force-removes the `crn-` pod, and doesn't run the job; an unsuspended apply runs and starts the timer as before; `get` shows `True` and `False`
+- [ ] 3.2 Replace `VolumeMove.stop` with `Stop::Pod` and `Stop::CronJob`, and plan a CronJob `Move` with `Stop::CronJob` for a CronJob on the source (D6). Verify with scheduler tests: a CronJob with a movable PVC and a cordoned home plans a move; `--dry-run` shows it and changes nothing
+- [ ] 3.3 Run CronJob moves in `run_move` in order (suspend, send, remove, create), resume on failure, and record the home node in `switch_home` (D6). Verify with `volume_move.rs` tests on mock clients: the call order on source and target; a failed send re-applies the unsuspended CronJob on the source with the home node unchanged; a failed create after the removal re-creates it on the source
 
 ## 4. CLI: deleting a PVC
 
@@ -23,7 +24,7 @@
 
 ## 5. Docs
 
-- [ ] 5.1 Update README.md's PVC and movable sections and UPGRADING.md: CronJob claims are PVCs and move like pods, and DaemonSet claims are bare volumes with a warning. Verify that the docs name `skate-<ns>_<claim>` for CronJobs, that the restore steps cover a CronJob's old volume, and that the move docs mention that an active run is stopped
+- [ ] 5.1 Update README.md's PVC and movable sections and UPGRADING.md: CronJob claims are PVCs and move like pods, and DaemonSet claims are bare volumes with a warning. Verify that the docs name `skate-<ns>_<claim>` for CronJobs, that the restore steps cover a CronJob's old volume, and that the move docs mention that an active run is stopped, and that `spec.suspend` is documented with how it differs from Kubernetes
 
 ## 6. Integration
 

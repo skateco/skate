@@ -24,7 +24,8 @@
 **Non-Goals:**
 - DaemonSet PVCs, whether one per node or otherwise.
 - Adopting the old bare volumes.
-- Replaying a run that a move stopped.
+- Replaying a run that a move stopped (beyond what resuming does, see Risks).
+- A `skate` command for suspending. Users set `spec.suspend` and apply.
 
 ## Decisions
 
@@ -49,15 +50,38 @@ The create path in `schedule` stops choosing a node from scratch for a CronJob w
 
 ### D6. Moving a CronJob
 
-A move reuses `VolumeMove` and `run_move` unchanged in shape. `op.resource` is the CronJob, and `start_on` already applies any resource. Three changes are needed:
+A move reuses `VolumeMove` and `run_move`. `op.resource` is the CronJob, and `start_on` already applies any resource.
 
-- **`stop` becomes `Vec<SupportedResources>`** instead of `Option<Pod>`.
-  - For a pod, it holds the running pod on the source, as now.
-  - For a CronJob on the source, it holds the run pod `crn-<name>.<ns>` when the state shows one running, then the CronJob itself.
-  - Removing the CronJob stops and disables its timer and service, so no new run starts during the copy. Removing the run pod first means nothing writes to the volume while it's copied.
-  - **Why not wait for the run to finish:** runs have no upper bound, and a stopped run is what a pod move does to a pod too.
-- **Failure handling:** `run_move` already restarts `op.resource` on the source when the check or copy fails. For a CronJob that recreates its units there. A stopped run isn't replayed, and the next timer tick runs it.
+**`stop` becomes an enum, `Stop::Pod(Pod)` or `Stop::CronJob(CronJob)`**, holding the existing object on the source. `run_move` then runs these steps:
+
+| Step | Pod | CronJob |
+|---|---|---|
+| before the copy | remove the pod (as now) | apply the stored CronJob with `spec.suspend: true` (D7) |
+| copy | send the volumes | send the volumes |
+| after the copy | (nothing) | remove the CronJob from the source |
+| start | `start_on` the target | `start_on` the target |
+| failure before the removal | `start_on` the source with `op.resource` (as now) | re-apply the CronJob on the source with `op.resource`, which isn't suspended, so its schedule resumes |
+| failure after the removal | n/a | `start_on` the source, as for a pod |
+
+- **Why suspend, not remove, before the copy:** the source keeps its record and units until the data is safely on the target. Resuming on failure is then one apply, the same call as re-creating.
+- **Why not wait for an active run:** runs have no upper bound, and a move already stops a running pod.
 - **`switch_home`:** it calls `record_home_node` for a CronJob's template pod as well as for a pod. Its messages say "CronJob" or "pod" from the resource kind.
+
+### D7. `spec.suspend` on the node
+
+`CronjobController::apply` stores the manifest either way. Then:
+
+- **`suspend: true`:**
+  - It writes the unit files, then runs `systemctl stop` and `systemctl disable` on the timer.
+  - It runs `systemctl stop` on the service, to end a `kube play -w` run.
+  - It runs `podman pod rm -f crn-<name>.<ns>`, ignoring "no such pod", so no run is left writing even if the service stop didn't end it.
+  - It skips the run at apply.
+- **Otherwise:** it behaves as today, running the job at apply and enabling and starting the timer.
+
+Other details:
+- The manifest hash includes `suspend`, so suspending and resuming plan as changes. The CLI recreates the CronJob as for any edit, with delete then create on the same node.
+- `skate get cronjob` reads `SUSPEND` from the manifest.
+- **Deviation from Kubernetes:** Kubernetes lets active jobs finish on suspend. Skate stops them, so that suspend can guarantee the volumes are still. This is documented in the README.
 
 The `shared` check in `pvc_placement` counts two kinds of user:
 - pods mounting the claims, other than the one being placed and other than the CronJob's own run pod
@@ -91,7 +115,8 @@ This keeps a pod from moving a PVC out from under a CronJob, and the other way r
 - **Implicit PVC on another node:** the CronJob's first placement may pick a different node from the one holding its old bare volume → the restore steps already import on the PVC's home node, which `skate describe pvc` shows.
 - **Overlapping runs:** concurrent runs of one CronJob share a UID block → this is the same as Deployment replicas sharing a PVC's base, and is intended.
 - **Killed runs:** a move kills an active run partway through → the plan shows the move before it happens (`--dry-run`), and the next scheduled run starts on the target.
-- **Stale run state:** a run that starts between the refresh and the move isn't in the state, so it isn't stopped explicitly → removing the CronJob stops its service, which ends the `kube play -w` run. Task 3.2's test checks that the run pod is gone before the copy.
+- **Runs the CLI doesn't know about:** a run may start between the refresh and the move → suspend works on the node, not from the CLI's state, so it stops whatever runs there.
+- **Resume runs the job:** resuming after a failed move is an apply, so the job runs once at once → it is the run the move stopped, so this is acceptable.
 
 ## Migration Plan
 
