@@ -374,6 +374,50 @@ struct OpenSession {
     last_used: std::time::Instant,
 }
 
+/// Operations run at once against one node, and so the most gateway sessions it holds.
+pub const NODE_CONCURRENCY: usize = 4;
+
+/// Up to `size` reusable gateway sessions to one node. A request takes an idle
+/// [`GatewayConnection`] (opening a new one when none is idle) and waits when all
+/// `size` are busy.
+pub struct GatewayPool {
+    deployer_id: String,
+    permits: tokio::sync::Semaphore,
+    idle: std::sync::Mutex<Vec<GatewayConnection>>,
+}
+
+impl GatewayPool {
+    pub fn new(deployer_id: &str, size: usize) -> Self {
+        GatewayPool {
+            deployer_id: deployer_id.to_string(),
+            permits: tokio::sync::Semaphore::new(size.max(1)),
+            idle: std::sync::Mutex::new(vec![]),
+        }
+    }
+
+    pub async fn collect(
+        &self,
+        transport: &dyn ExecTransport,
+        request: Request,
+    ) -> Result<Collected, GatewayError> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        let conn = self
+            .idle
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| GatewayConnection::new(&self.deployer_id));
+        let result = conn.collect(transport, request).await;
+        // a broken session is already dropped inside the connection; it reopens next time
+        self.idle.lock().unwrap().push(conn);
+        result
+    }
+}
+
 impl OpenSession {
     /// Whether the gateway has ended the session: checks, without waiting, for an exit
     /// or end of the channel. Output that arrives early is kept for the next read.
@@ -878,5 +922,58 @@ mod tests {
         assert!(matches!(err, GatewayError::Failed(ref e) if e == "admission denied"));
         conn.collect(&t, cordon()).await.unwrap();
         assert_eq!(t.calls().len(), 1);
+    }
+
+    // ---- GatewayPool ----
+
+    #[tokio::test]
+    async fn pool_runs_up_to_size_requests_at_once() {
+        let t = MockTransport::default().with_event_delay(std::time::Duration::from_millis(150));
+        for _ in 0..4 {
+            t.push_events(vec![
+                ChannelEvent::Stdout(response_bytes(&[ok()])),
+                ChannelEvent::Stdout(response_bytes(&[ok()])),
+            ]);
+        }
+        let pool = GatewayPool::new("deploy", 4);
+        let probe = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(t.calls().len(), 4, "four sessions open while in flight");
+        };
+        let (a, b, c, d, e, _) = tokio::join!(
+            pool.collect(&t, cordon()),
+            pool.collect(&t, cordon()),
+            pool.collect(&t, cordon()),
+            pool.collect(&t, cordon()),
+            pool.collect(&t, cordon()),
+            probe,
+        );
+        for r in [a, b, c, d, e] {
+            r.unwrap();
+        }
+        let calls = t.calls();
+        assert_eq!(calls.len(), 4, "the fifth request reused a session");
+        let total: usize = calls.iter().map(|c| requests_sent(c).len()).sum();
+        assert_eq!(total, 5);
+    }
+
+    #[tokio::test]
+    async fn a_dead_session_in_the_pool_doesnt_affect_the_others() {
+        let t = MockTransport::with_events(vec![ChannelEvent::Stderr(b"gateway crashed".to_vec())]);
+        // the live session answers this and the next request; the lost one is replaced
+        t.push_events(vec![
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+        ]);
+        t.push_events(vec![ChannelEvent::Stdout(response_bytes(&[ok()]))]);
+        let pool = GatewayPool::new("deploy", 2);
+        let (a, b) = tokio::join!(pool.collect(&t, cordon()), pool.collect(&t, cordon()),);
+        let (ok_n, err_n) = [a, b].iter().fold((0, 0), |(o, e), r| match r {
+            Ok(_) => (o + 1, e),
+            Err(_) => (o, e + 1),
+        });
+        assert_eq!((ok_n, err_n), (1, 1));
+        pool.collect(&t, cordon()).await.unwrap();
+        pool.collect(&t, cordon()).await.unwrap();
     }
 }

@@ -74,6 +74,8 @@ mod mock_transport {
     pub struct MockTransport {
         calls: Arc<Mutex<Vec<MockCall>>>,
         scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
+        /// Each channel waits this long before delivering an event.
+        event_delay: Option<std::time::Duration>,
     }
 
     impl MockTransport {
@@ -91,6 +93,12 @@ mod mock_transport {
             ])
         }
 
+        /// Channels deliver each event after `delay`.
+        pub fn with_event_delay(mut self, delay: std::time::Duration) -> Self {
+            self.event_delay = Some(delay);
+            self
+        }
+
         pub fn push_events(&self, events: Vec<ChannelEvent>) {
             self.scripts.lock().unwrap().push_back(events);
         }
@@ -104,6 +112,7 @@ mod mock_transport {
         index: usize,
         calls: Arc<Mutex<Vec<MockCall>>>,
         events: VecDeque<ChannelEvent>,
+        delay: Option<std::time::Duration>,
     }
 
     #[async_trait]
@@ -122,6 +131,9 @@ mod mock_transport {
         }
 
         async fn next_event(&mut self) -> Option<ChannelEvent> {
+            if let Some(d) = self.delay {
+                tokio::time::sleep(d).await;
+            }
             self.events.pop_front()
         }
     }
@@ -144,6 +156,7 @@ mod mock_transport {
                 index: calls.len() - 1,
                 calls: self.calls.clone(),
                 events: events.into(),
+                delay: self.event_delay,
             }))
         }
     }
