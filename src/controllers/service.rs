@@ -157,6 +157,16 @@ impl ServiceController {
         let dns = DnsService::new(&format!("{}/dns", self.skate_var_path), &self.execer);
         dns.remove(Some(format!("{}.svc.cluster.skate", ns_name)), None)?;
 
+        // The timer (pulled in by the service's `Wants=`) re-runs the sync every 2s, which
+        // rewrites the keepalived conf, so it goes first: `stop`/`disable` of the bare
+        // name only reach the .service.
+        let timer = format!("skate-ipvsmon-{}.timer", ns_name);
+        for action in ["stop", "disable"] {
+            if let Err(e) = self.execer.exec("systemctl", &[action, &timer], None) {
+                error!("failed to {} {}: {}", action, timer, e);
+            }
+        }
+
         let res = self.execer.exec(
             "systemctl",
             &["stop", &format!("skate-ipvsmon-{}", &ns_name.to_string())],
@@ -276,6 +286,40 @@ mod tests {
     use crate::test_helpers::unit_file::assert_no_injected_directives;
 
     const HOSTILE: &str = "x\nExecStartPre=/bin/sh -c 'id' %n $HOME ; rm -rf /\\";
+
+    #[tokio::test]
+    async fn delete_stops_and_disables_the_ipvsmon_timer_first() {
+        let deps = crate::test_helpers::deps::TestDeps::new(None).await;
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let var = dir.path().to_str().unwrap();
+        let ctrl = ServiceController::new(deps.db.clone(), Box::new(deps.exec.clone()), var, var);
+        let service = Service {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("web".into()),
+                namespace: Some("default".into()),
+                labels: Some(std::collections::BTreeMap::from([
+                    ("skate.io/name".to_string(), "web".to_string()),
+                    ("skate.io/namespace".to_string(), "default".to_string()),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ctrl.delete(&service).await.unwrap();
+
+        let calls = deps.exec.calls();
+        let pos = |c: &str| calls.iter().position(|x| x == c);
+        let stop_timer = pos("systemctl stop skate-ipvsmon-web.default.timer");
+        let disable_timer = pos("systemctl disable skate-ipvsmon-web.default.timer");
+        let rm_unit = pos(&format!("rm {var}/skate-ipvsmon-web.default.service"));
+        assert!(stop_timer.is_some() && disable_timer.is_some(), "{calls:?}");
+        // the timer restarts the sync (rewriting the keepalived conf) until it's stopped
+        assert!(
+            stop_timer < pos("systemctl stop skate-ipvsmon-web.default"),
+            "{calls:?}"
+        );
+        assert!(disable_timer < rm_unit, "{calls:?}");
+    }
 
     #[test]
     fn ipvsmon_unit_renders_plain_values() {
