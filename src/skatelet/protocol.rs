@@ -3,7 +3,7 @@ use crate::skatelet::database::resource::ResourceType;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_TOTAL: usize = 8 * 1024 * 1024;
 

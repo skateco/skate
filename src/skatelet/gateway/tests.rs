@@ -1692,3 +1692,103 @@ mod volume_send_tests {
         assert!(volume_send::parse_du_kib("du: /c: No such file\n").is_err());
     }
 }
+
+// ---- gateway-session-reuse: several requests per session ----
+
+/// A session's bytes: the hello, then each request.
+fn multi_session_bytes(requests: &[Request]) -> Vec<u8> {
+    let mut buf = session_bytes("ci", &requests[0]);
+    for r in &requests[1..] {
+        protocol::write_frame(&mut buf, r).unwrap();
+    }
+    buf
+}
+
+fn statuses(s: &Session) -> Vec<bool> {
+    s.frames
+        .iter()
+        .filter_map(|f| match f {
+            Response::Status { success, .. } => Some(*success),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_session_carries_several_requests() {
+    let h = Harness::new().await;
+    let bytes = multi_session_bytes(&[
+        apply(client_doc(&pod("a", "web"))),
+        apply(client_doc(&pod("b", "web"))),
+    ]);
+    let s = run_with(&h.deps, &h.config, &bytes).await;
+    assert!(s.success);
+    assert_eq!(statuses(&s), [true, true]);
+    assert_eq!(s.audits.len(), 2);
+    assert_eq!(s.audits[1].targets, vec!["pod/web/b"]);
+    assert_eq!(h.deps.exec.podman_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_request_doesnt_end_the_session() {
+    let h = Harness::new().await;
+    let bytes = multi_session_bytes(&[
+        apply(client_doc(&pod("a", "skate"))),
+        apply(client_doc(&pod("b", "web"))),
+    ]);
+    let s = run_with(&h.deps, &h.config, &bytes).await;
+    assert!(!s.success);
+    assert_eq!(statuses(&s), [false, true]);
+    assert!(matches!(s.audits[0].outcome, Outcome::Rejected(_)));
+    assert_eq!(s.audits[1].outcome, Outcome::Ok);
+}
+
+#[tokio::test]
+async fn a_session_ends_quietly_when_the_client_closes_its_input() {
+    let h = Harness::new().await;
+    let s = h.run(&apply(client_doc(&pod("a", "web")))).await;
+    s.assert_ok();
+    assert_eq!(statuses(&s), [true]);
+    assert_eq!(s.audits.len(), 1);
+}
+
+#[tokio::test]
+async fn a_logs_request_ends_the_session() {
+    let h = Harness::new().await;
+    let bytes = multi_session_bytes(&[
+        Request::Logs {
+            kind: "pod".into(),
+            name: "app".into(),
+            namespace: "web".into(),
+            follow: false,
+            tail: None,
+        },
+        apply(client_doc(&pod("b", "web"))),
+    ]);
+    let s = run_with(&h.deps, &h.config, &bytes).await;
+    assert_eq!(statuses(&s).len(), 1);
+    assert_eq!(s.audits.len(), 1);
+    assert!(
+        h.deps
+            .exec
+            .podman_calls()
+            .iter()
+            .all(|c| !c.contains("play kube"))
+    );
+}
+
+#[tokio::test]
+async fn a_version_1_client_is_told_both_versions() {
+    let h = Harness::new().await;
+    let mut bytes = vec![];
+    protocol::write_frame(
+        &mut bytes,
+        &Hello {
+            version: 1,
+            id: "ci".into(),
+        },
+    )
+    .unwrap();
+    let s = run_with(&h.deps, &h.config, &bytes).await;
+    s.assert_rejected("protocol version mismatch: client 1, gateway 2");
+}

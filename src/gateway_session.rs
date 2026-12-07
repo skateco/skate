@@ -355,6 +355,149 @@ impl<'a> GatewaySession<'a> {
     }
 }
 
+/// How long a reused session may sit unused before it is reopened rather than trusted:
+/// below the gateway's 30 s idle limit, so a request is never sent to a gateway that is
+/// about to give up on it.
+const REUSE_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// One gateway session kept open and reused for request after request (openspec change
+/// `gateway-session-reuse`). Only for requests that neither stream nor send a body:
+/// apply and delete. Requests go one at a time.
+pub struct GatewayConnection {
+    deployer_id: String,
+    open: tokio::sync::Mutex<Option<OpenSession>>,
+}
+
+struct OpenSession {
+    ch: Box<dyn ExecChannel>,
+    buf: Vec<u8>,
+    last_used: std::time::Instant,
+}
+
+impl OpenSession {
+    /// Whether the gateway has ended the session: checks, without waiting, for an exit
+    /// or end of the channel. Output that arrives early is kept for the next read.
+    async fn closed(&mut self) -> bool {
+        if self.last_used.elapsed() > REUSE_IDLE_LIMIT {
+            return true;
+        }
+        match tokio::time::timeout(std::time::Duration::ZERO, self.ch.next_event()).await {
+            Err(_) => false,
+            Ok(None) | Ok(Some(ChannelEvent::Exit(_))) => true,
+            Ok(Some(ChannelEvent::Stdout(data))) => {
+                self.buf.extend(data);
+                false
+            }
+            Ok(Some(ChannelEvent::Stderr(_))) => false,
+        }
+    }
+}
+
+impl GatewayConnection {
+    pub fn new(deployer_id: &str) -> Self {
+        GatewayConnection {
+            deployer_id: deployer_id.to_string(),
+            open: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn open(&self, transport: &dyn ExecTransport) -> Result<OpenSession, GatewayError> {
+        let err = |e: anyhow::Error| GatewayError::Transport(e.to_string());
+        let mut ch = transport
+            .open_exec(&gateway_command(&self.deployer_id))
+            .await
+            .map_err(err)?;
+        let mut hello = vec![];
+        protocol::write_frame(
+            &mut hello,
+            &Hello {
+                version: protocol::VERSION,
+                id: self.deployer_id.clone(),
+            },
+        )
+        .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        ch.write_stdin(&hello).await.map_err(err)?;
+        Ok(OpenSession {
+            ch,
+            buf: vec![],
+            last_used: std::time::Instant::now(),
+        })
+    }
+
+    /// Sends `request` on the open session, opening one first if there is none or the
+    /// gateway has ended it, and returns its output. A session that fails after the
+    /// request was sent is dropped and the error returned; the request is not resent.
+    pub async fn collect(
+        &self,
+        transport: &dyn ExecTransport,
+        request: Request,
+    ) -> Result<Collected, GatewayError> {
+        if !valid_deployer_id(&self.deployer_id) {
+            return Err(GatewayError::Transport(format!(
+                "invalid deployer id {:?} (the ssh user)",
+                self.deployer_id
+            )));
+        }
+        let mut frame = vec![];
+        protocol::write_frame(&mut frame, &request)
+            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+
+        let mut guard = self.open.lock().await;
+        if let Some(s) = guard.as_mut()
+            && s.closed().await
+        {
+            *guard = None;
+        }
+        let mut session = match guard.take() {
+            Some(s) => s,
+            None => self.open(transport).await?,
+        };
+        if session.ch.write_stdin(&frame).await.is_err() {
+            // gone before the request was sent: one fresh session
+            session = self.open(transport).await?;
+            session
+                .ch
+                .write_stdin(&frame)
+                .await
+                .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        }
+
+        let mut collected = Collected::default();
+        let mut diagnostics = vec![];
+        loop {
+            while let Some(frame) = take_frame(&mut session.buf).map_err(GatewayError::Transport)? {
+                match frame {
+                    Response::Stdout { data } => collected.push(GatewayOutput::Stdout(data)),
+                    Response::Stderr { data } => collected.push(GatewayOutput::Stderr(data)),
+                    Response::Event { data } => collected.push(GatewayOutput::Event(data)),
+                    Response::Status { success, error } => {
+                        session.last_used = std::time::Instant::now();
+                        *guard = Some(session);
+                        return match success {
+                            true => Ok(collected),
+                            false => Err(GatewayError::Failed(
+                                error.unwrap_or_else(|| "request failed".to_string()),
+                            )),
+                        };
+                    }
+                }
+            }
+            match session.ch.next_event().await {
+                Some(ChannelEvent::Stdout(data)) => session.buf.extend(data),
+                Some(ChannelEvent::Stderr(data)) => diagnostics.extend(data),
+                Some(ChannelEvent::Exit(_)) | None => {
+                    let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
+                    let mut message = "channel closed before the gateway reported".to_string();
+                    if !diagnostics.is_empty() {
+                        message = format!("{}: {}", message, diagnostics);
+                    }
+                    return Err(GatewayError::Transport(message));
+                }
+            }
+        }
+    }
+}
+
 /// Output of a plain (non-gateway) remote command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -656,5 +799,84 @@ mod tests {
         );
         assert_eq!(t.calls()[0].stdin, b"hello");
         assert!(t.calls()[0].stdin_closed);
+    }
+
+    // ---- GatewayConnection (openspec change gateway-session-reuse) ----
+
+    fn cordon() -> Request {
+        Request::Cordon {}
+    }
+
+    /// The requests a channel's stdin carried after its hello.
+    fn requests_sent(call: &crate::test_helpers::ssh_mocks::MockCall) -> Vec<Request> {
+        let mut r = &call.stdin[..];
+        let _hello: Hello = protocol::read_frame(&mut r).unwrap();
+        let mut out = vec![];
+        while !r.is_empty() {
+            out.push(protocol::read_frame(&mut r).unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn two_requests_go_over_one_channel() {
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+        ]);
+        let conn = GatewayConnection::new("deploy");
+        conn.collect(&t, cordon()).await.unwrap();
+        conn.collect(&t, cordon()).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(requests_sent(&calls[0]).len(), 2);
+        assert!(!calls[0].stdin_closed);
+    }
+
+    #[tokio::test]
+    async fn a_session_the_gateway_ended_is_reopened_before_sending() {
+        let t = MockTransport::with_responses(&[ok()]); // status, then exit
+        t.push_events(vec![ChannelEvent::Stdout(response_bytes(&[ok()]))]);
+        let conn = GatewayConnection::new("deploy");
+        conn.collect(&t, cordon()).await.unwrap();
+        conn.collect(&t, cordon()).await.unwrap();
+        let calls = t.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(requests_sent(&calls[0]).len(), 1);
+        assert_eq!(requests_sent(&calls[1]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_session_lost_mid_request_is_an_error_and_not_resent() {
+        // answers the first request, then ends while the second is in flight
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+            ChannelEvent::Stderr(b"gateway crashed".to_vec()),
+        ]);
+        t.push_events(vec![ChannelEvent::Stdout(response_bytes(&[ok()]))]);
+        let conn = GatewayConnection::new("deploy");
+        conn.collect(&t, cordon()).await.unwrap();
+        let err = conn.collect(&t, cordon()).await.unwrap_err();
+        assert!(matches!(err, GatewayError::Transport(_)), "{err}");
+        assert_eq!(t.calls().len(), 1, "the lost request was resent");
+        // the next request opens a new session
+        conn.collect(&t, cordon()).await.unwrap();
+        assert_eq!(t.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_session() {
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(response_bytes(&[Response::Status {
+                success: false,
+                error: Some("admission denied".into()),
+            }])),
+            ChannelEvent::Stdout(response_bytes(&[ok()])),
+        ]);
+        let conn = GatewayConnection::new("deploy");
+        let err = conn.collect(&t, cordon()).await.unwrap_err();
+        assert!(matches!(err, GatewayError::Failed(ref e) if e == "admission denied"));
+        conn.collect(&t, cordon()).await.unwrap();
+        assert_eq!(t.calls().len(), 1);
     }
 }
