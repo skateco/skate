@@ -96,7 +96,8 @@ async fn a_volume_podman_refuses_to_remove_keeps_the_record() {
 
 #[tokio::test]
 async fn deleting_a_namespace_deletes_its_pvcs() {
-    let deps = deps_with_pvc(&["skate-web_data\n"]).await;
+    // no pods, no secrets, then the PVC's volumes
+    let deps = deps_with_pvc(&["", "", "skate-web_data\n"]).await;
     Deleter { deps: deps.clone() }
         .delete(DeleteArgs::named("namespace", "web", "web").unwrap())
         .await
