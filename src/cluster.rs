@@ -98,8 +98,13 @@ impl<D: ClusterDeps> Cluster<D> {
 
     pub async fn reschedule(&self, args: RescheduleArgs) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
-        self.reschedule_with(&config, args.dry_run, Arc::new(AdminSession::for_cli()))
-            .await
+        self.reschedule_with(
+            &config,
+            args.config.context,
+            args.dry_run,
+            Arc::new(AdminSession::for_cli()),
+        )
+        .await
     }
 
     /// Re-applies every resource in the cluster. Reads state with Secret values included,
@@ -109,10 +114,11 @@ impl<D: ClusterDeps> Cluster<D> {
     async fn reschedule_with(
         &self,
         config: &Config,
+        context: Option<String>,
         dry_run: bool,
         session: Arc<AdminSession>,
     ) -> Result<(), SkateError> {
-        let cluster = config.active_cluster(config.current_context.clone())?;
+        let cluster = config.active_cluster(context)?;
 
         let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
         if let Some(errors) = errors {
@@ -256,12 +262,32 @@ mod tests {
         };
         let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
         cluster
-            .reschedule_with(&config(), true, session)
+            .reschedule_with(&config(), None, true, session)
             .await
             .unwrap();
         let calls = client.calls();
         assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
         assert!(calls[0].1.starts_with("Include"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn reschedule_honours_context() {
+        use crate::test_helpers::cli_cluster::{Nodes, OTHER, config_args};
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let nodes = Nodes::new(vec![MockNodeClient::new("n1")]);
+        let args = config_args(&dir, Some(OTHER));
+        let config = Config::load(Some(args.skateconfig.clone())).unwrap();
+        let cluster = Cluster {
+            deps: nodes.clone(),
+        };
+        let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
+        cluster
+            .reschedule_with(&config, args.context, true, session)
+            .await
+            .unwrap();
+        assert_eq!(nodes.connected(), vec![OTHER]);
+        assert!(nodes.current[0].calls().is_empty());
     }
 
     #[tokio::test]

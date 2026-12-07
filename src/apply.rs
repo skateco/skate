@@ -47,7 +47,8 @@ impl<D: ApplyDeps> Apply<D> {
     pub async fn apply(deps: &D, args: ApplyArgs) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig))?;
         let objects = read_manifests(args.filename)?;
-        Self::apply_supported_resources(deps, &config, objects, args.dry_run).await
+        Self::apply_supported_resources(deps, &config, args.config.context, objects, args.dry_run)
+            .await
     }
 
     pub async fn apply_self(&self, args: ApplyArgs) -> Result<(), SkateError> {
@@ -57,6 +58,7 @@ impl<D: ApplyDeps> Apply<D> {
     pub(crate) async fn apply_supported_resources(
         deps: &D,
         config: &Config,
+        context: Option<String>,
         resources: Vec<SupportedResources>,
         dry_run: bool,
     ) -> Result<(), SkateError> {
@@ -85,7 +87,7 @@ impl<D: ApplyDeps> Apply<D> {
             return Err(anyhow!("some resources were invalid").into());
         }
 
-        let cluster = config.active_cluster(config.current_context.clone())?;
+        let cluster = config.active_cluster(context)?;
         let ssh_manager = deps.get();
         let (conns, errors) = ssh_manager.cluster_connect(cluster).await;
         if let Some(e) = errors {
@@ -254,8 +256,43 @@ mod tests {
     }
 
     async fn apply(resources: Vec<SupportedResources>) -> Result<(), SkateError> {
-        Apply::<TestDeps>::apply_supported_resources(&TestDeps {}, &config(), resources, false)
-            .await
+        Apply::<TestDeps>::apply_supported_resources(
+            &TestDeps {},
+            &config(),
+            None,
+            resources,
+            false,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn apply_honours_context() {
+        use crate::test_helpers::cli_cluster::{Nodes, OTHER, config_args};
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let host = || node_state("n").host_info.unwrap();
+        let mut nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host())]);
+        nodes.other = vec![MockNodeClient::new("o1").with_host_info(host())];
+        let manifest = dir.path().join("pod.yaml");
+        fs::write(
+            &manifest,
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: busybox\n",
+        )
+        .unwrap();
+        Apply::apply(
+            &nodes,
+            ApplyArgs {
+                filename: vec![manifest.to_string_lossy().to_string()],
+                grace_period: -1,
+                config: config_args(&dir, Some(OTHER)),
+                dry_run: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(nodes.connected(), vec![OTHER]);
+        assert!(nodes.current[0].calls().is_empty());
     }
 
     #[tokio::test]
