@@ -1,7 +1,8 @@
 use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
-    ChannelEvent, Collected, ExecChannel, ExecTransport, GatewaySession, SignAnswer,
+    ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayConnection, GatewaySession,
+    SignAnswer,
 };
 use crate::github;
 use crate::skate::{Distribution, Platform};
@@ -181,6 +182,8 @@ pub struct RealSsh {
     pub admin_client: Option<Client>,
     /// Set when connected with the node's deploy configuration.
     pub endpoint: Option<DeployEndpoint>,
+    /// The gateway session reused for this command's applies and deletes.
+    pub gateway: std::sync::Arc<GatewayConnection>,
 }
 
 /// An exec channel split into halves so stdin can be written while channel messages are
@@ -296,14 +299,17 @@ fn non_empty(v: Option<String>) -> Option<String> {
 /// Deploy path: applies a manifest through the gateway.
 pub(crate) async fn gateway_apply(
     transport: &dyn ExecTransport,
-    deployer_id: &str,
+    conn: &GatewayConnection,
     manifest: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let out = GatewaySession::new(transport, deployer_id)
-        .collect(Request::Apply {
-            manifest: manifest.to_string(),
-            prune: false,
-        })
+    let out = conn
+        .collect(
+            transport,
+            Request::Apply {
+                manifest: manifest.to_string(),
+                prune: false,
+            },
+        )
         .await
         .map_err(|e| anyhow!("failed to apply resource: {}", e))?;
     Ok((out.stdout.trim().to_string(), out.stderr.trim().to_string()))
@@ -312,19 +318,22 @@ pub(crate) async fn gateway_apply(
 /// Deploy path: deletes one resource by kind, name and namespace through the gateway.
 pub(crate) async fn gateway_remove(
     transport: &dyn ExecTransport,
-    deployer_id: &str,
+    conn: &GatewayConnection,
     node_name: &str,
     resource_type: ResourceType,
     name: &str,
     namespace: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let out = GatewaySession::new(transport, deployer_id)
-        .collect(Request::Delete {
-            manifest: None,
-            kind: Some(resource_type.to_string().to_lowercase()),
-            name: Some(name.to_string()),
-            namespace: Some(namespace.to_string()),
-        })
+    let out = conn
+        .collect(
+            transport,
+            Request::Delete {
+                manifest: None,
+                kind: Some(resource_type.to_string().to_lowercase()),
+                name: Some(name.to_string()),
+                namespace: Some(namespace.to_string()),
+            },
+        )
         .await
         .map_err(|e| anyhow!("{} - failed to remove resource: {}", node_name, e))?;
     Ok((out.stdout, out.stderr))
@@ -333,16 +342,19 @@ pub(crate) async fn gateway_remove(
 /// Deploy path: deletes the resources in a manifest through the gateway.
 pub(crate) async fn gateway_remove_by_manifest(
     transport: &dyn ExecTransport,
-    deployer_id: &str,
+    conn: &GatewayConnection,
     manifest: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
-    let out = GatewaySession::new(transport, deployer_id)
-        .collect(Request::Delete {
-            manifest: Some(manifest.to_string()),
-            kind: None,
-            name: None,
-            namespace: None,
-        })
+    let out = conn
+        .collect(
+            transport,
+            Request::Delete {
+                manifest: Some(manifest.to_string()),
+                kind: None,
+                name: None,
+                namespace: None,
+            },
+        )
         .await
         .map_err(|e| anyhow!("failed to remove resource: {}", e))?;
     Ok((out.stdout, out.stderr))
@@ -821,6 +833,9 @@ impl NodeClient for RealSsh {
         Ok(RealSsh {
             node_name: node.name.clone(),
             user: node.user.clone().unwrap_or_default(),
+            gateway: std::sync::Arc::new(GatewayConnection::new(
+                &node.user.clone().unwrap_or_default(),
+            )),
             client: ssh_client,
             admin_client: None,
             endpoint: None,
@@ -868,7 +883,7 @@ impl NodeClient for RealSsh {
     }
 
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
-        gateway_apply(self, &self.user, manifest).await
+        gateway_apply(self, &self.gateway, manifest).await
     }
     async fn apply_resource_admin(
         &self,
@@ -886,7 +901,7 @@ impl NodeClient for RealSsh {
     ) -> Result<(String, String), Box<dyn Error>> {
         gateway_remove(
             self,
-            &self.user,
+            &self.gateway,
             &self.node_name,
             resource_type,
             name,
@@ -898,7 +913,7 @@ impl NodeClient for RealSsh {
         &self,
         manifest: &str,
     ) -> Result<(String, String), Box<dyn Error>> {
-        gateway_remove_by_manifest(self, &self.user, manifest).await
+        gateway_remove_by_manifest(self, &self.gateway, manifest).await
     }
     async fn remove_resource_by_manifest_admin(
         &self,
@@ -1278,13 +1293,13 @@ mod tests {
         }
     }
 
-    /// Asserts the transport ran exactly one gateway session as `deploy` and returns
-    /// its request.
+    /// Asserts the transport ran exactly one gateway session as `deploy` with one
+    /// request, and returns it.
     fn sent_request(t: &MockTransport) -> Request {
         let calls = t.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].command, "skatelet gateway-client --id deploy");
-        assert!(calls[0].stdin_closed);
+        // one-shot sessions close stdin; reused ones (apply, delete) keep it open
         let (hello, request) = calls[0].frames();
         assert_eq!(
             hello,
@@ -1307,7 +1322,9 @@ mod tests {
             },
             ok(),
         ]);
-        let out = gateway_apply(&t, "deploy", MANIFEST).await.unwrap();
+        let out = gateway_apply(&t, &GatewayConnection::new("deploy"), MANIFEST)
+            .await
+            .unwrap();
         assert_eq!(out, ("applied".into(), "warn".into()));
         assert_eq!(
             sent_request(&t),
@@ -1400,7 +1417,9 @@ mod tests {
     #[tokio::test]
     async fn apply_failed_status_is_an_error() {
         let t = MockTransport::with_responses(&[failed("admission denied")]);
-        let err = gateway_apply(&t, "deploy", MANIFEST).await.unwrap_err();
+        let err = gateway_apply(&t, &GatewayConnection::new("deploy"), MANIFEST)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains("failed to apply resource: admission denied")
@@ -1410,9 +1429,16 @@ mod tests {
     #[tokio::test]
     async fn remove_by_kind_and_name_sends_delete() {
         let t = MockTransport::with_responses(&[ok()]);
-        gateway_remove(&t, "deploy", "n1", ResourceType::Deployment, "web", "ns")
-            .await
-            .unwrap();
+        gateway_remove(
+            &t,
+            &GatewayConnection::new("deploy"),
+            "n1",
+            ResourceType::Deployment,
+            "web",
+            "ns",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             sent_request(&t),
             Request::Delete {
@@ -1427,9 +1453,16 @@ mod tests {
     #[tokio::test]
     async fn remove_failed_status_is_an_error() {
         let t = MockTransport::with_responses(&[failed("no such resource")]);
-        let err = gateway_remove(&t, "deploy", "n1", ResourceType::Pod, "p", "ns")
-            .await
-            .unwrap_err();
+        let err = gateway_remove(
+            &t,
+            &GatewayConnection::new("deploy"),
+            "n1",
+            ResourceType::Pod,
+            "p",
+            "ns",
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains("n1 - failed to remove resource: no such resource")
@@ -1439,7 +1472,7 @@ mod tests {
     #[tokio::test]
     async fn remove_by_manifest_sends_delete_with_manifest() {
         let t = MockTransport::with_responses(&[ok()]);
-        gateway_remove_by_manifest(&t, "deploy", MANIFEST)
+        gateway_remove_by_manifest(&t, &GatewayConnection::new("deploy"), MANIFEST)
             .await
             .unwrap();
         assert_eq!(
@@ -1456,7 +1489,7 @@ mod tests {
     #[tokio::test]
     async fn remove_by_manifest_failed_status_is_an_error() {
         let t = MockTransport::with_responses(&[failed("reserved")]);
-        let err = gateway_remove_by_manifest(&t, "deploy", MANIFEST)
+        let err = gateway_remove_by_manifest(&t, &GatewayConnection::new("deploy"), MANIFEST)
             .await
             .unwrap_err();
         assert!(
@@ -1617,5 +1650,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("host facts"));
+    }
+
+    #[tokio::test]
+    async fn applies_and_deletes_share_one_gateway_session() {
+        let ok = Response::Status {
+            success: true,
+            error: None,
+        };
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(crate::test_helpers::ssh_mocks::response_bytes(
+                &[ok.clone()],
+            )),
+            ChannelEvent::Stdout(crate::test_helpers::ssh_mocks::response_bytes(
+                &[ok.clone()],
+            )),
+            ChannelEvent::Stdout(crate::test_helpers::ssh_mocks::response_bytes(&[ok])),
+        ]);
+        let conn = GatewayConnection::new("deploy");
+        gateway_apply(&t, &conn, MANIFEST).await.unwrap();
+        gateway_apply(&t, &conn, MANIFEST).await.unwrap();
+        gateway_remove_by_manifest(&t, &conn, MANIFEST)
+            .await
+            .unwrap();
+        assert_eq!(t.calls().len(), 1);
     }
 }

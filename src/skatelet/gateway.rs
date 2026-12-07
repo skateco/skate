@@ -703,9 +703,11 @@ async fn dispatch<D: GatewayDeps>(
     }
 }
 
-/// Serves one session: hello, one request, output frames, a status frame. Every
-/// request that gets past the hello produces exactly one audit record. Returns whether
-/// the request succeeded.
+/// Serves one session: a hello, then requests one after another, each answered with
+/// output frames and a status frame and producing exactly one audit record. After a
+/// request the gateway waits for the next; the session ends when the client closes its
+/// input or sends nothing within the read timeout, or after a request that streams or
+/// reads further input. Returns whether every request succeeded.
 pub(crate) async fn serve<D: GatewayDeps, R: Read>(
     deps: &D,
     config: &GatewayConfig,
@@ -718,7 +720,7 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
         success
     };
 
-    let (hello, mut total): (Hello, usize) = match protocol::read_frame_counted(input) {
+    let (hello, _): (Hello, usize) = match protocol::read_frame_counted(input) {
         Ok(v) => v,
         Err(e) => {
             let error = hello_error(&e);
@@ -741,9 +743,59 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
         return finish(false, Some(e));
     }
     let deployer = hello.id;
+    let mut all_ok = true;
+    let mut first = true;
+    loop {
+        let request = match first {
+            // the first request must come: its absence is an error, as before
+            true => protocol::read_frame_counted(input),
+            false => match next_frame_start(input) {
+                None => return all_ok,
+                Some(byte) => protocol::read_frame_counted(&mut (&[byte][..]).chain(&mut *input)),
+            },
+        };
+        first = false;
+        let (ok, ends_session) =
+            serve_request(deps, config, &deployer, request, input, sink, audit).await;
+        all_ok &= ok;
+        if ends_session {
+            return all_ok;
+        }
+    }
+}
+
+/// Waits for the first byte of the next request. `None` when the client closed its
+/// input or sent nothing within the read timeout: the session is over.
+fn next_frame_start<R: Read>(input: &mut R) -> Option<u8> {
+    let mut byte = [0u8; 1];
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => return Some(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Serves one request of a session. Returns whether it succeeded, and whether the
+/// session must end after it (it was unreadable, or it streams or reads more input).
+async fn serve_request<D: GatewayDeps, R: Read>(
+    deps: &D,
+    config: &GatewayConfig,
+    deployer: &str,
+    request: std::io::Result<(serde_json::Value, usize)>,
+    input: &mut R,
+    sink: &FrameSink,
+    audit: &mut dyn FnMut(AuditRecord),
+) -> (bool, bool) {
+    let finish = |success: bool, error: Option<String>| {
+        let _ = sink.send(&Response::Status { success, error });
+        success
+    };
     let mut reject = |operation: String, targets: Vec<String>, error: String| {
         audit(AuditRecord {
-            deployer: deployer.clone(),
+            deployer: deployer.to_string(),
             operation,
             targets,
             outcome: Outcome::Rejected(error.clone()),
@@ -752,18 +804,24 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
     };
 
     // Decode in two steps so a rejected operation can still be named in the audit.
-    let raw: serde_json::Value = match protocol::read_frame_counted(input) {
-        Ok((raw, used)) => {
-            total += used;
-            raw
+    let (raw, total): (serde_json::Value, usize) = match request {
+        Ok(v) => v,
+        // an unreadable frame leaves the stream out of step: end the session
+        Err(e) => {
+            return (
+                reject("unknown".into(), vec![], format!("invalid request: {}", e)),
+                true,
+            );
         }
-        Err(e) => return reject("unknown".into(), vec![], format!("invalid request: {}", e)),
     };
     if total > protocol::MAX_TOTAL {
-        return reject(
-            "unknown".into(),
-            vec![],
-            "request exceeds total size limit".into(),
+        return (
+            reject(
+                "unknown".into(),
+                vec![],
+                "request exceeds total size limit".into(),
+            ),
+            true,
         );
     }
     let attempted = raw
@@ -774,18 +832,31 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
     let req: Request = match serde_json::from_value(raw) {
         Ok(req) => req,
         Err(e) => {
-            return reject(
-                attempted,
-                vec![],
-                format!("invalid or unsupported request: {}", e),
+            return (
+                reject(
+                    attempted,
+                    vec![],
+                    format!("invalid or unsupported request: {}", e),
+                ),
+                false,
             );
         }
     };
     let operation = operation_name(&req);
+    // these stream or read more input after the request, so nothing can follow them on
+    // the session, even when they're rejected (their input would be read as a request)
+    let ends_session = matches!(
+        req,
+        Request::Logs { .. }
+            | Request::VolumeImport { .. }
+            | Request::VolumeSend { .. }
+            | Request::TransferProbe { .. }
+            | Request::ProbeSink {}
+    );
 
     let prepared = match prepare(req) {
         Ok(p) => p,
-        Err((targets, e)) => return reject(operation, targets, e),
+        Err((targets, e)) => return (reject(operation, targets, e), ends_session),
     };
     if let Some(ns) = prepared
         .namespaces
@@ -793,7 +864,7 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
         .find(|ns| RESERVED_NAMESPACES.contains(&ns.as_str()))
     {
         let error = format!("namespace {:?} is reserved for admin operations", ns);
-        return reject(operation, prepared.targets, error);
+        return (reject(operation, prepared.targets, error), ends_session);
     }
 
     let result = match config.capture.start(sink) {
@@ -806,7 +877,7 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
     };
 
     audit(AuditRecord {
-        deployer: deployer.clone(),
+        deployer: deployer.to_string(),
         operation,
         targets: prepared.targets,
         outcome: match &result {
@@ -814,10 +885,11 @@ pub(crate) async fn serve<D: GatewayDeps, R: Read>(
             Err(e) => Outcome::Failed(e.clone()),
         },
     });
-    match result {
+    let ok = match result {
         Ok(()) => finish(true, None),
         Err(e) => finish(false, Some(e)),
-    }
+    };
+    (ok, ends_session)
 }
 
 /// `skatelet gateway` on stdin/stdout. Takes private handles on fds 0 and 1 for the
