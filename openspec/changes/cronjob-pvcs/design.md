@@ -19,12 +19,12 @@
 
 **Goals:**
 - A CronJob run gets the same volume name, UID range and home node as a pod mounting the claim.
-- Reuse the pod code paths instead of a second copy for CronJobs.
+- Reuse the pod code paths instead of a second copy for CronJobs, including volume moves.
 
 **Non-Goals:**
 - DaemonSet PVCs, whether one per node or otherwise.
-- Moving a CronJob's volumes to another node.
 - Adopting the old bare volumes.
+- Replaying a run that a move stopped.
 
 ## Decisions
 
@@ -36,14 +36,34 @@
 - `mounted_claims` returns a CronJob's template claims. That covers implicit PVCs, the UID-base sharing between the claims a pod mounts (`claim_siblings`), and planning PVCs before the CronJob.
 - **Alternative:** resolve the claims on the node at each run. This was rejected because the node doesn't plan PVCs or UID bases, and the CLI already does it for pods.
 
-### D2. Placement follows `pvc_home`, never `pvc_placement`
+### D2. Placement goes through `pvc_placement`
 
-- A CronJob is placed with `pvc_home` on its template pod (built as `cronjob_pod` builds it, so the claim labels are present).
-- **When a home exists:** `plan_cronjob` sets the create operation's node to it. It keeps the existing CronJob unchanged only if the CronJob already runs there and its hash is unchanged.
-- **When no PVC has a home:** placement is as today, and after the create `record_home_node` runs with the template pod, as it does for pods.
-- **When `pvc_home` fails** (cordoned, unhealthy, unreachable or missing node, or claims on different nodes): the CronJob's operations carry that error, like a pod's. No delete is planned, so an existing CronJob is left in place.
-- **Why not `pvc_placement`:** a move copies volumes while a pod is stopped. A CronJob has no running pod to stop, and its runs are short, so a move rarely pays off. Moves can be added later.
-- **Movable PVCs:** in `pvc_placement`, a CronJob in the namespace that mounts any of the claims counts as sharing, alongside pods that mount them. The pod then stays on the home node, so the CronJob is never stranded on the old node.
+`plan_cronjob` calls `pvc_placement` on its template pod (built as `cronjob_pod` builds it, so the claim labels are present) and maps the result as `plan_pod` does:
+
+- **`Free`:** placement is as today, and after the create `record_home_node` runs with the template pod, as it does for pods.
+- **`Home(n)`:** the create operation's node is `n`. The existing CronJob stays unchanged only if it already runs on `n` and its hash is unchanged. An existing CronJob on another node is deleted first.
+- **`Move(mv, target)`:** see D6.
+- **Error** (cordoned, unhealthy, unreachable or missing home, or claims on different nodes): the CronJob gets one `Info` operation carrying the error, like a pod. No delete is planned, so an existing CronJob is left in place.
+
+The create path in `schedule` stops choosing a node from scratch for a CronJob without one. It uses `pvc_home` on the template pod first, as it already does for pods, because an earlier operation of the same apply may have set a home.
+
+### D6. Moving a CronJob
+
+A move reuses `VolumeMove` and `run_move` unchanged in shape. `op.resource` is the CronJob, and `start_on` already applies any resource. Three changes are needed:
+
+- **`stop` becomes `Vec<SupportedResources>`** instead of `Option<Pod>`.
+  - For a pod, it holds the running pod on the source, as now.
+  - For a CronJob on the source, it holds the run pod `crn-<name>.<ns>` when the state shows one running, then the CronJob itself.
+  - Removing the CronJob stops and disables its timer and service, so no new run starts during the copy. Removing the run pod first means nothing writes to the volume while it's copied.
+  - **Why not wait for the run to finish:** runs have no upper bound, and a stopped run is what a pod move does to a pod too.
+- **Failure handling:** `run_move` already restarts `op.resource` on the source when the check or copy fails. For a CronJob that recreates its units there. A stopped run isn't replayed, and the next timer tick runs it.
+- **`switch_home`:** it calls `record_home_node` for a CronJob's template pod as well as for a pod. Its messages say "CronJob" or "pod" from the resource kind.
+
+The `shared` check in `pvc_placement` counts two kinds of user:
+- pods mounting the claims, other than the one being placed and other than the CronJob's own run pod
+- CronJobs in the namespace whose template labels name any of the claims, other than the one being placed
+
+This keeps a pod from moving a PVC out from under a CronJob, and the other way round.
 
 ### D3. Cron runs use the pinned play path
 
@@ -70,6 +90,8 @@
 - **Old data:** existing CronJobs move to a new, empty volume on their next apply → listed as **BREAKING** in the proposal. UPGRADING.md's restore steps apply, with the CronJob's node as the home node.
 - **Implicit PVC on another node:** the CronJob's first placement may pick a different node from the one holding its old bare volume → the restore steps already import on the PVC's home node, which `skate describe pvc` shows.
 - **Overlapping runs:** concurrent runs of one CronJob share a UID block → this is the same as Deployment replicas sharing a PVC's base, and is intended.
+- **Killed runs:** a move kills an active run partway through → the plan shows the move before it happens (`--dry-run`), and the next scheduled run starts on the target.
+- **Stale run state:** a run that starts between the refresh and the move isn't in the state, so it isn't stopped explicitly → removing the CronJob stops its service, which ends the `kube play -w` run. Task 3.2's test checks that the run pod is gone before the copy.
 
 ## Migration Plan
 

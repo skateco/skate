@@ -15,7 +15,7 @@ A `claimName` in a CronJob's pod template SHALL be handled like a pod's claim. I
 - **THEN** the later run can read and append to that file
 
 ### Requirement: CronJobs run on their PVC's home node
-A CronJob that mounts PVCs SHALL be placed on their home node. If none has a home node, it SHALL be placed normally, and its node SHALL become their home. A CronJob that can't be placed on the home node SHALL fail as a pod does. CronJobs SHALL never move volumes, and a PVC a CronJob mounts SHALL NOT be moved when another pod using it is placed.
+A CronJob that mounts PVCs SHALL be placed by the same rules as a pod that mounts them. If none has a home node, it SHALL be placed normally, and its node SHALL become their home. Otherwise it SHALL go to the home node, or move as volume-moves allows for `skate-movable` PVCs, and SHALL fail as a pod does when neither is possible.
 
 #### Scenario: Edited CronJob stays on the home node
 - **GIVEN** a CronJob using PVC `web/data` with home node `slop`

@@ -10,7 +10,8 @@ A `claimName` in a CronJob skips PVC handling. Each run mounts a plain podman vo
   - gets an implicit PVC when it has none
   - is played from volume `skate-<namespace>_<claim>` with the PVC's pinned UID base, like a pod's claim
   - shares the UID-base rules with the pods and PVCs applied with it
-- **CronJobs run on the PVC's home node.** The first apply places the CronJob normally and makes its node the home of PVCs that have none. Later applies keep it on the home node and fail, as for pods, when that node can't take it. CronJobs never trigger a volume move. A `skate-movable` PVC that a CronJob mounts doesn't move when another pod using it is placed.
+- **CronJobs run on the PVC's home node.** The first apply places the CronJob normally and makes its node the home of PVCs that have none. Later applies keep it on the home node. A `skate-local` CronJob fails, as a pod does, when its home node can't take it.
+- **CronJobs move with `skate-movable` volumes.** A CronJob is placed by the same volume-aware scoring and `moveMargin` as a pod. When it moves, the CronJob and any active run are stopped on the source, the volumes are copied, and the CronJob is created on the target. As with pods, nothing moves while another pod or CronJob mounts the same PVCs.
 - **A PVC a CronJob mounts can't be deleted.** `skate delete pvc` and the web UI refuse while a CronJob mounts the PVC, naming the CronJob.
 - **DaemonSet claims stay bare, with a warning.** `skate apply` prints a warning for each claim a DaemonSet mounts. The warning says it's a plain podman volume on each node, not a PVC. Nothing else changes for DaemonSets.
 - **BREAKING:** after upgrading, a CronJob's next apply moves it to a new, empty `skate-<namespace>_<claim>` volume. The old bare volume stays on its node untouched, and UPGRADING.md's restore steps cover it.
@@ -24,10 +25,12 @@ None.
 ### Modified Capabilities
 
 - `persistent-volumes`: CronJob claims become PVCs, and DaemonSet claims get an apply warning. Deleting a PVC is also refused while a CronJob mounts it. This capability's spec is still in the unarchived change `add-local-storage-class`, so archive that change before this one.
+- `volume-moves`: CronJobs are placed and moved like pods. A CronJob mounting a PVC also blocks moves of it, as another pod does. This capability's spec is still in the unarchived change `add-movable-storage-class`, so archive that change before this one.
 
 ## Impact
 
-- `src/scheduler.rs`: CronJob planning binds claims, adds implicit PVCs and uses home-node placement. Moves of PVCs a CronJob mounts are blocked, and the DaemonSet warning is added here.
+- `src/scheduler.rs`: CronJob planning binds claims, adds implicit PVCs and uses `pvc_placement`, including moves. A CronJob mounting a PVC counts as sharing it. The DaemonSet warning is added here.
+- `src/volume_move.rs`: a move stops, restarts and starts a CronJob as well as a pod.
 - `src/controllers/cronjob.rs` and `src/util.rs`: a cron run creates the PVC volumes and plays with the pinned UID range, sharing the code that `kube play` of a pod uses.
 - `src/api/actions.rs` and `src/refresh.rs`: the PVC delete check also looks at CronJobs, and the refresh for removing a PVC fetches CronJobs.
 - README.md and UPGRADING.md.
