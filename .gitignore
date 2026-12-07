@@ -17,3 +17,4 @@ skatelet.db
 # skate ui: npm dependencies, copied into src/ui/static/ by build.rs
 /node_modules
 /src/ui/static/
+/loadtest-results
