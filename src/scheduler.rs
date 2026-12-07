@@ -2717,7 +2717,10 @@ impl DefaultScheduler {
             match Self::remove_existing(conns, admin, op.clone()).await {
                 Ok((_, stderr)) => {
                     if !stderr.is_empty() {
-                        eprintln!("{}", stderr.trim())
+                        stderr
+                            .trim()
+                            .split("\n")
+                            .for_each(|line| eprintln!("{} - ERROR: {}", node_name, line));
                     }
                     if !op.silent {
                         println!(
