@@ -129,12 +129,7 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
             ctrl.apply(cron, &policy()?).await?;
         }
         SupportedResources::Service(service) => {
-            let ctrl = ServiceController::new(
-                deps.get_db(),
-                execer(&deps),
-                VAR_PATH,
-                "/etc/systemd/system",
-            );
+            let ctrl = ServiceController::new(deps.get_db(), execer(&deps), VAR_PATH);
             ctrl.apply(service).await?;
         }
         SupportedResources::ClusterIssuer(issuer) => {

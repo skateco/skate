@@ -151,6 +151,18 @@
       "start": true
     },
     {
+      "name": "skate-ipvsmon.service",
+      "content": "[Unit]\nDescription=Sync keepalived config for all skate services\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\nRestart=no\nExecStart=/usr/local/bin/skatelet ipvs sync-all\nUser=root\nGroup=root\nType=oneshot\n",
+      "enable": false,
+      "start": false
+    },
+    {
+      "name": "skate-ipvsmon.timer",
+      "content": "[Unit]\nDescription=Skate IPVS sync for all services\n\n[Timer]\nOnCalendar=*-*-* *:*:0/2\nUnit=skate-ipvsmon.service\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n",
+      "enable": true,
+      "start": true
+    },
+    {
       "name": "skate-gateway@.service",
       "content": "[Unit]\nDescription=Skate deploy gateway connection\n\n[Service]\nExecStart=/usr/local/bin/skatelet gateway\nStandardInput=socket\nStandardOutput=socket\nStandardError=journal\nUser=root\nGroup=root\n# Deliberately NOT sandboxed (no ProtectSystem, PrivateTmp, ProtectHome,\n# NoNewPrivileges, RestrictSUIDSGID, ...). The gateway starts containers via\n# `podman kube play`, and conmon and the containers inherit this unit's mount\n# namespace and no_new_privs: they would see a read-only host, a private /tmp,\n# and lose setuid. Isolation comes from the socket permissions\n# (root:skate-deploy 0660), the SO_PEERCRED check, the gateway's operation\n# allowlist and default-deny admission. See design D3.\n",
       "enable": false,

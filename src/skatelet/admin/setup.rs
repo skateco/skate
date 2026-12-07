@@ -10,6 +10,7 @@ use crate::node_spec::{
 };
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::peer::{Peer, delete_peers, list_peers, upsert_peer};
+use crate::skatelet::database::resource::{ResourceType, get_resource, upsert_resource};
 use crate::storage::pinned_region_entry;
 use anyhow::{Context, anyhow};
 use regex::Regex;
@@ -74,6 +75,7 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     dns(h, spec)?;
     policy(h, spec)?;
     deploy(h, spec)?;
+    legacy_ipvsmon(h, opts).await?;
     units(h, spec)?;
     restarts(h)?;
     Ok(())
@@ -623,6 +625,112 @@ fn deploy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         0o640,
         ("root", group),
     )?;
+    Ok(())
+}
+
+/// A per-service ipvsmon unit from before the shared sync: the service and the VIP its
+/// `ExecStart=... ipvs sync <svc> <ip>` gave it, if that could be read.
+struct LegacyIpvsmon {
+    service: String,
+    ip: Option<String>,
+}
+
+fn legacy_ipvsmon_units(h: &Host) -> Vec<LegacyIpvsmon> {
+    let Ok(entries) = std::fs::read_dir(h.path("/etc/systemd/system")) else {
+        return vec![];
+    };
+    let mut units: Vec<_> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().to_string();
+            let service = file
+                .strip_prefix("skate-ipvsmon-")?
+                .strip_suffix(".service")?
+                .to_string();
+            let content = std::fs::read_to_string(e.path()).unwrap_or_default();
+            let ip = content
+                .lines()
+                .find_map(|l| l.strip_prefix("ExecStart="))
+                .and_then(|cmd| match cmd.split_whitespace().collect::<Vec<_>>()[..] {
+                    [_, "ipvs", "sync", svc, ip] if svc == service => Some(ip.to_string()),
+                    _ => None,
+                })
+                .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok());
+            Some(LegacyIpvsmon { service, ip })
+        })
+        .collect();
+    units.sort_by(|a, b| a.service.cmp(&b.service));
+    units
+}
+
+/// Moves services from their own `skate-ipvsmon-<svc>` units to the shared sync: their
+/// VIP goes into the stored service's `spec.clusterIP` (unless it has one), then the
+/// units are stopped and removed.
+async fn legacy_ipvsmon(h: &mut Host<'_>, opts: &SetupOptions) -> anyhow::Result<()> {
+    let legacy = legacy_ipvsmon_units(h);
+    if legacy.is_empty() {
+        return Ok(());
+    }
+    let db = match h.dry_run() {
+        true => None,
+        false => Some(open_db(&opts.db_path).await?),
+    };
+    for unit in &legacy {
+        let svc = &unit.service;
+        match (&unit.ip, &db) {
+            (Some(ip), Some(db)) => keep_vip(db, svc, ip).await?,
+            (None, _) => h.record(
+                "ipvsmon",
+                Outcome::Warning,
+                format!(
+                    "no ip in skate-ipvsmon-{svc}.service; {svc} gets a new one on its next apply"
+                ),
+            ),
+            _ => {}
+        }
+        let detail = match &unit.ip {
+            Some(ip) => format!("move {svc} ({ip}) to the shared sync"),
+            None => format!("remove skate-ipvsmon-{svc}"),
+        };
+        h.change("ipvsmon", detail, |h| {
+            for u in [
+                format!("skate-ipvsmon-{svc}.timer"),
+                format!("skate-ipvsmon-{svc}.service"),
+            ] {
+                // the unit may already be stopped, disabled or gone
+                let _ = h.run("systemctl", &["disable", "--now", &u]);
+                let path = h.path(&format!("/etc/systemd/system/{u}"));
+                if path.exists() {
+                    std::fs::remove_file(&path)
+                        .with_context(|| format!("failed to remove {}", path.display()))?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(db) = db {
+        db.close().await;
+    }
+    h.change("ipvsmon", "systemctl daemon-reload", |h| {
+        h.run("systemctl", &["daemon-reload"])
+    })
+}
+
+/// Sets a stored service's `spec.clusterIP` to `ip` unless it already has one.
+async fn keep_vip(db: &SqlitePool, svc: &str, ip: &str) -> anyhow::Result<()> {
+    let Ok(name) = crate::validation::parse_fqn("service", svc) else {
+        return Ok(());
+    };
+    let Some(mut record) =
+        get_resource(db, &ResourceType::Service, &name.name, &name.namespace).await?
+    else {
+        return Ok(());
+    };
+    if record.manifest["spec"]["clusterIP"].as_str().is_some() {
+        return Ok(());
+    }
+    record.manifest["spec"]["clusterIP"] = ip.into();
+    upsert_resource(db, &record).await?;
     Ok(())
 }
 

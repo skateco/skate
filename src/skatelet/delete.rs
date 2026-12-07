@@ -382,12 +382,7 @@ impl<D: DeleteDeps> Deleter<D> {
                     .await?;
             }
             SupportedResources::Service(service) => {
-                let ctrl = ServiceController::new(
-                    self.deps.get_db(),
-                    self.execer(),
-                    VAR_PATH,
-                    "/etc/systemd/system",
-                );
+                let ctrl = ServiceController::new(self.deps.get_db(), self.execer(), VAR_PATH);
                 ctrl.delete(service).await?;
             }
             SupportedResources::ClusterIssuer(issuer) => {
