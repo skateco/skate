@@ -2453,6 +2453,9 @@ pub(crate) struct PlannedOp {
     pub key: (String, String, String),
     /// Position in the plan.
     pub seq: usize,
+    /// Set on the operations of a Recreate Deployment, to the Deployment's key: a create
+    /// in the group waits for every earlier delete in it, on any node (design D7).
+    pub group: Option<(String, String, String)>,
     /// PVC records a pod create makes its node the home of, written to every node once
     /// the create succeeds (`record_home_node`).
     pub home_records: Vec<SupportedResources>,
@@ -2465,6 +2468,7 @@ struct ObjectStep {
     key: (String, String, String),
     node: String,
     delete: bool,
+    group: Option<(String, String, String)>,
 }
 
 impl ObjectStep {
@@ -2478,15 +2482,21 @@ impl ObjectStep {
                 .map(|n| n.node_name.clone())
                 .unwrap_or_default(),
             delete: p.op.operation == OpType::Delete,
+            group: p.group.clone(),
         }
     }
 
     /// Whether `later` must wait for this step: both touch the same object on the same
     /// node, or one removes the object and the other applies it (a delete on one node then
     /// a create on another). Applying one object (a Secret, Service, ...) to several nodes
-    /// runs at once.
+    /// runs at once. In a group (a Recreate Deployment), a create also waits for every
+    /// delete, so every old pod is gone before a new one starts.
     fn conflicts(&self, later: &ObjectStep) -> bool {
-        self.key == later.key && (self.node == later.node || self.delete != later.delete)
+        let same_object =
+            self.key == later.key && (self.node == later.node || self.delete != later.delete);
+        let group_order =
+            self.group.is_some() && self.group == later.group && self.delete && !later.delete;
+        same_object || group_order
     }
 }
 
@@ -2508,6 +2518,7 @@ impl DefaultScheduler {
         for object in apply_order(objects) {
             // a failed object's ops are dropped, so what it planned into `state` is too
             let before = state.clone();
+            let group = Self::recreate_group(&object);
             match self
                 .schedule_one(conns, state, object.clone(), &siblings, true)
                 .await
@@ -2519,6 +2530,7 @@ impl DefaultScheduler {
                             stage: op.resource.apply_rank(),
                             key: (op.resource.to_string(), name.namespace, name.name),
                             seq: planned.len(),
+                            group: group.clone(),
                             home_records: std::mem::take(&mut op.home_records),
                             op,
                         });
@@ -2539,6 +2551,24 @@ impl DefaultScheduler {
             }
         }
         (planned, failed)
+    }
+
+    /// The ordering group of a Recreate Deployment's operations: the Deployment's key.
+    fn recreate_group(object: &SupportedResources) -> Option<(String, String, String)> {
+        let SupportedResources::Deployment(d) = object else {
+            return None;
+        };
+        let strategy = d.spec.as_ref().and_then(|s| s.strategy.as_ref());
+        match strategy
+            .and_then(|s| s.type_.as_deref())
+            .unwrap_or_default()
+        {
+            "" | "Recreate" => {
+                let name = object.name();
+                Some((object.to_string(), name.namespace, name.name))
+            }
+            _ => None,
+        }
     }
 
     /// Runs a plan from `plan_all` (design D2, D3, D7): stage by stage, each finishing on
@@ -4041,6 +4071,7 @@ volumes:
             stage: pod.apply_rank(),
             key: (pod.to_string(), name.namespace.clone(), name.name.clone()),
             seq,
+            group: None,
             home_records: vec![],
         };
         let plan = vec![
@@ -4066,6 +4097,76 @@ volumes:
         assert_eq!(delete.op, "remove_resource_by_manifest");
         assert_eq!(create.op, "apply_resource");
         assert!(delete.end <= create.start);
+    }
+
+    /// Replaces a 2-replica Deployment with `strategy`, its old pods on node-1 (whose
+    /// calls take 50ms) and node-2 (150ms), and returns the timed pod deletes and creates.
+    async fn replace_two_replicas(
+        strategy: &str,
+    ) -> (
+        Vec<test_helpers::ssh_mocks::TimedCall>,
+        Vec<test_helpers::ssh_mocks::TimedCall>,
+    ) {
+        use crate::test_helpers::ssh_mocks::{CallTimes, MockNodeClient};
+        let times = CallTimes::default();
+        let ns_name = NamespacedName::new("foo", "foo-namespace");
+        let (pods, deployment) = create_deployment_fixtures(&ns_name, 2, 2, strategy);
+        let (_, mut state, _, _) = overlapping_nodes(None);
+        state.nodes[0] = state.nodes[0].clone().with_pod(&pods[0]);
+        state.nodes[1] = state.nodes[1].clone().with_pod(&pods[1]);
+        let conns = NodeClients {
+            clients: [("node-1", 50), ("node-2", 150), ("node-3", 50)]
+                .into_iter()
+                .map(|(n, ms)| {
+                    Box::new(
+                        MockNodeClient::new(n)
+                            .with_call_times(std::time::Duration::from_millis(ms), times.clone()),
+                    ) as Box<dyn NodeClient>
+                })
+                .collect(),
+        };
+
+        let result = dry_run_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                vec![SupportedResources::Deployment(deployment)],
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let calls = times.calls();
+        let deletes: Vec<_> = calls
+            .iter()
+            .filter(|c| c.op == "remove_resource_by_manifest")
+            .cloned()
+            .collect();
+        let creates: Vec<_> = calls
+            .iter()
+            .filter(|c| c.op == "apply_resource" && c.manifest.contains("kind: Pod"))
+            .cloned()
+            .collect();
+        assert_eq!(deletes.len(), 2, "{:?}", calls);
+        assert_eq!(creates.len(), 2, "{:?}", calls);
+        (deletes, creates)
+    }
+
+    #[tokio::test]
+    async fn recreate_removes_every_old_pod_before_starting_new_ones() {
+        let (deletes, creates) = replace_two_replicas("Recreate").await;
+        let last_delete = deletes.iter().map(|c| c.end).max().unwrap();
+        let first_create = creates.iter().map(|c| c.start).min().unwrap();
+        assert!(last_delete <= first_create);
+    }
+
+    #[tokio::test]
+    async fn rolling_update_starts_a_replica_once_its_old_pod_is_gone() {
+        let (deletes, creates) = replace_two_replicas("RollingUpdate").await;
+        let last_delete = deletes.iter().map(|c| c.end).max().unwrap();
+        let first_create = creates.iter().map(|c| c.start).min().unwrap();
+        assert!(first_create < last_delete);
     }
 
     #[tokio::test]
