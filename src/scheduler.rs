@@ -2555,7 +2555,7 @@ impl DefaultScheduler {
     /// but printing nothing, and leaves `state` as it will be if every operation
     /// succeeds. Returns the planned operations in order, and the objects that couldn't
     /// be planned as failed `Info` operations, already reported; none of a failed
-    /// object's operations is planned.
+    /// object's operations is planned, and `state` is as if it had never been planned.
     #[allow(dead_code)]
     pub(crate) async fn plan_all(
         &self,
@@ -2567,6 +2567,8 @@ impl DefaultScheduler {
         let mut planned = vec![];
         let mut failed = vec![];
         for object in apply_order(objects) {
+            // a failed object's ops are dropped, so what it planned into `state` is too
+            let before = state.clone();
             match self
                 .schedule_one(conns, state, object.clone(), &siblings, true, true)
                 .await
@@ -2583,6 +2585,7 @@ impl DefaultScheduler {
                     }
                 }
                 Err(err) => {
+                    *state = before;
                     println!(
                         "{} failed to schedule {} {} : {}",
                         CROSS_EMOJI,
@@ -3840,6 +3843,52 @@ volumes:
         for c in &clients {
             assert!(c.calls().is_empty(), "{} was called", c.name);
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_object_leaves_no_trace_in_the_planned_state() {
+        let conns = NodeClients { clients: vec![] };
+        let nodes = ["node-1", "node-2", "node-3"];
+        let mut state = pvc_state(&nodes);
+        // "huge" records the implicit PVC "data" in state, then finds no node
+        let objects = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: huge, namespace: apps}\nspec:\n  containers:\n  - name: c\n    image: busybox\n    resources: {requests: {cpu: \"1000\"}}\n  volumes:\n  - {name: data, persistentVolumeClaim: {claimName: data}}\n---\napiVersion: v1\nkind: Pod\nmetadata: {name: small, namespace: apps}\nspec:\n  containers:\n  - {name: c, image: busybox}\n  volumes:\n  - {name: data, persistentVolumeClaim: {claimName: data}}\n",
+        );
+        let alone = {
+            let mut state = pvc_state(&nodes);
+            let (ops, _) = dry_run_scheduler()
+                .plan_all(&conns, &mut state, objects[1..].to_vec())
+                .await;
+            ops
+        };
+
+        let (ops, failed) = dry_run_scheduler()
+            .plan_all(&conns, &mut state, objects)
+            .await;
+
+        assert_eq!(failed.len(), 1, "{:?}", failed);
+        let summary = |ops: &[PlannedOp]| {
+            ops.iter()
+                .map(|p| {
+                    (
+                        p.key.clone(),
+                        p.op.operation.clone(),
+                        // ties between equal nodes are broken at random: pods only
+                        // need a node
+                        match p.op.resource {
+                            SupportedResources::Pod(_) => p.op.node.as_ref().map(|_| "any".into()),
+                            _ => p.op.node.as_ref().map(|n| n.node_name.clone()),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&ops), summary(&alone));
+        assert!(
+            ops.iter()
+                .any(|p| matches!(p.op.resource, SupportedResources::PersistentVolumeClaim(_))),
+            "the PVC is still planned for the pod that fits"
+        );
     }
 
     #[test]
