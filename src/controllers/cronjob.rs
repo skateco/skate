@@ -1,5 +1,6 @@
 use crate::admission::{Policy, admit_pod, admit_resource, cronjob_pod};
 use crate::controllers::configmap::{ConfigMapFiles, resolve_configmaps};
+use crate::controllers::pod::PodController;
 use crate::cron::cron_to_systemd;
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
@@ -165,8 +166,16 @@ impl CronjobController {
         Ok(())
     }
 
+    /// Stops and removes the cronjob's timer, then removes every pod it ran (scheduled or
+    /// manual runs, found by their `skate.io/cronjob` and `skate.io/namespace` labels,
+    /// whatever the pod is called), then forgets the cronjob.
     // TODO - warn about failures
-    pub async fn delete(&self, cron: &CronJob) -> Result<(), Box<dyn Error>> {
+    pub async fn delete(
+        &self,
+        cron: &CronJob,
+        pod_controller: &PodController,
+        grace_period: Option<usize>,
+    ) -> Result<(), Box<dyn Error>> {
         let ns_name = metadata_name(cron);
         let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
         // systemctl stop skate-cronjob-{}
@@ -197,6 +206,26 @@ impl CronjobController {
         let _ = self.execer.exec("systemctl", &["daemon-reload"], None)?;
         // systemctl reset-failed
         let _ = self.execer.exec("systemctl", &["reset-failed"], None)?;
+
+        let ids = self.execer.exec(
+            "podman",
+            &[
+                "pod",
+                "ls",
+                "--filter",
+                &format!("label={}={}", SkateLabels::Namespace, ns_name.namespace),
+                "--filter",
+                &format!("label={}={}", SkateLabels::Cronjob, ns_name.name),
+                "-q",
+            ],
+            None,
+        )?;
+        let ids = ids
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<&str>>();
+        pod_controller.delete_podman_pods(ids, grace_period)?;
 
         resource::delete_resource(
             &self.db,
@@ -599,6 +628,58 @@ spec:
         assert_eq!(
             call,
             "podman kube play --replace --userns=auto --network skate - -w"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_removes_the_pods_of_every_run_by_label() {
+        let cronjob: CronJob = serde_yaml::from_str(
+            "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: hello, namespace: web, labels: {skate.io/name: hello, skate.io/namespace: web}}\nspec:\n  schedule: \"0 * * * *\"\n  jobTemplate: {spec: {template: {spec: {containers: [{name: hello, image: busybox}]}}}}\n",
+        )
+        .unwrap();
+        let db = test_db().await;
+        resource::upsert_resource(
+            &db,
+            &resource::Resource {
+                name: "hello".to_string(),
+                namespace: "web".to_string(),
+                resource_type: resource::ResourceType::CronJob,
+                manifest: serde_json::to_value(&cronjob).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // systemctl stop, disable, rm unit, rm timer, daemon-reload, reset-failed, then
+        // the pod listing: a scheduled run's pod and a manual run's pod
+        let exec = RecordingExec::with_responses(&["", "", "", "", "", "", "crn1\nmanual1\n"]);
+        let controller = CronjobController::new(db.clone(), Box::new(exec.clone()));
+        controller
+            .delete(&cronjob, &PodController::new(Box::new(exec.clone())), None)
+            .await
+            .unwrap();
+
+        let calls = exec.podman_calls();
+        assert!(
+            calls.contains(
+                &"podman pod ls --filter label=skate.io/namespace=web --filter label=skate.io/cronjob=hello -q"
+                    .to_string()
+            ),
+            "{:?}",
+            calls
+        );
+        for id in ["crn1", "manual1"] {
+            assert!(
+                calls.contains(&format!("podman pod rm --force {id}")),
+                "{:?}",
+                calls
+            );
+        }
+        assert!(
+            get_resource(&db, &resource::ResourceType::CronJob, "hello", "web")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
