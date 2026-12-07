@@ -508,7 +508,7 @@ impl AppState {
                 kind,
                 namespace,
                 name,
-            } => self.detail_page_with(*kind, namespace, name, panel),
+            } => self.detail_page_with(*kind, namespace, name, "", panel),
         };
         match page {
             Ok(page) => (status, Html(page)).into_response(),

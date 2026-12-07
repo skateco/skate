@@ -410,6 +410,18 @@ fn section<S, T: From<S> + Tabled>(
     }
 }
 
+/// `section` with every link keeping the namespace picker's `selected` namespace, so
+/// opening an object doesn't change what the picker shows.
+pub(crate) fn keep_namespace(mut section: Section, selected: &str) -> Section {
+    let query = namespace_query(selected);
+    for cell in section.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+        if let Some(href) = cell.href.as_mut() {
+            href.push_str(&query);
+        }
+    }
+    section
+}
+
 /// Every pod's usage from the latest refresh, by node, namespace and name (openspec
 /// change `pod-usage`, design D5).
 pub(crate) type Usage = std::collections::HashMap<api::PodKey, api::PodUsage>;
@@ -559,10 +571,13 @@ pub(crate) fn listing_section(
         Listing::Pvcs => Kind::Pvc,
         Listing::ConfigMaps => Kind::ConfigMap,
     };
-    Some(Section {
-        list: true,
-        ..kind_section(kind, state, filter, usage)
-    })
+    Some(keep_namespace(
+        Section {
+            list: true,
+            ..kind_section(kind, state, filter, usage)
+        },
+        filter.namespace(),
+    ))
 }
 
 /// One header and value of an object's row.
@@ -604,6 +619,7 @@ pub(crate) fn detail(
     namespace: &str,
     name: &str,
     usage: &Usage,
+    selected: &str,
 ) -> Detail {
     let filter = Filter {
         namespace: Some(namespace.to_string()),
@@ -681,10 +697,13 @@ pub(crate) fn detail(
         Kind::Deployment | Kind::DaemonSet | Kind::CronJob => {
             let pods = api::workload_pods(state, kind.id(), namespace, name);
             let note = usage_total(&pods, usage);
-            Some(Section {
-                note,
-                ..pods_section("Pods", pods, &in_ns, usage)
-            })
+            Some(keep_namespace(
+                Section {
+                    note,
+                    ..pods_section("Pods", pods, &in_ns, usage)
+                },
+                selected,
+            ))
         }
         Kind::Pvc => api::describe_pvc(state, namespace, name).map(|d| Section {
             title: "Mounted by",
@@ -932,7 +951,7 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
     let n = &o.nodes;
     let nodes = Stat {
         title: "Nodes",
-        href: Listing::Nodes.url(""),
+        href: Listing::Nodes.url(namespace),
         total: n.total,
         parts: [
             part("Healthy", n.healthy, None, Some("good")),
@@ -969,6 +988,8 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
         .collect(),
     };
 
+    // the attention items name their own pods' namespaces
+    let selected = namespace;
     let attention = o
         .attention
         .iter()
@@ -982,13 +1003,13 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
             api::Attention::NotConnected { message } => AttentionItem {
                 title: "Some nodes didn't connect".to_string(),
                 detail: message.clone(),
-                href: Some(Listing::Nodes.url("")),
+                href: Some(Listing::Nodes.url(selected)),
                 tone: "warn",
             },
             api::Attention::Node { name, message } => AttentionItem {
                 title: format!("Node {name} is unhealthy"),
                 detail: message.clone(),
-                href: Some(Listing::Nodes.url("")),
+                href: Some(Listing::Nodes.url(selected)),
                 tone: "bad",
             },
             api::Attention::Pod {
@@ -998,7 +1019,11 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
             } => AttentionItem {
                 title: format!("Pod {namespace}/{name}"),
                 detail: status.clone(),
-                href: Some(format!("/view/{}", detail_path(Kind::Pod, namespace, name))),
+                href: Some(format!(
+                    "/view/{}{}",
+                    detail_path(Kind::Pod, namespace, name),
+                    namespace_query(selected)
+                )),
                 tone: match status_tone(status) {
                     "bad" => "bad",
                     _ => "warn",
@@ -1018,6 +1043,11 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
         attention,
         attention_more,
     }
+}
+
+/// Node `name`'s page with the picker's `selected` namespace kept.
+pub(crate) fn node_url(name: &str, selected: &str) -> String {
+    format!("{}{}", node_path(name), namespace_query(selected))
 }
 
 /// The path of node `name`'s page (openspec change `web-ui-node-detail`, design D5).
@@ -1065,7 +1095,7 @@ pub(crate) fn uptime(secs: u64) -> String {
     }
 }
 
-pub(crate) fn node_page(d: &api::NodeDetail, usage: &Usage) -> NodePage {
+pub(crate) fn node_page(d: &api::NodeDetail, usage: &Usage, selected: &str) -> NodePage {
     let n = &d.summary;
     let field = |name: &str, value: String| Field {
         name: name.to_string(),
@@ -1131,7 +1161,10 @@ pub(crate) fn node_page(d: &api::NodeDetail, usage: &Usage) -> NodePage {
         field("PODMAN", or_unknown(d.podman_version.clone())),
         field("OVS", or_unknown(d.ovs_version.clone())),
     ];
-    let mut pods = pods_section("Pods", d.pods.clone(), &Filter::default(), usage);
+    let mut pods = keep_namespace(
+        pods_section("Pods", d.pods.clone(), &Filter::default(), usage),
+        selected,
+    );
     pods.empty = "No pods run on this node.".to_string();
     NodePage {
         name: n.name.clone(),
@@ -1306,7 +1339,11 @@ mod tests {
         );
         assert_eq!(v.coverage, "From 2 of 3 nodes");
         let nodes = &v.stats[0];
-        assert_eq!((nodes.total, nodes.href.as_str()), (3, "/cluster/nodes"));
+        // every link keeps the picker's namespace
+        assert_eq!(
+            (nodes.total, nodes.href.as_str()),
+            (3, "/cluster/nodes?namespace=web")
+        );
         let labels: Vec<&str> = nodes.parts.iter().map(|p| p.label.as_str()).collect();
         assert_eq!(labels, ["Healthy", "Unhealthy"]);
         assert_eq!(v.stats[1].href, "/workloads/pods?namespace=web");
@@ -1317,11 +1354,14 @@ mod tests {
             Some("/workloads/cronjobs?namespace=web")
         );
         assert_eq!(v.attention[0].title, "Node n3 is unhealthy");
-        assert_eq!(v.attention[0].href.as_deref(), Some("/cluster/nodes"));
+        assert_eq!(
+            v.attention[0].href.as_deref(),
+            Some("/cluster/nodes?namespace=web")
+        );
         assert_eq!(v.attention[1].title, "Pod web/api 1");
         assert_eq!(
             v.attention[1].href.as_deref(),
-            Some("/view/pod/web/api%201")
+            Some("/view/pod/web/api%201?namespace=web")
         );
         assert_eq!(v.attention[1].tone, "warn");
         assert_eq!(v.attention_more, "And 4 more.");
