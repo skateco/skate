@@ -73,6 +73,9 @@ pub async fn forget_pod(db: &SqlitePool, pod: &Pod) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// How many pods (and, in a namespace delete, resources) a node removes at once.
+pub const DELETE_CONCURRENCY: usize = 8;
+
 pub struct PodController {
     execer: Box<dyn ShellExec>,
 }
@@ -108,17 +111,28 @@ impl PodController {
         ids: Vec<&str>,
         grace_period: Option<usize>,
     ) -> Result<(), Box<dyn Error>> {
-        let failures: Vec<_> = ids
-            .iter()
-            .filter_map(|id| match self.delete_podman_pod(id, grace_period) {
-                Ok(_) => None,
-                Err(e) => Some(e),
-            })
-            .collect();
+        // Up to DELETE_CONCURRENCY at once: each pod's removal is a dozen podman
+        // commands, mostly waiting, so one at a time is slow for big workloads.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failures = std::sync::Mutex::new(vec![]);
+        std::thread::scope(|scope| {
+            for _ in 0..DELETE_CONCURRENCY.min(ids.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(id) = ids.get(i) else { break };
+                        if let Err(e) = self.delete_podman_pod(id, grace_period) {
+                            failures.lock().unwrap().push(e.to_string());
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
 
         if !failures.is_empty() {
             let mut err = anyhow!("failures when removing pods");
-            err = failures.iter().fold(err, |a, b| a.context(b.to_string()));
+            err = failures.iter().fold(err, |a, b| a.context(b.clone()));
             return Err(err.into());
         }
         Ok(())
@@ -362,5 +376,26 @@ mod tests {
                 .delete_podman_pod("pod-id", None)
                 .is_err()
         );
+    }
+    #[test]
+    fn a_workloads_pods_are_removed_up_to_8_at_once() {
+        use crate::test_helpers::exec::InFlight;
+        let in_flight = InFlight::default();
+        let execer = RecordingExec::default().slow_on(
+            "podman pod rm",
+            std::time::Duration::from_millis(50),
+            in_flight.clone(),
+        );
+        let ids: Vec<String> = (0..20).map(|i| format!("pod-{i}")).collect();
+        PodController::new(Box::new(execer.clone()))
+            .delete_podman_pods(ids.iter().map(String::as_str).collect(), None)
+            .unwrap();
+        assert_eq!(in_flight.max(), 8);
+        let removed = execer
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("podman pod rm"))
+            .count();
+        assert_eq!(removed, 20);
     }
 }

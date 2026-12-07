@@ -1,3 +1,4 @@
+use crate::controllers::pod::DELETE_CONCURRENCY;
 use crate::skatelet::apply::{StdinCommand, parse_resources};
 use crate::supported_resources::SupportedResources;
 use crate::supported_resources::SupportedResources::{ClusterIssuer, CronJob, Ingress, Service};
@@ -7,6 +8,8 @@ use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret};
 use std::collections::BTreeMap;
 use std::io;
 use std::io::Read;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::controllers::clusterissuer::ClusterIssuerController;
 use crate::controllers::configmap::ConfigMapController;
@@ -94,7 +97,7 @@ impl DeleteArgs {
     }
 }
 
-pub trait DeleteDeps: With<dyn ShellExec> + WithDB {}
+pub trait DeleteDeps: With<dyn ShellExec> + WithDB + Sync {}
 
 pub struct Deleter<D: DeleteDeps> {
     pub deps: D,
@@ -417,15 +420,54 @@ impl<D: DeleteDeps> Deleter<D> {
                         r.resource_type == crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim
                     });
 
-                for resource in others {
-                    self.delete_stored_resource(&resource, grace_period).await?;
-                }
+                // each group several at a time, groups in order; a failure doesn't stop
+                // the rest, the command fails at the end naming each one
+                let mut failures = self
+                    .each_concurrently(&others, |r| {
+                        let label = format!("{} {}", r.resource_type, r.name);
+                        (
+                            label,
+                            Box::pin(self.delete_stored_resource(r, grace_period)),
+                        )
+                    })
+                    .await;
                 // pods and secrets the db doesn't track (bare pods applied before pods were
                 // stored, and every secret) are found on the node by namespace
-                self.delete_namespace_pods(name, grace_period).await?;
-                self.delete_namespace_secrets(name)?;
-                for resource in pvcs {
-                    self.delete_stored_resource(&resource, grace_period).await?;
+                let pods = self.namespace_pods(name)?;
+                failures.extend(
+                    self.each_concurrently(&pods, |pod| {
+                        let label = format!("pod {}", pod);
+                        (
+                            label,
+                            Box::pin(self.delete_untracked_pod(pod, name, grace_period)),
+                        )
+                    })
+                    .await,
+                );
+                let secrets = self.namespace_secrets(name)?;
+                failures.extend(
+                    self.each_concurrently(&secrets, |secret| {
+                        let label = format!("secret {}", secret);
+                        (label, Box::pin(self.delete_secret_named(secret)))
+                    })
+                    .await,
+                );
+                failures.extend(
+                    self.each_concurrently(&pvcs, |r| {
+                        let label = format!("{} {}", r.resource_type, r.name);
+                        (
+                            label,
+                            Box::pin(self.delete_stored_resource(r, grace_period)),
+                        )
+                    })
+                    .await,
+                );
+                if !failures.is_empty() {
+                    return Err(SkateError::String(format!(
+                        "failed to delete namespace {}: {}",
+                        name,
+                        failures.join("; ")
+                    )));
                 }
             }
         }
@@ -444,55 +486,110 @@ impl<D: DeleteDeps> Deleter<D> {
         Box::pin(self.manifest_delete(&object, grace_period)).await
     }
 
-    /// Removes every podman pod labelled with namespace `ns`, and its stored record.
-    async fn delete_namespace_pods(
-        &self,
-        ns: &str,
-        grace_period: Option<usize>,
-    ) -> Result<(), SkateError> {
+    /// Runs `delete` for each item, `DELETE_CONCURRENCY` at a time, on worker threads
+    /// driving the current runtime (the deletes block on podman commands). On a
+    /// single-threaded runtime they run one after another. Returns `"<label>: <error>"`
+    /// for each that failed.
+    async fn each_concurrently<'a, T: Sync>(
+        &'a self,
+        items: &'a [T],
+        delete: impl Fn(&'a T) -> (String, DeleteFuture<'a>) + Sync,
+    ) -> Vec<String> {
+        let handle = tokio::runtime::Handle::current();
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            let mut failures = vec![];
+            for item in items {
+                let (label, fut) = delete(item);
+                if let Err(e) = fut.await {
+                    failures.push(format!("{}: {}", label, e));
+                }
+            }
+            return failures;
+        }
+        let next = AtomicUsize::new(0);
+        let failures = Mutex::new(vec![]);
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                for _ in 0..DELETE_CONCURRENCY.min(items.len()) {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(i) else { break };
+                            let (label, fut) = delete(item);
+                            if let Err(e) = handle.block_on(fut) {
+                                failures.lock().unwrap().push(format!("{}: {}", label, e));
+                            }
+                        }
+                    });
+                }
+            })
+        });
+        failures.into_inner().unwrap()
+    }
+
+    /// Names of the podman pods labelled with namespace `ns`.
+    fn namespace_pods(&self, ns: &str) -> Result<Vec<String>, SkateError> {
         let filter = format!("label={}={}", SkateLabels::Namespace, ns);
         let names = self.execer().exec(
             "podman",
             &["pod", "ps", "--filter", &filter, "--format", "{{.Name}}"],
             None,
         )?;
-        let ctrl = PodController::new(self.execer());
-        for pod_name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
-            println!("deleting pod {}", pod_name);
-            let pod = Pod {
-                metadata: ObjectMeta {
-                    name: Some(pod_name.to_string()),
-                    namespace: Some(ns.to_string()),
-                    ..Default::default()
-                },
+        Ok(names
+            .lines()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect())
+    }
+
+    /// Removes a podman pod of namespace `ns` and its stored record.
+    async fn delete_untracked_pod(
+        &self,
+        pod_name: &str,
+        ns: &str,
+        grace_period: Option<usize>,
+    ) -> Result<(), SkateError> {
+        println!("deleting pod {}", pod_name);
+        let pod = Pod {
+            metadata: ObjectMeta {
+                name: Some(pod_name.to_string()),
+                namespace: Some(ns.to_string()),
                 ..Default::default()
-            };
-            ctrl.delete(&pod, grace_period)?;
-            crate::controllers::pod::forget_pod(&self.deps.get_db(), &pod).await?;
-        }
+            },
+            ..Default::default()
+        };
+        PodController::new(self.execer()).delete(&pod, grace_period)?;
+        crate::controllers::pod::forget_pod(&self.deps.get_db(), &pod).await?;
         Ok(())
     }
 
-    /// Removes every podman secret of namespace `ns`, named `<name>.<ns>`.
-    fn delete_namespace_secrets(&self, ns: &str) -> Result<(), SkateError> {
+    /// Names of the podman secrets of namespace `ns`, named `<name>.<ns>`.
+    fn namespace_secrets(&self, ns: &str) -> Result<Vec<String>, SkateError> {
         let names = self.execer().exec(
             "podman",
             &["secret", "ls", "--noheading", "--format", "{{.Name}}"],
             None,
         )?;
         // namespaces have no dots, so the last segment is the secret's namespace
-        for secret in names
+        Ok(names
             .lines()
             .map(str::trim)
             .filter(|n| n.rsplit_once('.').is_some_and(|(_, n_ns)| n_ns == ns))
-        {
-            println!("deleting secret {}", secret);
-            self.execer()
-                .exec("podman", &["secret", "rm", secret], None)?;
-        }
+            .map(String::from)
+            .collect())
+    }
+
+    async fn delete_secret_named(&self, secret: &str) -> Result<(), SkateError> {
+        println!("deleting secret {}", secret);
+        self.execer()
+            .exec("podman", &["secret", "rm", secret], None)?;
         Ok(())
     }
 }
+
+type DeleteFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SkateError>> + 'a>>;
 
 #[cfg(test)]
 mod tests {
@@ -585,5 +682,81 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn store_configmaps(deps: &TestDeps, ns: &str, n: usize) {
+        use crate::skatelet::database::resource::{Resource, upsert_resource};
+        for i in 0..n {
+            let name = format!("c{i}");
+            upsert_resource(
+                &deps.db,
+                &Resource {
+                    name: name.clone(),
+                    namespace: ns.into(),
+                    resource_type: ResourceType::ConfigMap,
+                    manifest: serde_json::json!({
+                        "apiVersion": "v1", "kind": "ConfigMap",
+                        "metadata": {"name": format!("{name}.{ns}"), "namespace": ns,
+                            "labels": {"skate.io/name": name, "skate.io/namespace": ns}},
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn namespace_delete_removes_up_to_8_resources_at_once() {
+        use crate::test_helpers::exec::{InFlight, RecordingExec};
+        let mut deps = TestDeps::new(None).await;
+        // each untracked pod's removal is slow; 20 of them
+        let pods: String = (0..20).map(|i| format!("p{i}.web\n")).collect();
+        let in_flight = InFlight::default();
+        deps.exec = RecordingExec::with_responses(&[&pods]).slow_on(
+            "podman pod rm",
+            std::time::Duration::from_millis(50),
+            in_flight.clone(),
+        );
+        Deleter { deps: deps.clone() }
+            .delete(delete_namespace_args("web"))
+            .await
+            .unwrap();
+        assert_eq!(in_flight.max(), 8);
+        let removed = deps
+            .exec
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("podman pod rm"))
+            .count();
+        assert_eq!(removed, 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn namespace_delete_tries_everything_and_names_each_failure() {
+        use crate::test_helpers::exec::RecordingExec;
+        let mut deps = TestDeps::new(None).await;
+        store_configmaps(&deps, "web", 3).await;
+        // no pods; secrets: two, one of which podman refuses to remove
+        deps.exec = RecordingExec::with_responses(&["", "a.web\nb.web\n"])
+            .fail_on("podman secret rm a.web");
+        let err = Deleter { deps: deps.clone() }
+            .delete(delete_namespace_args("web"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("secret a.web"), "{err}");
+        let calls = deps.exec.calls();
+        assert!(
+            calls.contains(&"podman secret rm b.web".to_string()),
+            "{calls:?}"
+        );
+        // the configmaps were all removed too
+        let left =
+            crate::skatelet::database::resource::list_resources_by_namespace(&deps.db, "web")
+                .await
+                .unwrap();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

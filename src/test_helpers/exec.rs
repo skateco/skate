@@ -10,6 +10,18 @@ pub struct RecordingExec {
     stdins: Arc<Mutex<Vec<Option<String>>>>,
     responses: Arc<Mutex<VecDeque<String>>>,
     failing: Arc<Mutex<Vec<String>>>,
+    /// Commands starting with this take `.1` and are counted in flight.
+    slow: Option<(String, std::time::Duration, InFlight)>,
+}
+
+/// How many slow commands ran at once, across the clones sharing it.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<Mutex<(usize, usize)>>);
+
+impl InFlight {
+    pub fn max(&self) -> usize {
+        self.0.lock().unwrap().1
+    }
 }
 
 impl RecordingExec {
@@ -34,7 +46,20 @@ impl RecordingExec {
                 responses.iter().map(|s| s.to_string()).collect(),
             )),
             failing: Arc::default(),
+            slow: None,
         }
+    }
+
+    /// Makes every `exec` whose command line starts with `prefix` take `delay`, counting
+    /// how many run at once in `in_flight`.
+    pub fn slow_on(
+        mut self,
+        prefix: &str,
+        delay: std::time::Duration,
+        in_flight: InFlight,
+    ) -> Self {
+        self.slow = Some((prefix.to_string(), delay, in_flight));
+        self
     }
 
     /// Makes every `exec` whose command line starts with `prefix` fail.
@@ -61,6 +86,17 @@ impl ShellExec for RecordingExec {
     ) -> Result<String, Box<dyn Error>> {
         self.record(command, args);
         let line = [vec![command], args.to_vec()].concat().join(" ");
+        if let Some((prefix, delay, in_flight)) = &self.slow
+            && line.starts_with(prefix.as_str())
+        {
+            {
+                let mut f = in_flight.0.lock().unwrap();
+                f.0 += 1;
+                f.1 = f.1.max(f.0);
+            }
+            std::thread::sleep(*delay);
+            in_flight.0.lock().unwrap().0 -= 1;
+        }
         if self
             .failing
             .lock()

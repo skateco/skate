@@ -4,7 +4,7 @@ use std::io::Write;
 use std::process;
 use std::process::{Child, Stdio};
 
-pub trait ShellExec {
+pub trait ShellExec: Send + Sync {
     fn exec(
         &self,
         command: &str,
