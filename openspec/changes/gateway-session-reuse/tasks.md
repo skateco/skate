@@ -12,4 +12,4 @@
 
 ## 3. End-to-end
 
-- [ ] 3.1 Upgrade home with CLI + skatelet from the same commit; re-run `hack/loadtest run home`; compare apply-per-deployment and gateway connections per node with the previous run.
+- [x] 3.1 Upgrade home with CLI + skatelet from the same commit; re-run `hack/loadtest run home`; compare apply-per-deployment and gateway connections per node with the previous run.
