@@ -47,6 +47,8 @@ const RSYSLOG_CONF: &str = include_str!("resources/10-skate.conf");
 const KEEPALIVED_CONF: &str = include_str!("resources/keepalived.conf");
 const SKATE_ROUTES_UNIT: &str = include_str!("resources/skate-routes.service");
 const SKATE_GATEWAY_SOCKET: &str = include_str!("resources/skate-gateway.socket");
+const SKATE_IPVSMON_SERVICE: &str = include_str!("resources/skate-ipvsmon.service");
+const SKATE_IPVSMON_TIMER: &str = include_str!("resources/skate-ipvsmon.timer");
 const SKATE_GATEWAY_SERVICE: &str = include_str!("resources/skate-gateway@.service");
 const DEFAULT_POLICY: &str = include_str!("resources/default-policy.yaml");
 
@@ -390,6 +392,20 @@ impl NodeSpec {
                 Unit {
                     name: "skate-gateway.socket".to_string(),
                     content: Some(SKATE_GATEWAY_SOCKET.to_string()),
+                    enable: true,
+                    start: true,
+                },
+                Unit {
+                    // Run by skate-ipvsmon.timer and started by skatelet when services or
+                    // pods change.
+                    name: "skate-ipvsmon.service".to_string(),
+                    content: Some(SKATE_IPVSMON_SERVICE.to_string()),
+                    enable: false,
+                    start: false,
+                },
+                Unit {
+                    name: "skate-ipvsmon.timer".to_string(),
+                    content: Some(SKATE_IPVSMON_TIMER.to_string()),
                     enable: true,
                     start: true,
                 },

@@ -1,16 +1,11 @@
 [Unit]
-Description=Update keepalived config for service {{svc_name}}
+Description=Sync keepalived config for all skate services
 Requires=network-online.target
 After=network-online.target
-Wants=skate-ipvsmon-{{svc_name}}.timer
-StartLimitBurst=20
 
 [Service]
 Restart=no
-ExecStart=/usr/local/bin/skatelet ipvs sync {{svc_name}} {{ip}}
+ExecStart=/usr/local/bin/skatelet ipvs sync-all
 User=root
 Group=root
 Type=oneshot
-
-[Install]
-WantedBy=multi-user.target

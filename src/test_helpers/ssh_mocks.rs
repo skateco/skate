@@ -179,6 +179,21 @@ mod mock_transport {
         volume_send: VolumeSendScript,
         /// Replies `volume_send` got to its sign request.
         pub sign_replies: Arc<Mutex<Vec<protocol::SignReply>>>,
+        /// `apply_resource` takes this long and counts itself in flight, so tests can see
+        /// whether applies to several nodes overlap.
+        apply_overlap: Option<(std::time::Duration, ApplyOverlap)>,
+    }
+
+    /// How many `apply_resource` calls were in flight at once, across the mocks sharing it.
+    #[derive(Clone, Default)]
+    pub struct ApplyOverlap {
+        state: Arc<Mutex<(usize, usize)>>, // (now, max)
+    }
+
+    impl ApplyOverlap {
+        pub fn max_in_flight(&self) -> usize {
+            self.state.lock().unwrap().1
+        }
     }
 
     #[derive(Clone, Default)]
@@ -200,6 +215,16 @@ mod mock_transport {
                 name: name.to_string(),
                 ..Default::default()
             }
+        }
+
+        /// `apply_resource` takes `delay` and is counted in `overlap`.
+        pub fn with_apply_overlap(
+            mut self,
+            delay: std::time::Duration,
+            overlap: ApplyOverlap,
+        ) -> Self {
+            self.apply_overlap = Some((delay, overlap));
+            self
         }
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
@@ -377,6 +402,15 @@ mod mock_transport {
         }
         async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource", manifest);
+            if let Some((delay, overlap)) = &self.apply_overlap {
+                {
+                    let mut st = overlap.state.lock().unwrap();
+                    st.0 += 1;
+                    st.1 = st.1.max(st.0);
+                }
+                tokio::time::sleep(*delay).await;
+                overlap.state.lock().unwrap().0 -= 1;
+            }
             if let Some(needle) = &self.reject_apply
                 && manifest.contains(needle.as_str())
             {

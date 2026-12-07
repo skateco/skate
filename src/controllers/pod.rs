@@ -170,22 +170,25 @@ impl PodController {
             crate::validation::validate_namespaced_name(labels.trim(), namespace.trim())?;
             let deployment = format!("{}.{}", labels.trim(), namespace.trim());
             let ips: Vec<_> = ips.split_whitespace().collect();
-            let unit = format!("skate-ipvsmon-{}.service", deployment);
             // A deployment needn't have a Service of the same name, and then there's no
-            // IPVS set or ipvsmon unit: nothing to clean up, and nothing to warn about.
-            let has_service = || {
-                self.execer
-                    .exec("systemctl", &["cat", "--", &unit], None)
-                    .is_ok()
-            };
+            // keepalived config: nothing to clean up, and nothing to warn about.
+            let conf = format!(
+                "{}/keepalived/{}.conf",
+                crate::skatelet::VAR_PATH,
+                deployment
+            );
+            let has_service = || self.execer.exec("test", &["-f", &conf], None).is_ok();
             if !ips.is_empty() && has_service() {
                 // Best effort, like the DNS cleanup: failing here would leave the pod running.
                 let mut argv = vec!["ipvs", "disable-ip", &deployment];
                 argv.extend(ips);
-                let disabled = self
-                    .execer
-                    .exec("skatelet", &argv, None)
-                    .and_then(|_| self.execer.exec("systemctl", &["start", &unit], None));
+                let disabled = self.execer.exec("skatelet", &argv, None).and_then(|_| {
+                    self.execer.exec(
+                        "systemctl",
+                        &["start", crate::controllers::service::IPVSMON_UNIT],
+                        None,
+                    )
+                });
                 if let Err(e) = disabled {
                     eprintln!("warning: ipvs cleanup for pod {pod_name} failed: {e}");
                 }
@@ -279,7 +282,7 @@ mod tests {
         let calls = execer.calls();
         assert!(calls.contains(&"skatelet dns remove --pod-id pod-id".into()));
         assert!(calls.contains(&"skatelet ipvs disable-ip web.default 10.0.0.4".into()));
-        assert!(calls.contains(&"systemctl start skate-ipvsmon-web.default.service".into()));
+        assert!(calls.contains(&"systemctl start skate-ipvsmon.service".into()));
         assert!(
             !calls
                 .iter()
@@ -287,12 +290,12 @@ mod tests {
         );
     }
 
-    // A deployment needn't have a Service of the same name, and then there is no ipvsmon
-    // unit: the IPVS cleanup is skipped and the pod is still removed.
+    // A deployment needn't have a Service of the same name, and then there is no
+    // keepalived config: the IPVS cleanup is skipped and the pod is still removed.
     #[test]
     fn deployment_pod_without_a_service_skips_ipvs_cleanup() {
         let execer = RecordingExec::with_responses(&["10.0.0.4\n", "web", "default"])
-            .fail_on("systemctl cat -- skate-ipvsmon-web.default.service");
+            .fail_on("test -f /var/lib/skate/keepalived/web.default.conf");
         PodController::new(Box::new(execer.clone()))
             .delete_podman_pod("pod-id", None)
             .unwrap();
@@ -313,7 +316,7 @@ mod tests {
     #[test]
     fn deployment_pod_with_failed_ipvs_cleanup_is_still_deleted() {
         for failing in [
-            "systemctl start skate-ipvsmon-web.default.service",
+            "systemctl start skate-ipvsmon.service",
             "skatelet ipvs disable-ip web.default",
         ] {
             let execer =

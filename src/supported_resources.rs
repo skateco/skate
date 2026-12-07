@@ -710,6 +710,11 @@ impl SupportedResources {
             }
             SupportedResources::Service(ref mut s) => {
                 s.metadata = Self::unfixup_metadata(s.metadata.clone());
+                // the VIP the node gave the service, not the user's
+                if let Some(spec) = s.spec.as_mut() {
+                    spec.cluster_ip = None;
+                    spec.cluster_ips = None;
+                }
             }
             SupportedResources::ConfigMap(ref mut c) => {
                 c.metadata = Self::unfixup_metadata(c.metadata.clone());
@@ -1086,6 +1091,24 @@ volumes:
     fn unfixup_round_trips_a_service() {
         assert_round_trips(
             "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web, annotations: {example.com/x: y}}\nspec:\n  selector: {app: api}\n  ports:\n  - {port: 80, targetPort: 8080}\n",
+        );
+    }
+
+    #[test]
+    fn unfixup_drops_a_stored_services_cluster_ip() {
+        let yaml = "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports:\n  - {port: 80}\n";
+        let mut stored = parsed(yaml).fixup().unwrap();
+        let SupportedResources::Service(ref mut svc) = stored else {
+            unreachable!()
+        };
+        svc.spec.as_mut().unwrap().cluster_ip = Some("10.30.0.7".into());
+        let exported =
+            crate::api::manifest::try_export_manifest(&serde_yaml::to_value(&stored).unwrap())
+                .unwrap();
+        assert!(exported["spec"].get("clusterIP").is_none(), "{exported:?}");
+        assert_eq!(
+            parsed(&serde_yaml::to_string(&exported).unwrap()),
+            parsed(yaml)
         );
     }
 

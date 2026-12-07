@@ -386,6 +386,8 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "etc/systemd/system/skate-routes.service",
         "etc/systemd/system/skate-gateway.socket",
         "etc/systemd/system/skate-gateway@.service",
+        "etc/systemd/system/skate-ipvsmon.service",
+        "etc/systemd/system/skate-ipvsmon.timer",
         "home/skate-deploy/.ssh/authorized_keys",
         "var/log/skate.log",
         "var/lib/skate/ingress/letsencrypt_storage",
@@ -408,9 +410,11 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "keepalived.service",
         "skate-routes.service",
         "skate-gateway.socket",
+        "skate-ipvsmon.timer",
     ] {
         assert!(s.enabled.contains(u) && s.active.contains(u), "{u}");
     }
+    assert!(!s.enabled.contains("skate-ipvsmon.service"));
     assert!(!s.enabled.contains("skate-gateway@.service"));
     assert!(!s.active.contains("skate-gateway@.service"));
     assert_eq!(s.backend, "netavark");
@@ -805,4 +809,96 @@ async fn setup_refuses_an_overlapping_entry_and_changes_nothing() {
     assert!(msg.contains("backup:102500000:65536"), "{msg}");
     assert!(node.calls().is_empty(), "{:?}", node.calls());
     assert_eq!(tree(root.path()), before);
+}
+
+#[tokio::test]
+async fn setup_moves_legacy_ipvsmon_units_to_the_shared_sync() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let r = root.path();
+    let units = r.join("etc/systemd/system");
+    let unit = |svc: &str, exec: &str| {
+        fs::write(
+            units.join(format!("skate-ipvsmon-{svc}.service")),
+            format!("[Service]\nExecStart={exec}\n"),
+        )
+        .unwrap();
+        fs::write(
+            units.join(format!("skate-ipvsmon-{svc}.timer")),
+            "[Timer]\n",
+        )
+        .unwrap();
+    };
+    unit(
+        "web.default",
+        "/usr/local/bin/skatelet ipvs sync web.default 10.30.0.5",
+    );
+    unit(
+        "odd.default",
+        "/usr/local/bin/skatelet ipvs sync odd.default nope",
+    );
+
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(r.join("var/lib/skate/db.sqlite")),
+    )
+    .await
+    .unwrap();
+    use crate::skatelet::database::resource::{
+        Resource, ResourceType, get_resource, upsert_resource,
+    };
+    upsert_resource(
+        &db,
+        &Resource {
+            name: "web".into(),
+            namespace: "default".into(),
+            resource_type: ResourceType::Service,
+            manifest: serde_json::json!({"kind": "Service", "spec": {"ports": [{"port": 80}]}}),
+            hash: "h1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    node.clear_calls();
+    let results = run(r, &node, &spec(Distribution::Ubuntu), false)
+        .await
+        .unwrap();
+
+    for f in [
+        "skate-ipvsmon-web.default.service",
+        "skate-ipvsmon-web.default.timer",
+        "skate-ipvsmon-odd.default.service",
+        "skate-ipvsmon-odd.default.timer",
+    ] {
+        assert!(!units.join(f).exists(), "{f} left behind");
+    }
+    assert!(units.join("skate-ipvsmon.service").exists());
+    assert!(units.join("skate-ipvsmon.timer").exists());
+
+    let web = get_resource(&db, &ResourceType::Service, "web", "default")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(web.manifest["spec"]["clusterIP"], "10.30.0.5");
+    assert_eq!(web.hash, "h1");
+
+    let warnings = with(&results, Outcome::Warning);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].detail.contains("odd.default"), "{warnings:?}");
+    let calls = node.calls();
+    assert!(calls.contains(&"systemctl disable --now skate-ipvsmon-web.default.timer".into()));
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("skate-ipvsmon.service") && c.contains("disable"))
+    );
+
+    // nothing left to move: the next run changes nothing
+    let again = run(r, &node, &spec(Distribution::Ubuntu), false)
+        .await
+        .unwrap();
+    assert!(
+        again.iter().all(|r| r.outcome == Outcome::Unchanged),
+        "{again:?}"
+    );
 }

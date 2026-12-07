@@ -1,10 +1,9 @@
 [Unit]
-Description=Skate IPVS Manger for {{svc_name}}
-Requires=network-online.target
+Description=Skate IPVS sync for all services
 
 [Timer]
 OnCalendar=*-*-* *:*:0/2
-Unit=skate-ipvsmon-{{svc_name}}.service
+Unit=skate-ipvsmon.service
 AccuracySec=1s
 
 [Install]

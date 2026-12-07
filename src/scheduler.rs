@@ -33,6 +33,7 @@ use crate::volume_move::{NodeTransfer, SizeSource, Stop, VolumeMove, VolumeTrans
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
+use futures::future::join_all;
 use itertools::Itertools;
 use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, RollingUpdateDeployment};
@@ -45,7 +46,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -1937,6 +1938,43 @@ impl DefaultScheduler {
         Ok(out)
     }
 
+    /// For an entry that sends one object to several nodes (a Secret, ConfigMap or Service
+    /// on every node), makes all the node calls at once and returns their results in op
+    /// order; the apply loop then prints and reconciles them one by one as before. `None`
+    /// for anything else, including pods, whose nodes are chosen one placement at a time.
+    async fn broadcast_results(
+        conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
+        ops: &[ScheduledOperation],
+    ) -> Option<VecDeque<Result<(String, String), Box<dyn Error>>>> {
+        let broadcast = ops.len() > 1
+            && ops.iter().all(|op| {
+                op.error.is_none()
+                    && matches!(op.operation, OpType::Create | OpType::Clobber)
+                    && matches!(
+                        op.resource,
+                        SupportedResources::Secret(_)
+                            | SupportedResources::ConfigMap(_)
+                            | SupportedResources::Service(_)
+                    )
+                    && op
+                        .node
+                        .as_ref()
+                        .is_some_and(|n| conns.find(&n.node_name).is_some())
+            });
+        if !broadcast {
+            return None;
+        }
+        let calls = ops.iter().map(|op| async move {
+            let node = op.node.as_ref().expect("checked above");
+            let client = conns.find(&node.node_name).expect("checked above");
+            let serialized =
+                serde_yaml::to_string(&op.resource).context("failed to serialize object")?;
+            apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
+        });
+        Some(join_all(calls).await.into_iter().collect())
+    }
+
     async fn remove_existing(
         conns: &NodeClients,
         admin: ClusterAdmin<'_>,
@@ -1977,6 +2015,11 @@ impl DefaultScheduler {
         let admin = self.admin.cluster(&cluster_name);
 
         for (_name, ops) in plan.actions {
+            // node calls already made for this entry, in op order (see `broadcast_results`)
+            let mut prefetched = match dry_run {
+                true => None,
+                false => Self::broadcast_results(conns, admin, &ops).await,
+            };
             for mut op in ops {
                 if let Some(err) = &op.error {
                     println!(
@@ -2175,8 +2218,14 @@ impl DefaultScheduler {
                         let serialized = serde_yaml::to_string(&op.resource)
                             .context("failed to serialize object")?;
 
-                        match apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
-                        {
+                        let applied = match prefetched.as_mut().and_then(|p| p.pop_front()) {
+                            Some(applied) => applied,
+                            None => {
+                                apply_on_node(client.as_ref(), admin, &op.resource, &serialized)
+                                    .await
+                            }
+                        };
+                        match applied {
                             Ok((_, stderr)) => {
                                 // if !stdout.trim().is_empty() {
                                 //     stdout.trim().split("\n").for_each(|line| println!("{} - {}", node_name, line));
@@ -3510,6 +3559,104 @@ volumes:
             assert!(stdin.contains("kind: ClusterIssuer"));
             assert!(calls.iter().all(|c| !c.command.contains("pw\n")));
         }
+    }
+
+    /// Three mock nodes whose applies take 50ms and share one overlap counter.
+    fn overlapping_nodes(
+        reject_on: Option<&str>,
+    ) -> (
+        NodeClients,
+        ClusterState,
+        Vec<test_helpers::ssh_mocks::MockNodeClient>,
+        test_helpers::ssh_mocks::ApplyOverlap,
+    ) {
+        use crate::test_helpers::ssh_mocks::{ApplyOverlap, MockNodeClient};
+        let overlap = ApplyOverlap::default();
+        let names = ["node-1", "node-2", "node-3"];
+        let clients: Vec<_> = names
+            .iter()
+            .map(|n| {
+                let c = MockNodeClient::new(n)
+                    .with_apply_overlap(std::time::Duration::from_millis(50), overlap.clone());
+                match (reject_on, *n) {
+                    (Some(needle), "node-2") => c.rejecting_apply(needle),
+                    _ => c,
+                }
+            })
+            .collect();
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let state = ClusterState {
+            cluster_name: "c".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: names
+                .iter()
+                .map(|n| {
+                    let mut node = test_helpers::objects::node_state(n);
+                    node.host_info
+                        .as_mut()
+                        .unwrap()
+                        .system_info
+                        .as_mut()
+                        .unwrap()
+                        .pods = Some(vec![]);
+                    node
+                })
+                .collect(),
+        };
+        (conns, state, clients, overlap)
+    }
+
+    const SERVICE: &str = "apiVersion: v1\nkind: Service\nmetadata: {name: web, namespace: apps}\nspec:\n  selector: {app.kubernetes.io/name: web}\n  ports:\n  - {port: 80}\n";
+
+    #[tokio::test]
+    async fn a_service_is_applied_to_all_nodes_at_once() {
+        let (conns, mut state, clients, overlap) = overlapping_nodes(None);
+        let result = dry_run_scheduler()
+            .schedule(&conns, &mut state, fixed_up(SERVICE), false)
+            .await
+            .unwrap();
+        assert_eq!(result.placements.len(), 3);
+        assert!(result.placements.iter().all(|p| p.error.is_none()));
+        assert_eq!(overlap.max_in_flight(), 3);
+        for c in &clients {
+            assert_eq!(c.calls().len(), 1, "{}", c.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_node_is_reported_and_the_others_are_kept() {
+        let (conns, mut state, _clients, _) = overlapping_nodes(Some("kind: Service"));
+        let result = dry_run_scheduler()
+            .schedule(&conns, &mut state, fixed_up(SERVICE), false)
+            .await
+            .unwrap();
+        let failed: Vec<_> = result
+            .placements
+            .iter()
+            .filter(|p| p.error.is_some())
+            .map(|p| p.node.as_ref().unwrap().node_name.as_str())
+            .collect();
+        assert_eq!(failed, ["node-2"]);
+        assert_eq!(result.placements.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn deployment_pods_are_still_placed_one_at_a_time() {
+        let (conns, mut state, _clients, overlap) = overlapping_nodes(None);
+        let deployment = fixed_up(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: apps}\nspec:\n  replicas: 3\n  selector: {matchLabels: {app.kubernetes.io/name: web}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: web}}\n    spec:\n      containers: [{name: c, image: busybox}]\n",
+        );
+        dry_run_scheduler()
+            .schedule(&conns, &mut state, deployment, false)
+            .await
+            .unwrap();
+        assert_eq!(overlap.max_in_flight(), 1);
     }
 
     // --- persistent volumes (openspec add-local-storage-class) ---------------------
