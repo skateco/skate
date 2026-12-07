@@ -11,6 +11,9 @@ use std::io::{BufRead, Write};
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
+/// Per-call limit for `podman inspect`, which is slow when many pods start at once.
+const PODMAN_INSPECT_TIMEOUT: &str = "5";
+
 pub struct DnsService<'a> {
     conf_path: String,
     execer: &'a Box<dyn ShellExec>,
@@ -100,7 +103,12 @@ impl<'a> DnsService<'a> {
                 .execer
                 .exec(
                     "timeout",
-                    &["0.2", "podman", "inspect", container_id.as_str()],
+                    &[
+                        PODMAN_INSPECT_TIMEOUT,
+                        "podman",
+                        "inspect",
+                        container_id.as_str(),
+                    ],
                     None,
                 )
                 .map_err(|e| (true, e))?;
@@ -128,7 +136,13 @@ impl<'a> DnsService<'a> {
                 .execer
                 .exec(
                     "timeout",
-                    &["0.2", "podman", "pod", "inspect", pod.unwrap()],
+                    &[
+                        PODMAN_INSPECT_TIMEOUT,
+                        "podman",
+                        "pod",
+                        "inspect",
+                        pod.unwrap(),
+                    ],
                     None,
                 )
                 .map_err(|e| (true, e))?;
@@ -249,26 +263,43 @@ impl<'a> DnsService<'a> {
 
     pub fn wait_and_enable_healthy(&self, container_id: String) -> Result<(), SkateError> {
         let log_tag = format!("{}::enable", container_id);
-        debug!("{} inspecting container {}", log_tag, container_id);
-        let output = self.execer.exec(
-            "timeout",
-            &["0.2", "podman", "inspect", container_id.as_str()],
-            None,
-        )?;
-        let json: serde_json::Value = serde_json::from_str(&output)
-            .map_err(|e| anyhow!("failed to parse podman inspect output: {}", e))?;
-        let pod = json[0]["Pod"].as_str();
-        if pod.is_none() {
-            warn!("{} no pod found", log_tag);
-            return Err("no pod found".to_string().into());
-        }
+        let pod = Self::retry(10, || {
+            debug!("{} inspecting container {}", log_tag, container_id);
+            let output = self
+                .execer
+                .exec(
+                    "timeout",
+                    &[
+                        PODMAN_INSPECT_TIMEOUT,
+                        "podman",
+                        "inspect",
+                        container_id.as_str(),
+                    ],
+                    None,
+                )
+                .map_err(|e| (true, e))?;
+            let json: serde_json::Value = serde_json::from_str(&output)
+                .map_err(|e| anyhow!("failed to parse podman inspect output: {}", e))
+                .map_err(|e| (false, e.into()))?;
+            match json[0]["Pod"].as_str() {
+                Some(pod) => Ok(pod.to_string()),
+                None => {
+                    warn!("{} no pod found", log_tag);
+                    Err((false, "no pod found".into()))
+                }
+            }
+        })?;
 
-        debug!("{} inspecting pod", log_tag);
-        let output = self.execer.exec(
-            "timeout",
-            &["0.2", "podman", "pod", "inspect", pod.unwrap()],
-            None,
-        )?;
+        let output = Self::retry(10, || {
+            debug!("{} inspecting pod", log_tag);
+            self.execer
+                .exec(
+                    "timeout",
+                    &[PODMAN_INSPECT_TIMEOUT, "podman", "pod", "inspect", &pod],
+                    None,
+                )
+                .map_err(|e| (true, e))
+        })?;
         let pod_json: serde_json::Value = serde_json::from_str(&output)
             .map_err(|e| anyhow!("failed to parse podman pod inspect output: {}", e))?;
 
@@ -291,14 +322,30 @@ impl<'a> DnsService<'a> {
         }
 
         let containers_str = format!("{:?}", containers);
-        let args = [vec!["0.2", "podman", "inspect"], containers].concat();
+        let args = [
+            vec![PODMAN_INSPECT_TIMEOUT, "podman", "inspect"],
+            containers,
+        ]
+        .concat();
 
         let mut healthy = false;
         for _ in 0..60 {
             debug!("{} inspecting all pod containers", log_tag);
-            let output = self.execer.exec("timeout", &args, None)?;
-            let json: serde_json::Value = serde_json::from_str(&output)
-                .map_err(|e| anyhow!("failed to parse podman inspect output: {}", e))?;
+            // a failed or timed out inspect just means not healthy yet
+            let json = match self
+                .execer
+                .exec("timeout", &args, None)
+                .map_err(|e| e.to_string())
+                .and_then(|output| {
+                    serde_json::from_str::<serde_json::Value>(&output).map_err(|e| e.to_string())
+                }) {
+                Ok(json) => json,
+                Err(e) => {
+                    warn!("{} inspecting pod containers failed: {}", log_tag, e);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+            };
 
             // Check json for [*].State.Health.Status == "healthy"
             let mut containers = json
@@ -469,5 +516,67 @@ impl<'a> DnsService<'a> {
             .execer
             .exec("podman", &["kill", "--signal", "HUP", &id], None)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::exec::RecordingExec;
+    use crate::test_helpers::tempdir::TempDir;
+
+    const ENTRY: &str = "#10.0.0.1 app.ns.pod.cluster.skate # C";
+
+    fn container_json() -> &'static str {
+        r#"[{"Pod":"P"}]"#
+    }
+    fn pod_json() -> &'static str {
+        r#"{"Containers":[{"Id":"C"},{"Id":"D"}]}"#
+    }
+    fn health_json() -> &'static str {
+        r#"[{"State":{"Status":"running"}},{"State":{"Status":"running"}}]"#
+    }
+
+    fn setup() -> TempDir {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("addnhosts"), format!("{}\n", ENTRY)).unwrap();
+        dir
+    }
+
+    fn run(dir: &TempDir, exec: &RecordingExec) -> Result<(), SkateError> {
+        let boxed: Box<dyn ShellExec> = Box::new(exec.clone());
+        DnsService::new(dir.path().to_str().unwrap(), &boxed).wait_and_enable_healthy("C".into())
+    }
+
+    fn hosts(dir: &TempDir) -> String {
+        fs::read_to_string(dir.path().join("addnhosts")).unwrap()
+    }
+
+    #[test]
+    fn enable_survives_a_timed_out_inspect() {
+        let dir = setup();
+        let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()])
+            .fail_first("podman inspect C", 1);
+        run(&dir, &exec).unwrap();
+        assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn enable_keeps_polling_when_a_health_inspect_fails() {
+        let dir = setup();
+        let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()])
+            .fail_first("podman inspect C D", 1);
+        run(&dir, &exec).unwrap();
+        assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn enable_inspects_with_a_five_second_timeout() {
+        let dir = setup();
+        let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()]);
+        run(&dir, &exec).unwrap();
+        let calls = exec.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|c| c.starts_with("timeout 5 podman ")));
     }
 }

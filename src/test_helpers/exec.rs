@@ -10,6 +10,8 @@ pub struct RecordingExec {
     stdins: Arc<Mutex<Vec<Option<String>>>>,
     responses: Arc<Mutex<VecDeque<String>>>,
     failing: Arc<Mutex<Vec<String>>>,
+    /// Substrings whose next N matching commands fail.
+    failing_first: Arc<Mutex<Vec<(String, usize)>>>,
     /// Commands starting with this take `.1` and are counted in flight.
     slow: Option<(String, std::time::Duration, InFlight)>,
 }
@@ -46,6 +48,7 @@ impl RecordingExec {
                 responses.iter().map(|s| s.to_string()).collect(),
             )),
             failing: Arc::default(),
+            failing_first: Arc::default(),
             slow: None,
         }
     }
@@ -65,6 +68,15 @@ impl RecordingExec {
     /// Makes every `exec` whose command line starts with `prefix` fail.
     pub fn fail_on(self, prefix: &str) -> Self {
         self.failing.lock().unwrap().push(prefix.to_string());
+        self
+    }
+
+    /// Makes the first `n` `exec`s whose command line contains `needle` fail.
+    pub fn fail_first(self, needle: &str, n: usize) -> Self {
+        self.failing_first
+            .lock()
+            .unwrap()
+            .push((needle.to_string(), n));
         self
     }
 
@@ -96,6 +108,16 @@ impl ShellExec for RecordingExec {
             }
             std::thread::sleep(*delay);
             in_flight.0.lock().unwrap().0 -= 1;
+        }
+        {
+            let mut first = self.failing_first.lock().unwrap();
+            if let Some((_, n)) = first
+                .iter_mut()
+                .find(|(p, n)| *n > 0 && line.contains(p.as_str()))
+            {
+                *n -= 1;
+                return Err(format!("{} failed", line).into());
+            }
         }
         if self
             .failing

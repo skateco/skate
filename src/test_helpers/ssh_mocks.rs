@@ -74,6 +74,8 @@ mod mock_transport {
     pub struct MockTransport {
         calls: Arc<Mutex<Vec<MockCall>>>,
         scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
+        /// Each channel waits this long before delivering an event.
+        event_delay: Option<std::time::Duration>,
     }
 
     impl MockTransport {
@@ -91,6 +93,12 @@ mod mock_transport {
             ])
         }
 
+        /// Channels deliver each event after `delay`.
+        pub fn with_event_delay(mut self, delay: std::time::Duration) -> Self {
+            self.event_delay = Some(delay);
+            self
+        }
+
         pub fn push_events(&self, events: Vec<ChannelEvent>) {
             self.scripts.lock().unwrap().push_back(events);
         }
@@ -104,6 +112,7 @@ mod mock_transport {
         index: usize,
         calls: Arc<Mutex<Vec<MockCall>>>,
         events: VecDeque<ChannelEvent>,
+        delay: Option<std::time::Duration>,
     }
 
     #[async_trait]
@@ -122,6 +131,9 @@ mod mock_transport {
         }
 
         async fn next_event(&mut self) -> Option<ChannelEvent> {
+            if let Some(d) = self.delay {
+                tokio::time::sleep(d).await;
+            }
             self.events.pop_front()
         }
     }
@@ -144,6 +156,7 @@ mod mock_transport {
                 index: calls.len() - 1,
                 calls: self.calls.clone(),
                 events: events.into(),
+                delay: self.event_delay,
             }))
         }
     }
@@ -182,6 +195,61 @@ mod mock_transport {
         /// `apply_resource` takes this long and counts itself in flight, so tests can see
         /// whether applies to several nodes overlap.
         apply_overlap: Option<(std::time::Duration, ApplyOverlap)>,
+        /// Applies and removes (admin ones too) take this long and are recorded in
+        /// `CallTimes`, so tests can see how calls overlap and in what order they ran.
+        call_times: Option<(std::time::Duration, CallTimes)>,
+    }
+
+    /// One timed call of a mock with `with_call_times`.
+    #[derive(Clone, Debug)]
+    pub struct TimedCall {
+        pub node: String,
+        pub op: String,
+        pub manifest: String,
+        pub start: std::time::Instant,
+        pub end: std::time::Instant,
+    }
+
+    #[derive(Default)]
+    struct CallTimesState {
+        in_flight: usize,
+        max: usize,
+        /// node -> (in flight, max)
+        per_node: std::collections::HashMap<String, (usize, usize)>,
+        /// admin calls (in flight, max), across nodes
+        admin: (usize, usize),
+        calls: Vec<TimedCall>,
+    }
+
+    /// Timings of the calls of the mocks sharing it.
+    #[derive(Clone, Default)]
+    pub struct CallTimes {
+        state: Arc<Mutex<CallTimesState>>,
+    }
+
+    impl CallTimes {
+        /// Most calls in flight at once, across every node.
+        pub fn max_in_flight(&self) -> usize {
+            self.state.lock().unwrap().max
+        }
+        /// Most calls in flight at once on `node`.
+        pub fn max_on_node(&self, node: &str) -> usize {
+            self.state
+                .lock()
+                .unwrap()
+                .per_node
+                .get(node)
+                .map(|(_, max)| *max)
+                .unwrap_or_default()
+        }
+        /// Most admin calls in flight at once, across every node.
+        pub fn max_admin(&self) -> usize {
+            self.state.lock().unwrap().admin.1
+        }
+        /// Finished calls, in the order they finished.
+        pub fn calls(&self) -> Vec<TimedCall> {
+            self.state.lock().unwrap().calls.clone()
+        }
     }
 
     /// How many `apply_resource` calls were in flight at once, across the mocks sharing it.
@@ -225,6 +293,47 @@ mod mock_transport {
         ) -> Self {
             self.apply_overlap = Some((delay, overlap));
             self
+        }
+
+        /// Applies and removes take `delay` and are recorded in `times`.
+        pub fn with_call_times(mut self, delay: std::time::Duration, times: CallTimes) -> Self {
+            self.call_times = Some((delay, times));
+            self
+        }
+
+        /// With `with_call_times`, waits its delay, counted in flight, and records the call.
+        async fn timed(&self, op: &str, manifest: &str) {
+            let Some((delay, times)) = &self.call_times else {
+                return;
+            };
+            let admin = op.ends_with("_admin");
+            let start = std::time::Instant::now();
+            {
+                let mut st = times.state.lock().unwrap();
+                st.in_flight += 1;
+                st.max = st.max.max(st.in_flight);
+                let node = st.per_node.entry(self.name.clone()).or_default();
+                node.0 += 1;
+                node.1 = node.1.max(node.0);
+                if admin {
+                    st.admin.0 += 1;
+                    st.admin.1 = st.admin.1.max(st.admin.0);
+                }
+            }
+            tokio::time::sleep(*delay).await;
+            let mut st = times.state.lock().unwrap();
+            st.in_flight -= 1;
+            st.per_node.get_mut(&self.name).unwrap().0 -= 1;
+            if admin {
+                st.admin.0 -= 1;
+            }
+            st.calls.push(TimedCall {
+                node: self.name.clone(),
+                op: op.to_string(),
+                manifest: manifest.to_string(),
+                start,
+                end: std::time::Instant::now(),
+            });
         }
 
         pub fn with_admin_transport(mut self, t: MockTransport) -> Self {
@@ -402,6 +511,7 @@ mod mock_transport {
         }
         async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource", manifest);
+            self.timed("apply_resource", manifest).await;
             if let Some((delay, overlap)) = &self.apply_overlap {
                 {
                     let mut st = overlap.state.lock().unwrap();
@@ -428,6 +538,7 @@ mod mock_transport {
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("apply_resource_admin", manifest);
+            self.timed("apply_resource_admin", manifest).await;
             match &self.admin_transport {
                 Some(t) => crate::admin_session::admin_apply(admin, t, &self.name, manifest).await,
                 None => Ok(Default::default()),
@@ -453,6 +564,7 @@ mod mock_transport {
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("remove_resource_by_manifest", manifest);
+            self.timed("remove_resource_by_manifest", manifest).await;
             if let Some(needle) = &self.reject_remove
                 && manifest.contains(needle.as_str())
             {
@@ -466,6 +578,8 @@ mod mock_transport {
             manifest: &str,
         ) -> Result<(String, String), Box<dyn Error>> {
             self.record("remove_resource_by_manifest_admin", manifest);
+            self.timed("remove_resource_by_manifest_admin", manifest)
+                .await;
             match &self.admin_transport {
                 Some(t) => {
                     crate::admin_session::admin_remove_by_manifest(admin, t, &self.name, manifest)

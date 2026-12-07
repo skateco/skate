@@ -10,6 +10,7 @@ mod unschedulable;
 pub(crate) mod volume_locality;
 
 use crate::admin_session::{AdminSession, ClusterAdmin};
+use crate::gateway_session::NODE_CONCURRENCY;
 use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
 use crate::scheduler::volume_locality::{DEFAULT_VOLUME_SIZE, VolumeLocality};
@@ -33,7 +34,8 @@ use crate::volume_move::{NodeTransfer, SizeSource, Stop, VolumeMove, VolumeTrans
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
-use futures::future::join_all;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use itertools::Itertools;
 use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, RollingUpdateDeployment};
@@ -46,7 +48,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -153,6 +155,9 @@ pub struct ScheduledOperation {
     pub silent: bool,
     /// Set on `OpType::Move` operations.
     pub volume_move: Option<Box<VolumeMove>>,
+    /// Set in planning on a pod (or CronJob) create: the PVC records it makes its node the
+    /// home of, written to every node once the create succeeds (design D7).
+    pub(crate) home_records: Vec<SupportedResources>,
 }
 
 impl ScheduledOperation {
@@ -164,6 +169,7 @@ impl ScheduledOperation {
             error: None,
             silent: false,
             volume_move: None,
+            home_records: vec![],
         }
     }
     pub fn silent(mut self) -> Self {
@@ -750,6 +756,7 @@ impl DefaultScheduler {
             error: None,
             silent: false,
             volume_move: None,
+            home_records: vec![],
         };
         let existing_node = existing_pod.map(|(_, node)| (**node).clone());
         let actions = match (unchanged, placement) {
@@ -1950,43 +1957,6 @@ impl DefaultScheduler {
         Ok(out)
     }
 
-    /// For an entry that sends one object to several nodes (a Secret, ConfigMap or Service
-    /// on every node), makes all the node calls at once and returns their results in op
-    /// order; the apply loop then prints and reconciles them one by one as before. `None`
-    /// for anything else, including pods, whose nodes are chosen one placement at a time.
-    async fn broadcast_results(
-        conns: &NodeClients,
-        admin: ClusterAdmin<'_>,
-        ops: &[ScheduledOperation],
-    ) -> Option<VecDeque<Result<(String, String), Box<dyn Error>>>> {
-        let broadcast = ops.len() > 1
-            && ops.iter().all(|op| {
-                op.error.is_none()
-                    && matches!(op.operation, OpType::Create | OpType::Clobber)
-                    && matches!(
-                        op.resource,
-                        SupportedResources::Secret(_)
-                            | SupportedResources::ConfigMap(_)
-                            | SupportedResources::Service(_)
-                    )
-                    && op
-                        .node
-                        .as_ref()
-                        .is_some_and(|n| conns.find(&n.node_name).is_some())
-            });
-        if !broadcast {
-            return None;
-        }
-        let calls = ops.iter().map(|op| async move {
-            let node = op.node.as_ref().expect("checked above");
-            let client = conns.find(&node.node_name).expect("checked above");
-            let serialized =
-                serde_yaml::to_string(&op.resource).context("failed to serialize object")?;
-            apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
-        });
-        Some(join_all(calls).await.into_iter().collect())
-    }
-
     async fn remove_existing(
         conns: &NodeClients,
         admin: ClusterAdmin<'_>,
@@ -2015,32 +1985,31 @@ impl DefaultScheduler {
         remove_result
     }
 
+    /// Plays `plan` into `state` without calling a node, as `--dry-run` and planning
+    /// (`plan_all`) do, printing each operation unless `quiet`; `execute_plan` runs it.
     async fn apply(
         &self,
         plan: ApplyPlan,
         conns: &NodeClients,
         state: &mut ClusterState,
-        dry_run: bool,
+        quiet: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
         let mut result: Vec<ScheduledOperation> = vec![];
         let cluster_name = state.cluster_name.clone();
         let admin = self.admin.cluster(&cluster_name);
 
         for (_name, ops) in plan.actions {
-            // node calls already made for this entry, in op order (see `broadcast_results`)
-            let mut prefetched = match dry_run {
-                true => None,
-                false => Self::broadcast_results(conns, admin, &ops).await,
-            };
             for mut op in ops {
                 if let Some(err) = &op.error {
-                    println!(
-                        "{} {} {}: {}",
-                        CROSS_EMOJI,
-                        op.resource,
-                        op.resource.name(),
-                        err
-                    );
+                    if !quiet {
+                        println!(
+                            "{} {} {}: {}",
+                            CROSS_EMOJI,
+                            op.resource,
+                            op.resource.name(),
+                            err
+                        );
+                    }
                     result.push(op.clone());
                     continue;
                 }
@@ -2048,52 +2017,16 @@ impl DefaultScheduler {
                     OpType::Delete => {
                         let node = op.node.clone().ok_or("Node not found")?;
                         let node_name = node.node_name;
-                        if dry_run {
-                            let _ = state.reconcile_object_deletion(&op.resource, &node_name)?;
-                            result.push(op.clone());
-                            if !op.silent {
-                                println!(
-                                    "{} {} {} deleted on node {} ",
-                                    op.operation.symbol(),
-                                    op.resource,
-                                    op.resource.name(),
-                                    node_name
-                                );
-                            }
-                            continue;
-                        }
-
-                        match Self::remove_existing(conns, admin, op.clone()).await {
-                            Ok((_, stderr)) => {
-                                // println!("{}", stdout.trim());
-                                if !stderr.is_empty() {
-                                    eprintln!("{}", stderr.trim())
-                                }
-
-                                let _ =
-                                    state.reconcile_object_deletion(&op.resource, &node_name)?;
-                                if !op.silent {
-                                    println!(
-                                        "{} {} {} deleted on node {} ",
-                                        op.operation.symbol(),
-                                        op.resource,
-                                        op.resource.name(),
-                                        node_name
-                                    );
-                                }
-                                result.push(op.clone());
-                            }
-                            Err(err) => {
-                                op.error = Some(err.to_string());
-                                println!(
-                                    "{} failed to delete {} on node {}: {}",
-                                    CROSS_EMOJI,
-                                    op.resource.name(),
-                                    node_name,
-                                    err
-                                );
-                                result.push(op.clone());
-                            }
+                        let _ = state.reconcile_object_deletion(&op.resource, &node_name)?;
+                        result.push(op.clone());
+                        if !op.silent && !quiet {
+                            println!(
+                                "{} {} {} deleted on node {} ",
+                                op.operation.symbol(),
+                                op.resource,
+                                op.resource.name(),
+                                node_name
+                            );
                         }
                     }
                     OpType::Create | OpType::Clobber => {
@@ -2118,13 +2051,15 @@ impl DefaultScheduler {
                                                 self.pod_scheduler.choose_node(&state.nodes, pod)
                                             }
                                             Err(e) => {
-                                                println!(
-                                                    "{} {} {}: {}",
-                                                    CROSS_EMOJI,
-                                                    op.resource,
-                                                    op.resource.name(),
-                                                    e
-                                                );
+                                                if !quiet {
+                                                    println!(
+                                                        "{} {} {}: {}",
+                                                        CROSS_EMOJI,
+                                                        op.resource,
+                                                        op.resource.name(),
+                                                        e
+                                                    );
+                                                }
                                                 op.error = Some(e);
                                                 result.push(op.clone());
                                                 continue;
@@ -2150,13 +2085,15 @@ impl DefaultScheduler {
                                                 self.pod_scheduler.choose_node(&state.nodes, &pod)
                                             }
                                             Err(e) => {
-                                                println!(
-                                                    "{} {} {}: {}",
-                                                    CROSS_EMOJI,
-                                                    op.resource,
-                                                    op.resource.name(),
-                                                    e
-                                                );
+                                                if !quiet {
+                                                    println!(
+                                                        "{} {} {}: {}",
+                                                        CROSS_EMOJI,
+                                                        op.resource,
+                                                        op.resource.name(),
+                                                        e
+                                                    );
+                                                }
                                                 op.error = Some(e);
                                                 result.push(op.clone());
                                                 continue;
@@ -2199,89 +2136,30 @@ impl DefaultScheduler {
                         let node_name = selected.node_name.clone();
                         op.node = Some(selected);
 
-                        if dry_run {
-                            let _ = state.reconcile_object_creation(&op.resource, &node_name)?;
-                            result.push(op.clone());
-                            if !op.silent {
-                                println!(
-                                    "{} {} {} {} on node {}",
-                                    op.operation.symbol(),
-                                    &op.resource,
-                                    &op.resource.name(),
-                                    op.operation.applied(),
-                                    node_name
-                                );
-                            }
-                            if let Some(pod) = Self::mounting_pod(&op.resource) {
-                                result.extend(
-                                    Self::record_home_node(
-                                        conns, admin, state, &pod, &node_name, true,
-                                    )
-                                    .await?,
-                                );
-                            }
-                            continue;
+                        let _ = state.reconcile_object_creation(&op.resource, &node_name)?;
+                        let mounting = Self::mounting_pod(&op.resource);
+                        if quiet && let Some(pod) = &mounting {
+                            // planning: the executor writes them after the create
+                            op.home_records = Self::home_records(state, pod, &node_name);
                         }
-
-                        let Some(client) = conns.find(&node_name) else {
-                            return Err(anyhow!("no client for node {}", node_name).into());
-                        };
-
-                        let serialized = serde_yaml::to_string(&op.resource)
-                            .context("failed to serialize object")?;
-
-                        let applied = match prefetched.as_mut().and_then(|p| p.pop_front()) {
-                            Some(applied) => applied,
-                            None => {
-                                apply_on_node(client.as_ref(), admin, &op.resource, &serialized)
-                                    .await
-                            }
-                        };
-                        match applied {
-                            Ok((_, stderr)) => {
-                                // if !stdout.trim().is_empty() {
-                                //     stdout.trim().split("\n").for_each(|line| println!("{} - {}", node_name, line));
-                                // }
-                                if !stderr.is_empty() {
-                                    stderr.trim().split("\n").for_each(|line| {
-                                        eprintln!("{} - ERROR: {}", node_name, line)
-                                    });
-                                }
-                                let _ =
-                                    state.reconcile_object_creation(&op.resource, &node_name)?;
-
-                                if !op.silent {
-                                    println!(
-                                        "{} {} {} {} on node {}",
-                                        op.operation.symbol(),
-                                        op.resource,
-                                        &op.resource.name(),
-                                        op.operation.applied(),
-                                        node_name
-                                    );
-                                }
-                                result.push(op.clone());
-                                if let Some(pod) = Self::mounting_pod(&op.resource) {
-                                    result.extend(
-                                        Self::record_home_node(
-                                            conns, admin, state, &pod, &node_name, false,
-                                        )
-                                        .await?,
-                                    );
-                                }
-                            }
-                            Err(err) => {
-                                op.error = Some(err.to_string());
-                                println!(
-                                    "{} {} {} creation failed on node {}: {}",
-                                    CROSS_EMOJI,
-                                    op.resource,
-                                    op.resource.name().name,
-                                    node_name,
-                                    err
-                                );
-                                result.push(op.clone());
-                            }
+                        result.push(op.clone());
+                        if !op.silent && !quiet {
+                            println!(
+                                "{} {} {} {} on node {}",
+                                op.operation.symbol(),
+                                &op.resource,
+                                &op.resource.name(),
+                                op.operation.applied(),
+                                node_name
+                            );
+                        }
+                        if let Some(pod) = mounting {
+                            result.extend(
+                                Self::record_home_node_quietly(
+                                    conns, admin, state, &pod, &node_name, true, quiet,
+                                )
+                                .await?,
+                            );
                         }
                     }
                     OpType::Move => {
@@ -2290,7 +2168,9 @@ impl DefaultScheduler {
                                 anyhow!("internal scheduler error: move without details").into()
                             );
                         };
-                        if dry_run {
+                        // planning (`quiet`) leaves it to `run_move`, which starts from the
+                        // state before the move
+                        if !quiet {
                             if let Some(stop) = &mv.stop {
                                 let _ =
                                     state.reconcile_object_deletion(&stop.resource(), &mv.source);
@@ -2304,13 +2184,13 @@ impl DefaultScheduler {
                                 mv.describe()
                             );
                         }
-                        // otherwise run by `schedule` after every other operation (design D3)
+                        // run by `schedule` after every other operation (design D3)
                         result.push(op.clone());
                     }
                     OpType::Info => {
                         let node_name = op.node.clone().map(|n| n.node_name).unwrap_or_default();
 
-                        if !op.silent {
+                        if !op.silent && !quiet {
                             println!(
                                 "{} {} on {}",
                                 op.operation.symbol(),
@@ -2323,7 +2203,7 @@ impl DefaultScheduler {
                     OpType::Unchanged => {
                         let node_name = op.node.clone().map(|n| n.node_name).unwrap_or_default();
 
-                        if !op.silent {
+                        if !op.silent && !quiet {
                             println!(
                                 "{} {} {} unchanged on {}",
                                 op.operation.symbol(),
@@ -2331,6 +2211,10 @@ impl DefaultScheduler {
                                 op.resource.name(),
                                 node_name
                             );
+                        }
+                        if quiet {
+                            // planning: the executor prints it
+                            result.push(op.clone());
                         }
                     }
                 }
@@ -2359,54 +2243,105 @@ impl DefaultScheduler {
         node_name: &str,
         dry_run: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
+        Self::record_home_node_quietly(conns, admin, state, pod, node_name, dry_run, false).await
+    }
+
+    /// `record_home_node`, printing nothing when `quiet` (planning).
+    async fn record_home_node_quietly(
+        conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
+        state: &mut ClusterState,
+        pod: &Pod,
+        node_name: &str,
+        dry_run: bool,
+        quiet: bool,
+    ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
+        let records = Self::home_records(state, pod, node_name);
+        let (failed, written) =
+            Self::write_home_records(conns, admin, state, &records, node_name, dry_run, quiet)
+                .await?;
+        for (record, node) in written {
+            state.reconcile_object_creation(&record, &node)?;
+        }
+        Ok(failed)
+    }
+
+    /// The PVC records that make `node_name` the home node of each PVC `pod` mounts that
+    /// has none yet.
+    fn home_records(state: &ClusterState, pod: &Pod, node_name: &str) -> Vec<SupportedResources> {
         let ns = metadata_name(pod).namespace;
+        pod_claims(pod)
+            .into_iter()
+            .filter_map(|claim| {
+                let mut record = Self::pvc_record(state, &ns, &claim)?;
+                if pvc_home_node(&record).is_some() {
+                    return None;
+                }
+                set_annotation(&mut record, HOME_NODE_ANNOTATION, node_name.to_string());
+                record.metadata.generation =
+                    Some(record.metadata.generation.unwrap_or_default() + 1);
+                hash_k8s_resource(&mut record);
+                Some(SupportedResources::PersistentVolumeClaim(record))
+            })
+            .collect()
+    }
+
+    /// Writes PVC home `records` (see `home_records`) to every reachable node, or only
+    /// pretends to when `dry_run`, reporting failures and each PVC's home unless `quiet`.
+    /// Returns the failed writes, and each record with a node that took it.
+    async fn write_home_records(
+        conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
+        state: &ClusterState,
+        records: &[SupportedResources],
+        node_name: &str,
+        dry_run: bool,
+        quiet: bool,
+    ) -> Result<(Vec<ScheduledOperation>, Vec<(SupportedResources, String)>), Box<dyn Error>> {
         let mut failed = vec![];
-        for claim in pod_claims(pod) {
-            let Some(mut record) = Self::pvc_record(state, &ns, &claim) else {
-                continue;
-            };
-            if pvc_home_node(&record).is_some() {
-                continue;
-            }
-            set_annotation(&mut record, HOME_NODE_ANNOTATION, node_name.to_string());
-            record.metadata.generation = Some(record.metadata.generation.unwrap_or_default() + 1);
-            hash_k8s_resource(&mut record);
-            let resource = SupportedResources::PersistentVolumeClaim(record);
-            let manifest =
-                serde_yaml::to_string(&resource).context("failed to serialize object")?;
-            let nodes: Vec<String> = state
-                .nodes
-                .iter()
-                .filter(|n| n.host_info.is_some())
-                .map(|n| n.node_name.clone())
-                .collect();
-            for node in nodes {
-                let applied = match (dry_run, conns.find(&node)) {
+        let mut written = vec![];
+        let nodes: Vec<String> = state
+            .nodes
+            .iter()
+            .filter(|n| n.host_info.is_some())
+            .map(|n| n.node_name.clone())
+            .collect();
+        for resource in records {
+            let NamespacedName {
+                name: claim,
+                namespace: ns,
+            } = resource.name();
+            let manifest = serde_yaml::to_string(resource).context("failed to serialize object")?;
+            for node in &nodes {
+                let applied = match (dry_run, conns.find(node)) {
                     (true, _) => Ok(()),
                     (false, Some(client)) => {
-                        apply_on_node(client.as_ref(), admin, &resource, &manifest)
+                        apply_on_node(client.as_ref(), admin, resource, &manifest)
                             .await
                             .map(|_| ())
                     }
                     (false, None) => Err(anyhow!("no client for node {}", node).into()),
                 };
                 match applied {
-                    Ok(()) => {
-                        state.reconcile_object_creation(&resource, &node)?;
-                    }
+                    Ok(()) => written.push((resource.clone(), node.clone())),
                     Err(e) => {
                         let err = format!("failed to record home node {}: {}", node_name, e);
-                        println!(
-                            "{} PersistentVolumeClaim {}/{} on node {}: {}",
-                            CROSS_EMOJI, ns, claim, node, err
-                        );
-                        let node_state = state.nodes.iter().find(|n| n.node_name == node);
+                        if !quiet {
+                            println!(
+                                "{} PersistentVolumeClaim {}/{} on node {}: {}",
+                                CROSS_EMOJI, ns, claim, node, err
+                            );
+                        }
+                        let node_state = state.nodes.iter().find(|n| &n.node_name == node);
                         let mut op =
                             ScheduledOperation::new(OpType::Clobber, resource.clone()).error(err);
                         op.node = node_state.cloned();
                         failed.push(op);
                     }
                 }
+            }
+            if quiet {
+                continue;
             }
             println!(
                 "{} PersistentVolumeClaim {}/{} lives on node {}",
@@ -2416,7 +2351,7 @@ impl DefaultScheduler {
                 node_name
             );
         }
-        Ok(failed)
+        Ok((failed, written))
     }
 
     /// Applies `records` as they are, without planning, to node `node_name`: copies PVC
@@ -2449,7 +2384,7 @@ impl DefaultScheduler {
         state: &mut ClusterState,
         object: SupportedResources,
         siblings: &BTreeMap<(String, String), BTreeSet<String>>,
-        dry_run: bool,
+        quiet: bool,
     ) -> Result<Vec<ScheduledOperation>, Box<dyn Error>> {
         let mut result = vec![];
         let none = BTreeSet::new();
@@ -2477,7 +2412,7 @@ impl DefaultScheduler {
             };
             let name = metadata_name(p);
             let plan = Self::plan_pvc(state, p, siblings_of(&name.namespace, &name.name))?;
-            result.extend(self.apply(plan, conns, state, dry_run).await?);
+            result.extend(self.apply(plan, conns, state, quiet).await?);
         }
 
         let plan = match &object {
@@ -2491,7 +2426,7 @@ impl DefaultScheduler {
             return Err(anyhow!("failed to schedule resources, no planned actions").into());
         }
 
-        result.extend(self.apply(plan, conns, state, dry_run).await?);
+        result.extend(self.apply(plan, conns, state, quiet).await?);
         Ok(result)
     }
 }
@@ -2507,6 +2442,382 @@ fn apply_order(objects: Vec<SupportedResources>) -> Vec<SupportedResources> {
         .collect()
 }
 
+/// One operation of an apply's plan (design D1): run in ascending `stage`, and after every
+/// earlier (`seq`) operation with the same `key` (design D7).
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedOp {
+    pub op: ScheduledOperation,
+    /// `SupportedResources::apply_rank` of the operation's own resource.
+    pub stage: u8,
+    /// (kind, namespace, name) of the operation's resource.
+    pub key: (String, String, String),
+    /// Position in the plan.
+    pub seq: usize,
+    /// Set on the operations of a Recreate Deployment, to the Deployment's key: a create
+    /// in the group waits for every earlier delete in it, on any node (design D7).
+    pub group: Option<(String, String, String)>,
+    /// PVC records a pod create makes its node the home of, written to every node once
+    /// the create succeeds (`record_home_node`).
+    pub home_records: Vec<SupportedResources>,
+}
+
+/// What a planned operation does to its object, for ordering operations on one object
+/// (design D7).
+#[derive(Debug, Clone, PartialEq)]
+struct ObjectStep {
+    key: (String, String, String),
+    node: String,
+    delete: bool,
+    group: Option<(String, String, String)>,
+}
+
+impl ObjectStep {
+    fn of(p: &PlannedOp) -> Self {
+        ObjectStep {
+            key: p.key.clone(),
+            node: p
+                .op
+                .node
+                .as_ref()
+                .map(|n| n.node_name.clone())
+                .unwrap_or_default(),
+            delete: p.op.operation == OpType::Delete,
+            group: p.group.clone(),
+        }
+    }
+
+    /// Whether `later` must wait for this step: both touch the same object on the same
+    /// node, or one removes the object and the other applies it (a delete on one node then
+    /// a create on another). Applying one object (a Secret, Service, ...) to several nodes
+    /// runs at once. In a group (a Recreate Deployment), a create also waits for every
+    /// delete, so every old pod is gone before a new one starts.
+    fn conflicts(&self, later: &ObjectStep) -> bool {
+        let same_object =
+            self.key == later.key && (self.node == later.node || self.delete != later.delete);
+        let group_order =
+            self.group.is_some() && self.group == later.group && self.delete && !later.delete;
+        same_object || group_order
+    }
+}
+
+impl DefaultScheduler {
+    /// Plans every object of an apply without calling a node, the way `--dry-run` does
+    /// but printing nothing, and leaves `state` as it will be if every operation
+    /// succeeds. Returns the planned operations in order, and the objects that couldn't
+    /// be planned as failed `Info` operations, already reported; none of a failed
+    /// object's operations is planned, and `state` is as if it had never been planned.
+    pub(crate) async fn plan_all(
+        &self,
+        conns: &NodeClients,
+        state: &mut ClusterState,
+        objects: Vec<SupportedResources>,
+    ) -> (Vec<PlannedOp>, Vec<ScheduledOperation>) {
+        let siblings = Self::claim_siblings(&objects);
+        let mut planned = vec![];
+        let mut failed = vec![];
+        for object in apply_order(objects) {
+            // a failed object's ops are dropped, so what it planned into `state` is too
+            let before = state.clone();
+            let group = Self::recreate_group(&object);
+            match self
+                .schedule_one(conns, state, object.clone(), &siblings, true)
+                .await
+            {
+                Ok(ops) => {
+                    for mut op in ops {
+                        let name = op.resource.name();
+                        planned.push(PlannedOp {
+                            stage: op.resource.apply_rank(),
+                            key: (op.resource.to_string(), name.namespace, name.name),
+                            seq: planned.len(),
+                            group: group.clone(),
+                            home_records: std::mem::take(&mut op.home_records),
+                            op,
+                        });
+                    }
+                }
+                Err(err) => {
+                    *state = before;
+                    println!(
+                        "{} failed to schedule {} {} : {}",
+                        CROSS_EMOJI,
+                        object,
+                        object.name(),
+                        err
+                    );
+                    failed
+                        .push(ScheduledOperation::new(OpType::Info, object).error(err.to_string()));
+                }
+            }
+        }
+        (planned, failed)
+    }
+
+    /// The ordering group of a Recreate Deployment's operations: the Deployment's key.
+    fn recreate_group(object: &SupportedResources) -> Option<(String, String, String)> {
+        let SupportedResources::Deployment(d) = object else {
+            return None;
+        };
+        let strategy = d.spec.as_ref().and_then(|s| s.strategy.as_ref());
+        match strategy
+            .and_then(|s| s.type_.as_deref())
+            .unwrap_or_default()
+        {
+            "" | "Recreate" => {
+                let name = object.name();
+                Some((object.to_string(), name.namespace, name.name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Runs a plan from `plan_all` (design D2, D3, D7): stage by stage, each finishing on
+    /// every node before the next starts; within a stage, nodes run at once, up to
+    /// `NODE_CONCURRENCY` operations each, an operation starting only once every earlier
+    /// one on the same object has finished, on any node, and admin-path operations one
+    /// at a time. Each outcome is printed as it completes; a failure doesn't stop the
+    /// rest. `state` is already the planned state, so it's left as it is. Returns the
+    /// outcomes (with any failed PVC home record writes after their pod) in plan order;
+    /// moves are returned unrun, for `run_moves`.
+    pub(crate) async fn execute_plan(
+        &self,
+        conns: &NodeClients,
+        state: &mut ClusterState,
+        plan: Vec<PlannedOp>,
+    ) -> Vec<ScheduledOperation> {
+        let state: &ClusterState = state;
+        let cluster_name = state.cluster_name.clone();
+        let admin = self.admin.cluster(&cluster_name);
+        let mut outcomes: BTreeMap<usize, Vec<ScheduledOperation>> = BTreeMap::new();
+        let mut stages: BTreeMap<u8, Vec<PlannedOp>> = BTreeMap::new();
+        for p in plan.into_iter().sorted_by_key(|p| p.seq) {
+            stages.entry(p.stage).or_default().push(p);
+        }
+
+        for (_, mut pending) in stages {
+            let mut running = FuturesUnordered::new();
+            let mut on_node: HashMap<String, usize> = HashMap::new();
+            let mut busy: Vec<ObjectStep> = vec![];
+            let mut admin_running = false;
+            loop {
+                // start every pending op that may start, in plan order
+                let mut waiting: Vec<ObjectStep> = vec![];
+                let mut i = 0;
+                while i < pending.len() {
+                    let p = &pending[i];
+                    if !Self::calls_a_node(&p.op) {
+                        let p = pending.remove(i);
+                        outcomes.insert(p.seq, Self::report_unrun(p.op));
+                        continue;
+                    }
+                    let step = ObjectStep::of(p);
+                    let needs_admin = needs_admin_path(&p.op.resource);
+                    let startable = !waiting.iter().chain(&busy).any(|s| s.conflicts(&step))
+                        && on_node.get(&step.node).copied().unwrap_or(0) < NODE_CONCURRENCY
+                        && !(needs_admin && admin_running);
+                    if !startable {
+                        waiting.push(step);
+                        i += 1;
+                        continue;
+                    }
+                    let p = pending.remove(i);
+                    *on_node.entry(step.node.clone()).or_default() += 1;
+                    busy.push(step.clone());
+                    admin_running |= needs_admin;
+                    running.push(async move {
+                        let seq = p.seq;
+                        let ops = Self::run_planned(conns, admin, state, p).await;
+                        (seq, step, needs_admin, ops)
+                    });
+                }
+                let Some((seq, step, was_admin, ops)) = running.next().await else {
+                    // nothing running, so the first pending op, if any, could start
+                    debug_assert!(pending.is_empty());
+                    break;
+                };
+                *on_node.entry(step.node.clone()).or_default() -= 1;
+                if let Some(i) = busy.iter().position(|s| *s == step) {
+                    busy.remove(i);
+                }
+                admin_running &= !was_admin;
+                outcomes.insert(seq, ops);
+            }
+        }
+        outcomes.into_values().flatten().collect()
+    }
+
+    /// Whether running `op` calls a node: deletes and creates do; anything that failed in
+    /// planning, moves (run later by `run_moves`), and informational ops don't.
+    fn calls_a_node(op: &ScheduledOperation) -> bool {
+        op.error.is_none()
+            && matches!(
+                op.operation,
+                OpType::Delete | OpType::Create | OpType::Clobber
+            )
+    }
+
+    /// Reports an op that calls no node (see `calls_a_node`) as `apply` does, and returns
+    /// what goes into the results for it.
+    fn report_unrun(op: ScheduledOperation) -> Vec<ScheduledOperation> {
+        let node_name = op.node.clone().map(|n| n.node_name).unwrap_or_default();
+        if let Some(err) = &op.error {
+            println!(
+                "{} {} {}: {}",
+                CROSS_EMOJI,
+                op.resource,
+                op.resource.name(),
+                err
+            );
+            return vec![op];
+        }
+        match op.operation {
+            OpType::Info => {
+                if !op.silent {
+                    println!(
+                        "{} {} on {}",
+                        op.operation.symbol(),
+                        op.resource.name(),
+                        node_name
+                    );
+                }
+                vec![op]
+            }
+            OpType::Unchanged => {
+                if !op.silent {
+                    println!(
+                        "{} {} {} unchanged on {}",
+                        op.operation.symbol(),
+                        op.resource,
+                        op.resource.name(),
+                        node_name
+                    );
+                }
+                vec![]
+            }
+            // run by `run_moves` after every stage
+            _ => vec![op],
+        }
+    }
+
+    /// Runs one delete or create of a plan on its node, as `apply` does for a real apply,
+    /// and prints its outcome. A pod create then writes its PVC home records.
+    async fn run_planned(
+        conns: &NodeClients,
+        admin: ClusterAdmin<'_>,
+        state: &ClusterState,
+        planned: PlannedOp,
+    ) -> Vec<ScheduledOperation> {
+        let mut op = planned.op;
+        let node_name = op
+            .node
+            .as_ref()
+            .map(|n| n.node_name.clone())
+            .unwrap_or_default();
+        if op.operation == OpType::Delete {
+            match Self::remove_existing(conns, admin, op.clone()).await {
+                Ok((_, stderr)) => {
+                    if !stderr.is_empty() {
+                        stderr
+                            .trim()
+                            .split("\n")
+                            .for_each(|line| eprintln!("{} - ERROR: {}", node_name, line));
+                    }
+                    if !op.silent {
+                        println!(
+                            "{} {} {} deleted on node {} ",
+                            op.operation.symbol(),
+                            op.resource,
+                            op.resource.name(),
+                            node_name
+                        );
+                    }
+                }
+                Err(err) => {
+                    println!(
+                        "{} failed to delete {} on node {}: {}",
+                        CROSS_EMOJI,
+                        op.resource.name(),
+                        node_name,
+                        err
+                    );
+                    op.error = Some(err.to_string());
+                }
+            }
+            return vec![op];
+        }
+
+        let applied = async {
+            if op.node.is_none() {
+                return Err(anyhow!("internal scheduler error: no node planned").into());
+            }
+            let client = conns
+                .find(&node_name)
+                .ok_or_else(|| anyhow!("no client for node {}", node_name))?;
+            let serialized =
+                serde_yaml::to_string(&op.resource).context("failed to serialize object")?;
+            apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
+        }
+        .await;
+        match applied {
+            Ok((_, stderr)) => {
+                if !stderr.is_empty() {
+                    stderr
+                        .trim()
+                        .split("\n")
+                        .for_each(|line| eprintln!("{} - ERROR: {}", node_name, line));
+                }
+                if !op.silent {
+                    println!(
+                        "{} {} {} {} on node {}",
+                        op.operation.symbol(),
+                        op.resource,
+                        &op.resource.name(),
+                        op.operation.applied(),
+                        node_name
+                    );
+                }
+                let mut ops = vec![op];
+                // `state` already holds the records: only the nodes need them
+                match Self::write_home_records(
+                    conns,
+                    admin,
+                    state,
+                    &planned.home_records,
+                    &node_name,
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok((failed, _)) => ops.extend(failed),
+                    Err(err) => {
+                        println!(
+                            "{} failed to record home node {}: {}",
+                            CROSS_EMOJI, node_name, err
+                        );
+                        ops.extend(planned.home_records.into_iter().map(|r| {
+                            ScheduledOperation::new(OpType::Clobber, r).error(err.to_string())
+                        }));
+                    }
+                }
+                ops
+            }
+            Err(err) => {
+                println!(
+                    "{} {} {} creation failed on node {}: {}",
+                    CROSS_EMOJI,
+                    op.resource,
+                    op.resource.name().name,
+                    node_name,
+                    err
+                );
+                op.error = Some(err.to_string());
+                vec![op]
+            }
+        }
+    }
+}
+
 #[async_trait(? Send)]
 impl Scheduler for DefaultScheduler {
     async fn schedule(
@@ -2517,11 +2828,18 @@ impl Scheduler for DefaultScheduler {
         dry_run: bool,
     ) -> Result<ScheduleResult, Box<dyn Error>> {
         let mut results = ScheduleResult { placements: vec![] };
+        if !dry_run {
+            let (plan, failed) = self.plan_all(conns, state, objects).await;
+            results.placements = self.execute_plan(conns, state, plan).await;
+            results.placements.extend(failed);
+            self.run_moves(conns, state, &mut results).await;
+            return Ok(results);
+        }
         let siblings = Self::claim_siblings(&objects);
         let objects = apply_order(objects);
         for object in objects {
             match self
-                .schedule_one(conns, state, object.clone(), &siblings, dry_run)
+                .schedule_one(conns, state, object.clone(), &siblings, false)
                 .await
             {
                 Ok(placements) => {
@@ -2543,9 +2861,6 @@ impl Scheduler for DefaultScheduler {
                     );
                 }
             }
-        }
-        if !dry_run {
-            self.run_moves(conns, state, &mut results).await;
         }
         Ok(results)
     }
@@ -3656,17 +3971,407 @@ volumes:
         assert_eq!(result.placements.len(), 3);
     }
 
+    /// Three mock nodes whose applies and removes take 50ms and are recorded in one
+    /// `CallTimes`; node-2 rejects applies containing `reject_on`.
+    fn timed_nodes(
+        reject_on: Option<&str>,
+    ) -> (
+        NodeClients,
+        ClusterState,
+        test_helpers::ssh_mocks::CallTimes,
+    ) {
+        use crate::test_helpers::ssh_mocks::CallTimes;
+        let times = CallTimes::default();
+        let (_, state, clients, _) = overlapping_nodes(None);
+        let conns = NodeClients {
+            clients: clients
+                .into_iter()
+                .map(|c| {
+                    let name = c.name.clone();
+                    let c = test_helpers::ssh_mocks::MockNodeClient::new(&name)
+                        .with_call_times(std::time::Duration::from_millis(50), times.clone());
+                    let c = match (reject_on, name.as_str()) {
+                        (Some(needle), "node-2") => c.rejecting_apply(needle),
+                        _ => c,
+                    };
+                    Box::new(c) as Box<dyn NodeClient>
+                })
+                .collect(),
+        };
+        (conns, state, times)
+    }
+
+    /// `n` single-pod Deployments `app-01`.., the one named `pinned` pinned to node-2.
+    fn single_pod_deployments(n: usize, pinned: Option<&str>) -> Vec<SupportedResources> {
+        let yaml = (1..=n)
+            .map(|i| {
+                let name = format!("app-{:02}", i);
+                let node_name = match pinned {
+                    Some(p) if p == name => "      nodeName: node-2\n",
+                    _ => "",
+                };
+                format!(
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: {name}, namespace: apps}}\nspec:\n  replicas: 1\n  selector: {{matchLabels: {{app.kubernetes.io/name: {name}}}}}\n  template:\n    metadata: {{labels: {{app.kubernetes.io/name: {name}}}}}\n    spec:\n{node_name}      containers: [{{name: c, image: busybox}}]\n"
+                )
+            })
+            .join("---\n");
+        fixed_up(&yaml)
+    }
+
     #[tokio::test]
-    async fn deployment_pods_are_still_placed_one_at_a_time() {
-        let (conns, mut state, _clients, overlap) = overlapping_nodes(None);
-        let deployment = fixed_up(
-            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: apps}\nspec:\n  replicas: 3\n  selector: {matchLabels: {app.kubernetes.io/name: web}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: web}}\n    spec:\n      containers: [{name: c, image: busybox}]\n",
-        );
-        dry_run_scheduler()
-            .schedule(&conns, &mut state, deployment, false)
+    async fn nodes_run_concurrently_and_at_most_4_per_node() {
+        let (conns, mut state, times) = timed_nodes(None);
+        let result = dry_run_scheduler()
+            .schedule(&conns, &mut state, single_pod_deployments(36, None), false)
             .await
             .unwrap();
-        assert_eq!(overlap.max_in_flight(), 1);
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert!(times.max_in_flight() > 3, "{}", times.max_in_flight());
+        for node in ["node-1", "node-2", "node-3"] {
+            assert!(times.max_on_node(node) <= NODE_CONCURRENCY, "{node}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_reaches_every_node_before_any_pod() {
+        let (conns, mut state, times) = timed_nodes(None);
+        let mut objects = single_pod_deployments(6, None);
+        objects.extend(fixed_up(
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: creds, namespace: apps}\nstringData: {password: one}\n",
+        ));
+        let result = dry_run_scheduler()
+            .schedule(&conns, &mut state, objects, false)
+            .await
+            .unwrap();
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let calls = times.calls();
+        let secrets: Vec<_> = calls
+            .iter()
+            .filter(|c| c.manifest.contains("kind: Secret"))
+            .collect();
+        let pods: Vec<_> = calls
+            .iter()
+            .filter(|c| c.manifest.contains("kind: Pod"))
+            .collect();
+        assert_eq!(secrets.len(), 3);
+        assert_eq!(pods.len(), 6);
+        let last_secret = secrets.iter().map(|c| c.end).max().unwrap();
+        let first_pod = pods.iter().map(|c| c.start).min().unwrap();
+        assert!(last_secret <= first_pod);
+    }
+
+    #[tokio::test]
+    async fn ops_on_one_object_stay_ordered_across_nodes() {
+        let (conns, mut state, times) = timed_nodes(None);
+        let pod = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: x, namespace: apps}\nspec:\n  containers: [{name: c, image: busybox}]\n",
+        )
+        .remove(0);
+        let node = |n: &str| state.nodes.iter().find(|s| s.node_name == n).cloned();
+        let name = pod.name();
+        let planned = |seq: usize, op: OpType, n: &str| PlannedOp {
+            op: ScheduledOperation::new(op, pod.clone()).node(node(n).unwrap()),
+            stage: pod.apply_rank(),
+            key: (pod.to_string(), name.namespace.clone(), name.name.clone()),
+            seq,
+            group: None,
+            home_records: vec![],
+        };
+        let plan = vec![
+            planned(0, OpType::Delete, "node-1"),
+            planned(1, OpType::Create, "node-2"),
+        ];
+
+        let result = dry_run_scheduler()
+            .execute_plan(&conns, &mut state, plan)
+            .await;
+
+        assert!(result.iter().all(|o| o.error.is_none()), "{:?}", result);
+        assert_eq!(
+            result
+                .iter()
+                .map(|o| o.operation.clone())
+                .collect::<Vec<_>>(),
+            [OpType::Delete, OpType::Create]
+        );
+        let calls = times.calls();
+        let delete = calls.iter().find(|c| c.node == "node-1").unwrap();
+        let create = calls.iter().find(|c| c.node == "node-2").unwrap();
+        assert_eq!(delete.op, "remove_resource_by_manifest");
+        assert_eq!(create.op, "apply_resource");
+        assert!(delete.end <= create.start);
+    }
+
+    /// Replaces a 2-replica Deployment with `strategy`, its old pods on node-1 (whose
+    /// calls take 50ms) and node-2 (150ms), and returns the timed pod deletes and creates.
+    async fn replace_two_replicas(
+        strategy: &str,
+    ) -> (
+        Vec<test_helpers::ssh_mocks::TimedCall>,
+        Vec<test_helpers::ssh_mocks::TimedCall>,
+    ) {
+        use crate::test_helpers::ssh_mocks::{CallTimes, MockNodeClient};
+        let times = CallTimes::default();
+        let ns_name = NamespacedName::new("foo", "foo-namespace");
+        let (pods, deployment) = create_deployment_fixtures(&ns_name, 2, 2, strategy);
+        let (_, mut state, _, _) = overlapping_nodes(None);
+        state.nodes[0] = state.nodes[0].clone().with_pod(&pods[0]);
+        state.nodes[1] = state.nodes[1].clone().with_pod(&pods[1]);
+        let conns = NodeClients {
+            clients: [("node-1", 50), ("node-2", 150), ("node-3", 50)]
+                .into_iter()
+                .map(|(n, ms)| {
+                    Box::new(
+                        MockNodeClient::new(n)
+                            .with_call_times(std::time::Duration::from_millis(ms), times.clone()),
+                    ) as Box<dyn NodeClient>
+                })
+                .collect(),
+        };
+
+        let result = dry_run_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                vec![SupportedResources::Deployment(deployment)],
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let calls = times.calls();
+        let deletes: Vec<_> = calls
+            .iter()
+            .filter(|c| c.op == "remove_resource_by_manifest")
+            .cloned()
+            .collect();
+        let creates: Vec<_> = calls
+            .iter()
+            .filter(|c| c.op == "apply_resource" && c.manifest.contains("kind: Pod"))
+            .cloned()
+            .collect();
+        assert_eq!(deletes.len(), 2, "{:?}", calls);
+        assert_eq!(creates.len(), 2, "{:?}", calls);
+        (deletes, creates)
+    }
+
+    #[tokio::test]
+    async fn recreate_removes_every_old_pod_before_starting_new_ones() {
+        let (deletes, creates) = replace_two_replicas("Recreate").await;
+        let last_delete = deletes.iter().map(|c| c.end).max().unwrap();
+        let first_create = creates.iter().map(|c| c.start).min().unwrap();
+        assert!(last_delete <= first_create);
+    }
+
+    #[tokio::test]
+    async fn rolling_update_starts_a_replica_once_its_old_pod_is_gone() {
+        let (deletes, creates) = replace_two_replicas("RollingUpdate").await;
+        let last_delete = deletes.iter().map(|c| c.end).max().unwrap();
+        let first_create = creates.iter().map(|c| c.start).min().unwrap();
+        assert!(first_create < last_delete);
+    }
+
+    #[tokio::test]
+    async fn a_failed_pod_is_reported_and_the_rest_apply() {
+        let (conns, mut state, _times) = timed_nodes(Some("app-07"));
+        let result = dry_run_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                single_pod_deployments(12, Some("app-07")),
+                false,
+            )
+            .await
+            .unwrap();
+        let pods: Vec<_> = result
+            .placements
+            .iter()
+            .filter(|p| matches!(p.resource, SupportedResources::Pod(_)))
+            .collect();
+        assert_eq!(pods.len(), 12);
+        let failed: Vec<_> = pods.iter().filter(|p| p.error.is_some()).collect();
+        assert_eq!(failed.len(), 1, "{:?}", failed);
+        assert!(failed[0].resource.name().name.contains("app-07"));
+        assert_eq!(failed[0].node.as_ref().unwrap().node_name, "node-2");
+        assert!(result.check().is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_ops_run_one_at_a_time() {
+        use crate::admin_session::testing::{ScriptedPrompt, sudo_ok};
+        use crate::test_helpers::ssh_mocks::{CallTimes, MockNodeClient, MockTransport};
+        let times = CallTimes::default();
+        let (_, mut state, _, _) = overlapping_nodes(None);
+        let transports: Vec<_> = (0..3)
+            .map(|_| {
+                let t = MockTransport::default();
+                t.push_events(sudo_ok("")); // password check
+                t.push_events(sudo_ok("applied\n"));
+                t.push_events(sudo_ok("applied\n"));
+                t
+            })
+            .collect();
+        let conns = NodeClients {
+            clients: transports
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    Box::new(
+                        MockNodeClient::new(&format!("node-{}", i + 1))
+                            .with_admin_transport(t.clone())
+                            .with_call_times(std::time::Duration::from_millis(50), times.clone()),
+                    ) as Box<dyn NodeClient>
+                })
+                .collect(),
+        };
+        let mut objects = fixed_up(include_str!("../hack/test-cluster-issuer.yaml"));
+        objects.extend(fixed_up(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: dns, namespace: skate}\ndata: {k: v}\n",
+        ));
+        let prompt = ScriptedPrompt::new(&["pw"]);
+        let scheduler = DefaultScheduler::with_admin_session(Arc::new(prompt.session()));
+
+        let result = scheduler
+            .schedule(&conns, &mut state, objects, false)
+            .await
+            .unwrap();
+
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        assert_eq!(result.placements.len(), 6);
+        assert_eq!(times.calls().len(), 6);
+        assert_eq!(times.max_admin(), 1);
+        assert_eq!(
+            prompt.prompts(),
+            vec!["sudo password for the admin user on cluster c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn planning_calls_no_node_and_orders_stages() {
+        let (conns, mut state, clients, _) = overlapping_nodes(None);
+        // the Deployment comes first: planning still puts the Secret before its pods
+        let objects = fixed_up(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: apps}\nspec:\n  replicas: 2\n  selector: {matchLabels: {app.kubernetes.io/name: web}}\n  template:\n    metadata: {labels: {app.kubernetes.io/name: web}}\n    spec:\n      containers: [{name: c, image: busybox}]\n---\napiVersion: v1\nkind: Secret\nmetadata: {name: creds, namespace: apps}\nstringData: {password: one}\n",
+        );
+        let secret_rank = objects[1].apply_rank();
+        let deployment_rank = objects[0].apply_rank();
+        assert!(secret_rank < deployment_rank);
+
+        let (ops, failed) = dry_run_scheduler()
+            .plan_all(&conns, &mut state, objects)
+            .await;
+
+        assert!(failed.is_empty(), "{:?}", failed);
+        for c in &clients {
+            assert!(c.calls().is_empty(), "{} was called", c.name);
+        }
+        let secrets: Vec<_> = ops
+            .iter()
+            .filter(|p| matches!(p.op.resource, SupportedResources::Secret(_)))
+            .collect();
+        let pods: Vec<_> = ops
+            .iter()
+            .filter(|p| matches!(p.op.resource, SupportedResources::Pod(_)))
+            .collect();
+        assert_eq!(secrets.len(), 3, "one Secret op per node");
+        assert_eq!(pods.len(), 2, "one op per replica");
+        assert!(secrets.iter().all(|p| p.stage == secret_rank));
+        assert!(pods.iter().all(|p| p.stage == deployment_rank));
+        assert!(pods.iter().all(|p| p.op.node.is_some()));
+        assert!(
+            secrets.iter().map(|p| p.seq).max() < pods.iter().map(|p| p.seq).min(),
+            "Secret ops come before the pods"
+        );
+        assert_eq!(
+            secrets[0].key,
+            (
+                "Secret".to_string(),
+                "apps".to_string(),
+                "creds".to_string()
+            )
+        );
+        assert!(ops.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    #[tokio::test]
+    async fn an_object_that_cant_be_planned_runs_none_of_its_ops() {
+        let (conns, mut state, clients, _) = overlapping_nodes(None);
+        let objects = fixed_up(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a, namespace: apps}\ndata: {k: v}\n---\napiVersion: v1\nkind: Pod\nmetadata: {name: huge, namespace: apps}\nspec:\n  containers:\n  - name: c\n    image: busybox\n    resources: {requests: {cpu: \"1000\"}}\n---\napiVersion: v1\nkind: ConfigMap\nmetadata: {name: b, namespace: apps}\ndata: {k: v}\n",
+        );
+
+        let (ops, failed) = dry_run_scheduler()
+            .plan_all(&conns, &mut state, objects)
+            .await;
+
+        assert_eq!(failed.len(), 1, "{:?}", failed);
+        assert!(matches!(failed[0].resource, SupportedResources::Pod(_)));
+        assert_eq!(failed[0].operation, OpType::Info);
+        assert!(failed[0].error.is_some());
+        assert!(
+            !ops.iter()
+                .any(|p| matches!(p.op.resource, SupportedResources::Pod(_))),
+            "no op of the failed pod is planned"
+        );
+        let configmaps: BTreeSet<_> = ops
+            .iter()
+            .filter(|p| matches!(p.op.resource, SupportedResources::ConfigMap(_)))
+            .map(|p| p.key.2.clone())
+            .collect();
+        assert_eq!(
+            configmaps,
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
+        for c in &clients {
+            assert!(c.calls().is_empty(), "{} was called", c.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_object_leaves_no_trace_in_the_planned_state() {
+        let conns = NodeClients { clients: vec![] };
+        let nodes = ["node-1", "node-2", "node-3"];
+        let mut state = pvc_state(&nodes);
+        // "huge" records the implicit PVC "data" in state, then finds no node
+        let objects = fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: huge, namespace: apps}\nspec:\n  containers:\n  - name: c\n    image: busybox\n    resources: {requests: {cpu: \"1000\"}}\n  volumes:\n  - {name: data, persistentVolumeClaim: {claimName: data}}\n---\napiVersion: v1\nkind: Pod\nmetadata: {name: small, namespace: apps}\nspec:\n  containers:\n  - {name: c, image: busybox}\n  volumes:\n  - {name: data, persistentVolumeClaim: {claimName: data}}\n",
+        );
+        let alone = {
+            let mut state = pvc_state(&nodes);
+            let (ops, _) = dry_run_scheduler()
+                .plan_all(&conns, &mut state, objects[1..].to_vec())
+                .await;
+            ops
+        };
+
+        let (ops, failed) = dry_run_scheduler()
+            .plan_all(&conns, &mut state, objects)
+            .await;
+
+        assert_eq!(failed.len(), 1, "{:?}", failed);
+        let summary = |ops: &[PlannedOp]| {
+            ops.iter()
+                .map(|p| {
+                    (
+                        p.key.clone(),
+                        p.op.operation.clone(),
+                        // ties between equal nodes are broken at random: pods only
+                        // need a node
+                        match p.op.resource {
+                            SupportedResources::Pod(_) => p.op.node.as_ref().map(|_| "any".into()),
+                            _ => p.op.node.as_ref().map(|n| n.node_name.clone()),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&ops), summary(&alone));
+        assert!(
+            ops.iter()
+                .any(|p| matches!(p.op.resource, SupportedResources::PersistentVolumeClaim(_))),
+            "the PVC is still planned for the pod that fits"
+        );
     }
 
     #[test]
