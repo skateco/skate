@@ -369,7 +369,8 @@ impl<D: DeleteDeps> Deleter<D> {
             }
             SupportedResources::CronJob(cron) => {
                 let ctrl = CronjobController::new(self.deps.get_db(), self.execer());
-                ctrl.delete(cron).await?;
+                ctrl.delete(cron, &PodController::new(self.execer()), grace_period)
+                    .await?;
             }
             SupportedResources::Secret(secret) => {
                 let ctrl = SecretController::new(self.execer());
