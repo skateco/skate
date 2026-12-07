@@ -10,4 +10,4 @@
 
 ## 3. End-to-end
 
-- [ ] 3.1 Upgrade home; re-run `hack/loadtest run home`; compare the cleanup `delete-namespace` time with 207 s.
+- [x] 3.1 Upgrade home; re-run `hack/loadtest run home`; compare the cleanup `delete-namespace` time with 207 s.
