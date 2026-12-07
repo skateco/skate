@@ -271,6 +271,33 @@ pub(crate) fn check_pvc_deletable(
         )
         .into());
     }
+    // a CronJob mounts it between runs too (cronjob-pvcs D4)
+    let crons: Vec<String> = state
+        .catalogue(None, &[ResourceType::CronJob], Some(namespace), None)
+        .into_iter()
+        .filter(|c| {
+            c.object
+                .manifest
+                .clone()
+                .and_then(|m| serde_yaml::from_value(m).ok())
+                .and_then(|cron| DefaultScheduler::cron_run_pod(&cron))
+                .is_some_and(|pod| crate::scheduler::pod_claims(&pod).iter().any(|c| c == name))
+        })
+        .map(|c| {
+            let node = c.nodes.first().map(|n| n.node_name.as_str()).unwrap_or("-");
+            format!("{}/{} on node {}", namespace, c.object.name.name, node)
+        })
+        .unique()
+        .collect();
+    if !crons.is_empty() {
+        return Err(anyhow!(
+            "PersistentVolumeClaim {}/{} is mounted by cronjob {}; delete the cronjob first",
+            namespace,
+            name,
+            crons.join(", ")
+        )
+        .into());
+    }
     // the home node and every node holding a stale copy keep volumes of the PVC
     let unreachable = |node: &str| {
         !state

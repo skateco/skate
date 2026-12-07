@@ -36,7 +36,7 @@ impl From<CronJobSummary> for CronListItem {
             name: c.name,
             schedule: c.schedule,
             timezone: c.time_zone.unwrap_or("<none>".to_string()),
-            suspend: "False".to_string(),
+            suspend: if c.suspend { "True" } else { "False" }.to_string(),
             active: "-".to_string(),
             last_schedule: "-".to_string(),
             age: age(c.created_at),

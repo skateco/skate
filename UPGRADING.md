@@ -15,8 +15,13 @@ replica, starting at `_0` even with one replica). Pods start with these new volu
 empty. Skate doesn't copy the old data or delete the old volume, so the old volume stays
 on its node until you remove it.
 
-Claims in DaemonSets and CronJobs aren't PVCs yet. They still mount the volume named
-after the `claimName`, so they keep their data.
+Claims in DaemonSets aren't PVCs. They still mount the volume named after the
+`claimName`, so they keep their data.
+
+CronJob claims became PVCs in a later release. After upgrading to it, the next apply of
+a CronJob moves its runs to a new, empty `skate-<namespace>_<claim>` volume; the old
+volume stays. Restore it the same way, deleting the CronJob in step 3
+(`skate delete cronjob -n web <name>`).
 
 ### Restoring a volume by hand
 

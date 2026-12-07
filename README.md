@@ -307,6 +307,11 @@ A move:
 4. starts the pod on the target, and
 5. makes the target the PVC's home node, and marks the old node's copy *stale*.
 
+A CronJob mounting `skate-movable` PVCs is placed the same way. Its move suspends it on
+the home node (stopping an active run), copies the volumes, removes it from the old node
+and creates it on the target; a failed copy resumes it on the home node. A PVC that both
+a pod and a CronJob mount, or two of either, doesn't move.
+
 The pod is down for the whole transfer, so a move of a large volume over a slow link
 takes a while. `skate apply --dry-run` and `skate cluster reschedule --dry-run` list each
 planned move with the volume size and the estimated time, and change nothing. Moves run
@@ -379,8 +384,20 @@ claim name in two namespaces never shares data. Each Deployment replica gets its
 `skate.io/claim` and `skate.io/uid-base`. A pod can only mount volumes of its own
 namespace.
 
-Claims in DaemonSets and CronJobs aren't PVCs yet: they still mount a plain podman
-volume named after the `claimName`, with plain `--userns=auto`.
+A CronJob's claims are PVCs too: every run mounts `skate-<namespace>_<claim>` in the
+PVC's UID block, and the CronJob runs on the PVC's home node (or moves with
+`skate-movable` volumes, like a pod). A PVC a CronJob mounts can't be deleted, even
+between runs.
+
+Claims in DaemonSets aren't PVCs, since a DaemonSet runs on every node and a PVC lives on
+one: they mount a plain podman volume named after the `claimName`, with plain
+`--userns=auto`, and `skate apply` prints a warning for each.
+
+### Suspending a CronJob
+
+`spec.suspend: true` stops a CronJob's timer and keeps its record; applying it again
+without it resumes the schedule. Unlike Kubernetes, which lets a running job finish,
+suspending also stops an active run, so its volumes are left still.
 
 ### Commands
 

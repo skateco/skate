@@ -744,7 +744,7 @@ mod tests {
                 name: name.clone(),
             })
             .await,
-            vec![scope("Some([PersistentVolumeClaim])", true, false)]
+            vec![scope("Some([PersistentVolumeClaim, CronJob])", true, false)]
         );
         // other deletes and cordons need no refresh at all
         assert!(

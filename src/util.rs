@@ -375,7 +375,7 @@ pub fn apply_play(
 /// Where the ConfigMap files for a play are written, like the played manifest.
 const CONFIGMAP_FILES_BASE: &str = "/tmp";
 
-const SUBUID_PATH: &str = "/etc/subuid";
+pub(crate) const SUBUID_PATH: &str = "/etc/subuid";
 
 /// A PVC volume a pod mounts: (volume, namespace, claim).
 type PvcVolume = (String, String, String);
@@ -448,15 +448,16 @@ fn ensure_pvc_volumes(
     Ok(())
 }
 
-pub(crate) fn apply_play_with_subuid(
+/// The `--userns` argument for playing `object` in mode `userns`, creating its PVC
+/// volumes first. A pod mounting PVC volumes runs in its PVC's pinned UID block, which
+/// must be one of this node's (read from `subuid_path`), unless it needs host identity.
+/// Shared by `kube play` of a pod and by cron runs (openspec cronjob-pvcs D3).
+pub(crate) fn pod_userns_arg(
     execer: &dyn ShellExec,
-    policy: &Policy,
+    userns: Option<UsernsMode>,
     object: &SupportedResources,
     subuid_path: &str,
-    configmaps: &[ConfigMap],
-) -> Result<(), Box<dyn Error>> {
-    let userns = admit_resource(policy, object)?;
-
+) -> Result<Option<String>, Box<dyn Error>> {
     let pinned = pinned_volumes(object)?;
     let userns_arg = match (userns, &pinned) {
         (Some(UsernsMode::Auto), Some((base, _))) => {
@@ -486,6 +487,18 @@ pub(crate) fn apply_play_with_subuid(
     if let Some((base, volumes)) = &pinned {
         ensure_pvc_volumes(execer, *base, volumes)?;
     }
+    Ok(userns_arg)
+}
+
+pub(crate) fn apply_play_with_subuid(
+    execer: &dyn ShellExec,
+    policy: &Policy,
+    object: &SupportedResources,
+    subuid_path: &str,
+    configmaps: &[ConfigMap],
+) -> Result<(), Box<dyn Error>> {
+    let userns = admit_resource(policy, object)?;
+    let userns_arg = pod_userns_arg(execer, userns, object, subuid_path)?;
 
     let file_path = write_manifest_to_file(&serde_yaml::to_string(object)?)?;
     // removed when dropped, after the play, whether it succeeded or not

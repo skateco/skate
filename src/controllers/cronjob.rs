@@ -7,7 +7,9 @@ use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::get_resource;
 use crate::supported_resources::SupportedResources;
 use crate::template;
-use crate::util::{NamespacedName, SkateLabels, get_skate_label_value, metadata_name};
+use crate::util::{
+    NamespacedName, SUBUID_PATH, SkateLabels, get_skate_label_value, metadata_name, pod_userns_arg,
+};
 use anyhow::anyhow;
 use k8s_openapi::api::batch::v1::CronJob;
 use serde_json::{Value, json};
@@ -24,11 +26,34 @@ pub struct CronjobController {
     // TODO - get the pod spec from the db
     db: SqlitePool,
     execer: Box<dyn ShellExec>,
+    /// The node's subuid file, which holds its pinned ID region for PVC volumes.
+    subuid_path: String,
+    /// Where the CronJob's systemd units are written.
+    units_dir: String,
 }
+
+const UNITS_DIR: &str = "/etc/systemd/system";
 
 impl CronjobController {
     pub fn new(db: SqlitePool, execer: Box<dyn ShellExec>) -> Self {
-        CronjobController { db, execer }
+        CronjobController {
+            db,
+            execer,
+            subuid_path: SUBUID_PATH.to_string(),
+            units_dir: UNITS_DIR.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_units_dir(mut self, dir: &str) -> Self {
+        self.units_dir = dir.to_string();
+        self
+    }
+
+    #[cfg(test)]
+    fn with_subuid_path(mut self, path: &str) -> Self {
+        self.subuid_path = path.to_string();
+        self
     }
 
     pub async fn apply(&self, cron_job: &CronJob, policy: &Policy) -> Result<(), Box<dyn Error>> {
@@ -56,9 +81,12 @@ impl CronjobController {
         let timezone = spec.time_zone.unwrap_or_default();
 
         let systemd_timer_schedule = cron_to_systemd(&spec.schedule, &timezone)?;
+        let suspended = spec.suspend.unwrap_or(false);
 
-        self.run(&ns_name.name, &ns_name.namespace, true, policy)
-            .await?;
+        if !suspended {
+            self.run(&ns_name.name, &ns_name.namespace, true, policy)
+                .await?;
+        }
 
         let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
 
@@ -72,7 +100,7 @@ impl CronjobController {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(format!("/etc/systemd/system/{}.service", &unit_name))?;
+            .open(format!("{}/{}.service", self.units_dir, &unit_name))?;
         file.write_all(output.as_bytes())?;
 
         ////////////////////////////////////////////////////
@@ -84,10 +112,14 @@ impl CronjobController {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(format!("/etc/systemd/system/{}.timer", &unit_name))?;
+            .open(format!("{}/{}.timer", self.units_dir, &unit_name))?;
         file.write_all(output.as_bytes())?;
 
         self.execer.exec("systemctl", &["daemon-reload"], None)?;
+        if suspended {
+            self.suspend(&ns_name, &unit_name)?;
+            return Ok(());
+        }
         self.execer.exec(
             "systemctl",
             &["enable", &format!("{}.timer", &unit_name)],
@@ -102,6 +134,28 @@ impl CronjobController {
             .execer
             .exec("systemctl", &["reset-failed", &unit_name], None);
 
+        Ok(())
+    }
+
+    /// Stops the CronJob's timer and any active run, and keeps the timer from starting at
+    /// boot. Unlike Kubernetes, an active run is stopped too, so a suspended CronJob
+    /// leaves its volumes still, eg for a volume move (openspec cronjob-pvcs D7).
+    fn suspend(&self, ns_name: &NamespacedName, unit_name: &str) -> Result<(), Box<dyn Error>> {
+        let timer = format!("{}.timer", unit_name);
+        self.execer.exec("systemctl", &["stop", &timer], None)?;
+        self.execer.exec("systemctl", &["disable", &timer], None)?;
+        // ends a run's `kube play -w`
+        self.execer.exec(
+            "systemctl",
+            &["stop", &format!("{}.service", unit_name)],
+            None,
+        )?;
+        // in case the run's pod outlived it; there is usually none
+        let _ = self.execer.exec(
+            "podman",
+            &["pod", "rm", "-f", &format!("crn-{}", ns_name)],
+            None,
+        );
         Ok(())
     }
 
@@ -178,6 +232,16 @@ impl CronjobController {
             return Err(anyhow!("cronjob has no pod spec").into());
         }
         let userns = admit_pod(policy, ns, &pod).map_err(|e| anyhow!(e))?;
+        // a run mounting PVC volumes gets them created and runs in their pinned UID
+        // block, as a played pod does (openspec cronjob-pvcs D3)
+        let userns_arg = pod_userns_arg(
+            self.execer.as_ref(),
+            Some(userns),
+            &SupportedResources::Pod(pod.clone()),
+            &self.subuid_path,
+        )
+        .map_err(|e| anyhow!(e.to_string()))?
+        .unwrap_or_default();
 
         let configmaps = resolve_configmaps(&self.db, pod.spec.as_ref(), ns).await?;
         // removed when dropped, after the play
@@ -193,7 +257,7 @@ impl CronjobController {
             "kube",
             "play",
             "--replace",
-            userns.podman_arg(),
+            &userns_arg,
             "--network",
             "skate",
         ];
@@ -368,6 +432,147 @@ spec:
         let calls = exec.podman_calls();
         assert_eq!(calls.len(), 1, "{:?}", calls);
         Ok(calls[0].clone())
+    }
+
+    /// Runs cronjob `web/backup` whose template mounts PVC volume `skate-web_data` with
+    /// UID base `base`, on a node with a pinned region and no such volume yet. Returns
+    /// every podman call.
+    async fn run_pvc_job(base: &str) -> Result<Vec<String>, SkateError> {
+        let cronjob: CronJob = serde_yaml::from_str(&format!(
+            r#"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {{name: backup, namespace: web}}
+spec:
+  schedule: "0 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels: {{skate.io/uid-base: "{}", pvc.skate.io/data: "true"}}
+        spec:
+          containers: [{{name: backup, image: busybox}}]
+          volumes:
+          - {{name: data, persistentVolumeClaim: {{claimName: skate-web_data}}}}
+"#,
+            base
+        ))
+        .unwrap();
+        let db = test_db().await;
+        resource::upsert_resource(
+            &db,
+            &resource::Resource {
+                name: "backup".to_string(),
+                namespace: "web".to_string(),
+                resource_type: resource::ResourceType::CronJob,
+                manifest: serde_json::to_value(&cronjob).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let subuid = dir.path().join("subuid");
+        std::fs::write(
+            &subuid,
+            "containers:165536:1000000\nskate-pinned:102400000:1048576\n",
+        )
+        .unwrap();
+        // `volume exists` fails: the volume is new
+        let exec = RecordingExec::default().fail_on("podman volume exists");
+        CronjobController::new(db, Box::new(exec.clone()))
+            .with_subuid_path(subuid.to_str().unwrap())
+            .run("backup", "web", true, &Policy::defaults_only(POLICY))
+            .await?;
+        Ok(exec.podman_calls())
+    }
+
+    /// Applies cronjob `web/backup`, with `suspend` set if given, and returns every
+    /// command run.
+    async fn apply_cronjob(suspend: Option<bool>) -> Vec<String> {
+        let mut cronjob: CronJob = serde_yaml::from_str(
+            r#"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: backup, namespace: web}
+spec:
+  schedule: "0 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers: [{name: backup, image: busybox}]
+"#,
+        )
+        .unwrap();
+        cronjob.spec.as_mut().unwrap().suspend = suspend;
+        let SupportedResources::CronJob(cronjob) =
+            SupportedResources::CronJob(cronjob).fixup().unwrap()
+        else {
+            unreachable!()
+        };
+        let db = test_db().await;
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let exec = RecordingExec::default();
+        CronjobController::new(db, Box::new(exec.clone()))
+            .with_units_dir(dir.path().to_str().unwrap())
+            .apply(&cronjob, &Policy::defaults_only(POLICY))
+            .await
+            .unwrap();
+        exec.calls()
+    }
+
+    #[tokio::test]
+    async fn suspended_cronjob_stops_its_timer_and_run_and_does_not_run() {
+        let calls = apply_cronjob(Some(true)).await;
+        assert_eq!(
+            calls,
+            [
+                "systemctl daemon-reload",
+                "systemctl stop skate-cronjob-backup.web.timer",
+                "systemctl disable skate-cronjob-backup.web.timer",
+                "systemctl stop skate-cronjob-backup.web.service",
+                "podman pod rm -f crn-backup.web",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unsuspended_cronjob_runs_and_starts_its_timer() {
+        for suspend in [None, Some(false)] {
+            let calls = apply_cronjob(suspend).await;
+            assert!(
+                calls[0].starts_with("podman kube play --replace --userns=auto"),
+                "{calls:?}"
+            );
+            assert_eq!(
+                &calls[1..4],
+                [
+                    "systemctl daemon-reload",
+                    "systemctl enable skate-cronjob-backup.web.timer",
+                    "systemctl start skate-cronjob-backup.web.timer",
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cronjob_run_creates_its_pvc_volume_and_plays_in_the_pinned_block() {
+        let calls = run_pvc_job("102401024").await.unwrap();
+        assert_eq!(
+            calls,
+            [
+                "podman volume exists skate-web_data",
+                "podman volume create --label skate.io/namespace=web --label skate.io/claim=data --label skate.io/uid-base=102401024 skate-web_data",
+                "podman kube play --replace --userns=auto:uidmapping=0:102401024:1024,gidmapping=0:102401024:1024 --network skate - -w",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cronjob_run_refuses_a_base_outside_the_pinned_region() {
+        let err = run_pvc_job("0").await.unwrap_err().to_string();
+        assert!(err.contains("UID base 0"), "{err}");
     }
 
     #[tokio::test]

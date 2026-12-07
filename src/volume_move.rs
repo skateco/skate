@@ -18,6 +18,7 @@ use crate::supported_resources::SupportedResources;
 use crate::util::hash_k8s_resource;
 use anyhow::anyhow;
 use async_trait::async_trait;
+use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::Pod;
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -42,8 +43,28 @@ pub struct VolumeMove {
     pub rate: u64,
     pub estimate_secs: u64,
     pub compression: Compression,
-    /// The pod running on the source, stopped before the copy.
-    pub stop: Option<Pod>,
+    /// What runs on the source and is stopped before the copy.
+    pub stop: Option<Stop>,
+}
+
+/// What a move stops on its source before copying (openspec cronjob-pvcs D6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stop {
+    /// A running pod: removed before the copy.
+    Pod(Box<Pod>),
+    /// A CronJob, as stored on the source: suspended before the copy, which also stops an
+    /// active run, and removed after it, before the CronJob is created on the target.
+    CronJob(Box<CronJob>),
+}
+
+impl Stop {
+    /// The object on the source, for reconciling the cluster state.
+    pub fn resource(&self) -> SupportedResources {
+        match self {
+            Stop::Pod(p) => SupportedResources::Pod((**p).clone()),
+            Stop::CronJob(c) => SupportedResources::CronJob((**c).clone()),
+        }
+    }
 }
 
 /// Where a [`VolumeMove`]'s size comes from.
@@ -221,13 +242,16 @@ fn now_rfc3339() -> String {
 
 type MoveResult = Result<(), Box<dyn Error>>;
 
-/// Runs one planned move (design D2):
-/// 1. check the transfer can run and measure the volumes, redoing the estimate, 2. stop the pod on the source, 3. mark the target as
+/// Runs one planned move of a pod or CronJob (design D2, cronjob-pvcs D6):
+/// 1. check the transfer can run and measure the volumes, redoing the estimate, 2. stop
+///    the pod on the source, or suspend the CronJob there, 3. mark the target as
 ///    the PVCs' move target on its own record, so its gateway accepts the import,
-/// 4. copy the volumes, 5. start the pod on the target, 6. switch the PVCs' home node
+/// 4. copy the volumes, then remove a CronJob from the source, 5. start the pod or
+///    CronJob on the target, 6. switch the PVCs' home node
 ///    on every reachable node, recording the measured rate and the source's stale copy.
 ///
-/// If a step before 6 fails, the pod is started on the source again and the PVCs keep
+/// If a step before 6 fails, the pod or CronJob is started on the source again (which
+/// resumes a suspended CronJob, or re-creates a removed one) and the PVCs keep
 /// their home node; the source volumes are never touched. Returns `op` with `error`
 /// set if the move failed.
 pub(crate) async fn run_move(
@@ -242,9 +266,11 @@ pub(crate) async fn run_move(
         return op;
     };
     let (source, target) = (mv.source.clone(), mv.target.clone());
+    let what = kind(&op.resource);
     let fail = |op: &mut ScheduledOperation, e: String| {
         let e = format!(
-            "move of pod {} from {} to {} failed: {}",
+            "move of {} {} from {} to {} failed: {}",
+            kind(&op.resource),
             op.resource.name(),
             source,
             target,
@@ -266,7 +292,10 @@ pub(crate) async fn run_move(
             );
             return op;
         }
-        fail(&mut op, format!("{}; the pod stays on {}", e, mv.source));
+        fail(
+            &mut op,
+            format!("{}; the {} stays on {}", e, what, mv.source),
+        );
         return op;
     }
     // the plan assumed the requested size; the source measured what is really there
@@ -275,8 +304,9 @@ pub(crate) async fn run_move(
         op.volume_move = Some(mv.clone());
     }
     println!(
-        "{} moving pod {}: {}",
+        "{} moving {} {}: {}",
         op.operation.symbol(),
+        kind(&op.resource),
         op.resource.name(),
         mv.describe()
     );
@@ -289,15 +319,16 @@ pub(crate) async fn run_move(
                 fail(
                     &mut op,
                     format!(
-                        "the pod runs on {}, but recording its new home node failed: {}",
-                        mv.target, e
+                        "the {} runs on {}, but recording its new home node failed: {}",
+                        what, mv.target, e
                     ),
                 );
                 return op;
             }
             println!(
-                "{} pod {} moved to {} in {}",
+                "{} {} {} moved to {} in {}",
                 op.operation.symbol(),
+                kind(&op.resource),
                 op.resource.name(),
                 mv.target,
                 human_duration(started.elapsed().as_secs())
@@ -307,7 +338,12 @@ pub(crate) async fn run_move(
         Err(e) => {
             let restarted = start_on(conns, admin, state, &op.resource, &mv.source).await;
             let e = match restarted {
-                Ok(()) => format!("{}; the pod runs on {} again", e, mv.source),
+                Ok(()) => format!(
+                    "{}; the {} runs on {} again",
+                    e,
+                    kind(&op.resource),
+                    mv.source
+                ),
                 Err(r) => format!(
                     "{}; restarting it on {} failed too, the next apply retries: {}",
                     e, mv.source, r
@@ -328,15 +364,27 @@ async fn copy_and_start(
     op: &ScheduledOperation,
     mv: &VolumeMove,
 ) -> Result<u64, String> {
-    if let Some(stop) = &mv.stop {
-        let pod = SupportedResources::Pod(stop.clone());
-        on_node(conns, &mv.source, |c| async move {
-            let manifest = serde_yaml::to_string(&pod)?;
-            remove_on_node(c, admin, &pod, &manifest).await.map(|_| ())
-        })
-        .await
-        .map_err(|e| format!("stopping the pod on {}: {}", mv.source, e))?;
-        let _ = state.reconcile_object_deletion(&SupportedResources::Pod(stop.clone()), &mv.source);
+    match &mv.stop {
+        Some(Stop::Pod(pod)) => {
+            let pod = SupportedResources::Pod((**pod).clone());
+            remove_from(conns, admin, &mv.source, &pod)
+                .await
+                .map_err(|e| format!("stopping the pod on {}: {}", mv.source, e))?;
+            let _ = state.reconcile_object_deletion(&pod, &mv.source);
+        }
+        // suspended, not removed, so a failed copy only has to resume it (D6)
+        Some(Stop::CronJob(cron)) => {
+            let suspended = SupportedResources::CronJob(suspended(cron));
+            on_node(conns, &mv.source, |c| async move {
+                let manifest = serde_yaml::to_string(&suspended)?;
+                apply_on_node(c, admin, &suspended, &manifest)
+                    .await
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|e| format!("suspending the cronjob on {}: {}", mv.source, e))?;
+        }
+        None => {}
     }
 
     for claim in &mv.claims {
@@ -361,10 +409,54 @@ async fn copy_and_start(
 
     let bytes = transfer.send(conns, mv).await?;
 
+    if let Some(Stop::CronJob(cron)) = &mv.stop {
+        let cron = SupportedResources::CronJob((**cron).clone());
+        remove_from(conns, admin, &mv.source, &cron)
+            .await
+            .map_err(|e| format!("removing the cronjob from {}: {}", mv.source, e))?;
+        let _ = state.reconcile_object_deletion(&cron, &mv.source);
+    }
+
     start_on(conns, admin, state, &op.resource, &mv.target)
         .await
-        .map_err(|e| format!("starting the pod on {}: {}", mv.target, e))?;
+        .map_err(|e| {
+            format!(
+                "starting the {} on {}: {}",
+                kind(&op.resource),
+                mv.target,
+                e
+            )
+        })?;
     Ok(bytes)
+}
+
+/// `pod` or `cronjob`, for messages about the moved object.
+fn kind(resource: &SupportedResources) -> String {
+    resource.to_string().to_lowercase()
+}
+
+/// `cron` with `spec.suspend: true`, rehashed: applied on a node, it stops the
+/// CronJob's timer and any active run, and keeps its record (D7).
+fn suspended(cron: &CronJob) -> CronJob {
+    let mut cron = cron.clone();
+    cron.spec.get_or_insert_with(Default::default).suspend = Some(true);
+    hash_k8s_resource(&mut cron);
+    cron
+}
+
+async fn remove_from(
+    conns: &NodeClients,
+    admin: ClusterAdmin<'_>,
+    node: &str,
+    resource: &SupportedResources,
+) -> Result<(), String> {
+    on_node(conns, node, |c| async move {
+        let manifest = serde_yaml::to_string(resource)?;
+        remove_on_node(c, admin, resource, &manifest)
+            .await
+            .map(|_| ())
+    })
+    .await
 }
 
 /// Step 6 of [`run_move`]: every PVC of the move gets `target` as its home node on
@@ -405,7 +497,12 @@ async fn switch_home(
         )
         .await?;
     }
-    if let SupportedResources::Pod(pod) = &op.resource {
+    let pod = match &op.resource {
+        SupportedResources::Pod(pod) => Some(pod.clone()),
+        SupportedResources::CronJob(cron) => DefaultScheduler::cron_run_pod(cron),
+        _ => None,
+    };
+    if let Some(pod) = &pod {
         let failed =
             DefaultScheduler::record_home_node(conns, admin, state, pod, &mv.target, false).await?;
         if let Some(f) = failed.first() {

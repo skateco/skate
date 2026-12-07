@@ -29,7 +29,7 @@ use crate::util::{
     CROSS_EMOJI, NamespacedName, SkateLabels, hash_k8s_resource, metadata_name, pod_template_hash,
     set_template_hash_label,
 };
-use crate::volume_move::{NodeTransfer, SizeSource, VolumeMove, VolumeTransfer, run_move};
+use crate::volume_move::{NodeTransfer, SizeSource, Stop, VolumeMove, VolumeTransfer, run_move};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use colored::Colorize;
@@ -316,6 +316,26 @@ impl DefaultScheduler {
         hash
     }
 
+    /// A warning for each claim `ds` mounts: DaemonSet claims aren't PVCs, so each node's
+    /// pod mounts a plain podman volume named after the claim (cronjob-pvcs D5).
+    fn daemonset_claim_warnings(ds: &DaemonSet) -> Vec<String> {
+        let name = metadata_name(ds);
+        ds.spec
+            .as_ref()
+            .and_then(|s| s.template.spec.as_ref())
+            .map(claim_names)
+            .unwrap_or_default()
+            .into_iter()
+            .unique()
+            .map(|claim| {
+                format!(
+                    "warning: DaemonSet {}/{} mounts claim {} as a plain podman volume on each node; DaemonSet claims aren't PersistentVolumeClaims, so the volume is shared with other namespaces using that name and gets no stable owner",
+                    name.namespace, name.name, claim
+                )
+            })
+            .collect()
+    }
+
     fn plan_daemonset(state: &ClusterState, ds: &DaemonSet) -> Result<ApplyPlan, Box<dyn Error>> {
         let mut ds = ds.clone();
         let daemonset_name = ds
@@ -332,6 +352,9 @@ impl DefaultScheduler {
             Some(&daemonset_name),
         );
         ds.metadata.generation = Some(Self::next_generation(existing_daemonset.first()));
+        for warning in Self::daemonset_claim_warnings(&ds) {
+            eprintln!("{}", warning);
+        }
         let template_hash =
             Self::stamp_template_hash(&mut ds.metadata, ds.spec.as_ref().map(|s| &s.template));
 
@@ -723,7 +746,7 @@ impl DefaultScheduler {
                 let mut ops = vec![];
                 match existing_pod {
                     Some((pod_info, node)) if node.node_name == mv.source => {
-                        mv.stop = Some(pod_info.into());
+                        mv.stop = Some(Stop::Pod(Box::new(pod_info.into())));
                     }
                     Some(_) => ops.push(op(OpType::Delete, existing_node)),
                     None => {}
@@ -783,46 +806,138 @@ impl DefaultScheduler {
                     .labels,
                 &template_hash,
             );
+            // the runs mount the claims' PVC volumes (cronjob-pvcs D1)
+            Self::bind_template_claims(state, &name.namespace, template)?;
         }
-        // Sanitise manifest since we'll be running that later via kube play
-        // - only 1 replica
-        let mut actions = vec![];
 
         let new_hash = hash_k8s_resource(&mut new_cron);
+        let existing_node = existing_cron
+            .and_then(|c| c.nodes.first())
+            .map(|n| (*n).clone());
 
-        let op_types = match existing_cron {
-            Some(existing_cron) => {
-                let node = existing_cron
-                    .nodes
-                    .first()
-                    .ok_or(anyhow!("not even one node on existing cron catalogue item"))?;
-                if existing_cron.object.manifest_hash == new_hash && node.schedulable() {
-                    vec![(OpType::Unchanged, Some(node))]
-                } else {
-                    vec![(OpType::Delete, Some(node)), (OpType::Create, None)]
+        // placed like a pod mounting the same PVCs (cronjob-pvcs D2); when it can't be
+        // placed, the existing CronJob is left in place
+        let placement = match Self::cron_run_pod(&new_cron) {
+            Some(pod) => match Self::pvc_placement(state, &pod) {
+                Ok(p) => p,
+                Err(e) => {
+                    let op = ScheduledOperation::new(
+                        OpType::Info,
+                        SupportedResources::CronJob(new_cron),
+                    )
+                    .error(e);
+                    return Ok(ApplyPlan {
+                        actions: HashMap::from([(name, vec![op])]),
+                    });
                 }
-            }
-            None => {
-                vec![(OpType::Create, None)]
-            }
+            },
+            None => Placement::Free,
         };
-        op_types.into_iter().for_each(|(op_type, node)| {
-            actions.push(ScheduledOperation {
-                operation: op_type,
-                resource: SupportedResources::CronJob(new_cron.clone()),
-                node: node.cloned().cloned(),
-                error: None,
-                silent: false,
-                volume_move: None,
-            })
+
+        let unchanged = existing_cron.is_some_and(|c| {
+            let node = c.nodes.first();
+            c.object.manifest_hash == new_hash
+                && node.is_some_and(|n| n.schedulable())
+                && match &placement {
+                    Placement::Home(home) => node.is_some_and(|n| n.node_name == home.node_name),
+                    Placement::Move(..) => false,
+                    Placement::Free => true,
+                }
         });
 
-        // check if we have an existing cronjob for this
-        // if so compare hashes, if differ then create, otherwise no change
+        let op = |operation: OpType, node: Option<NodeState>| {
+            let mut op =
+                ScheduledOperation::new(operation, SupportedResources::CronJob(new_cron.clone()));
+            op.node = node;
+            op
+        };
+        let actions = match (unchanged, placement) {
+            (true, _) => vec![op(OpType::Unchanged, existing_node)],
+            (false, Placement::Move(mut mv, target)) => {
+                // the move suspends and removes a CronJob on the source itself; one
+                // elsewhere goes now
+                let mut ops = vec![];
+                match (existing_cron, &existing_node) {
+                    (Some(c), Some(n)) if n.node_name == mv.source => {
+                        let stored = c
+                            .object
+                            .manifest
+                            .clone()
+                            .and_then(|m| serde_yaml::from_value::<CronJob>(m).ok())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "cronjob {} has no stored manifest on {}",
+                                    name,
+                                    n.node_name
+                                )
+                            })?;
+                        mv.stop = Some(Stop::CronJob(Box::new(stored)));
+                    }
+                    (_, Some(n)) => ops.push(op(OpType::Delete, Some(n.clone()))),
+                    _ => {}
+                }
+                let mut m = op(OpType::Move, Some(target));
+                m.volume_move = Some(mv);
+                ops.push(m);
+                ops
+            }
+            (false, placement) => {
+                let home = match placement {
+                    Placement::Home(n) => Some(n),
+                    _ => None,
+                };
+                match existing_node {
+                    Some(n) => vec![op(OpType::Delete, Some(n)), op(OpType::Create, home)],
+                    None => vec![op(OpType::Create, home)],
+                }
+            }
+        };
 
         Ok(ApplyPlan {
             actions: HashMap::from([(name, actions)]),
         })
+    }
+
+    /// Binds the claims of a CronJob's pod `template` in namespace `ns` to their PVC
+    /// volumes, as [`Self::bind_claims`] does for a pod: the stored template then carries
+    /// the volume names and labels each run is played with (cronjob-pvcs D1).
+    fn bind_template_claims(
+        state: &ClusterState,
+        ns: &str,
+        template: &mut PodTemplateSpec,
+    ) -> Result<(), Box<dyn Error>> {
+        let meta = template.metadata.get_or_insert_with(Default::default);
+        let mut pod = Pod {
+            metadata: ObjectMeta {
+                namespace: Some(ns.to_string()),
+                labels: meta.labels.take(),
+                ..Default::default()
+            },
+            spec: template.spec.take(),
+            status: None,
+        };
+        let bound = Self::bind_claims(state, &mut pod, None);
+        meta.labels = pod.metadata.labels;
+        template.spec = pod.spec;
+        bound
+    }
+
+    /// The pod a run of `cron` starts, as the node builds it, with the template's labels
+    /// (so its PVC labels) and named like the run's podman pod, `crn-<name>.<ns>`.
+    pub(crate) fn cron_run_pod(cron: &CronJob) -> Option<Pod> {
+        let name = metadata_name(cron);
+        let template = &cron.spec.as_ref()?.job_template.spec.as_ref()?.template;
+        template.spec.as_ref()?;
+        let mut pod = crate::admission::cronjob_pod(
+            &cron.metadata,
+            template,
+            &format!("crn-{}.{}", name.name, name.namespace),
+        );
+        pod.metadata
+            .labels
+            .get_or_insert_with(Default::default)
+            .insert(SkateLabels::Name.to_string(), format!("crn-{}", name.name));
+        Some(pod)
     }
 
     fn plan_secret(state: &ClusterState, secret: &Secret) -> Result<ApplyPlan, Box<dyn Error>> {
@@ -1407,6 +1522,13 @@ impl DefaultScheduler {
                 metadata_name(d).namespace,
                 d.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
             ),
+            SupportedResources::CronJob(c) => (
+                metadata_name(c).namespace,
+                c.spec
+                    .as_ref()
+                    .and_then(|s| s.job_template.spec.as_ref())
+                    .and_then(|s| s.template.spec.as_ref()),
+            ),
             _ => return None,
         };
         Some((ns, claim_names(spec?).into_iter().collect()))
@@ -1709,22 +1831,48 @@ impl DefaultScheduler {
 
         // A PVC's volumes all live on its home node, so a pod can move only if no other
         // pod mounts its PVCs (eg the other replicas of a Deployment).
-        let shared: Vec<String> = state
+        // A CronJob's runs and the CronJob itself count too, except the CronJob being
+        // placed and its own active run (cronjob-pvcs D6).
+        let cronjob_label = SkateLabels::Cronjob.to_string();
+        let own_cronjob = pod
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(&cronjob_label))
+            .cloned();
+        let mut shared: Vec<String> = state
             .nodes
             .iter()
             .flat_map(|n| n.filter_pods(&|p| p.namespace() == ns && p.name != pod_name))
+            .filter(|p| {
+                own_cronjob.is_none() || p.labels.get(&cronjob_label) != own_cronjob.as_ref()
+            })
             .filter(|p| {
                 labels_claims(p.labels.keys().map(String::as_str))
                     .iter()
                     .any(|c| claims.contains(c))
             })
-            .map(|p| p.name)
+            .map(|p| format!("pod {}", p.name))
             .collect();
+        shared.extend(
+            state
+                .catalogue(None, &[ResourceType::CronJob], Some(&ns), None)
+                .into_iter()
+                .filter(|c| own_cronjob.as_deref() != Some(c.object.name.name.as_str()))
+                .filter_map(|c| {
+                    let cron: CronJob = serde_yaml::from_value(c.object.manifest.clone()?).ok()?;
+                    let run = Self::cron_run_pod(&cron)?;
+                    pod_claims(&run)
+                        .iter()
+                        .any(|c| claims.contains(c))
+                        .then(|| format!("cronjob {}", c.object.name))
+                }),
+        );
         if !shared.is_empty() {
             return match home_total {
                 Some(_) => Ok(Placement::Home(home_node)),
                 None => Err(why(&format!(
-                    "can't take it, and its volumes can't move because pods {} also mount them",
+                    "can't take it, and its volumes can't move because {} also mount them",
                     shared.join(", ")
                 ))),
             };
@@ -1928,28 +2076,36 @@ impl DefaultScheduler {
                                             }
                                         }
                                     }
+                                    // scheduled as the pod its runs start; an earlier
+                                    // operation may have given its PVCs a home node too
                                     SupportedResources::CronJob(ref cron) => {
-                                        // What we currently care about is what the pod spec is
-                                        // for the job. So we make a pseudo pod and use that to schedule
-                                        let pod_spec = cron
-                                            .spec
-                                            .as_ref()
-                                            .and_then(|s| s.job_template.spec.clone())
-                                            .and_then(|s| s.template.spec);
-                                        if let Some(pod_spec) = pod_spec {
-                                            let pod = Pod {
-                                                metadata: cron.metadata.clone(),
-                                                spec: Some(pod_spec),
-                                                status: None,
-                                            };
-
-                                            self.pod_scheduler.choose_node(&state.nodes, &pod)
-                                        } else {
+                                        let Some(pod) = Self::cron_run_pod(cron) else {
                                             return Err(anyhow!(
                                                 "failed to find pod spec in cron job {}",
                                                 cron.metadata.name.clone().unwrap_or_default()
                                             )
                                             .into());
+                                        };
+                                        match Self::pvc_home(state, &pod) {
+                                            Ok(Some(home)) => NodeSelection {
+                                                selected: Some(home),
+                                                rejected: vec![],
+                                            },
+                                            Ok(None) => {
+                                                self.pod_scheduler.choose_node(&state.nodes, &pod)
+                                            }
+                                            Err(e) => {
+                                                println!(
+                                                    "{} {} {}: {}",
+                                                    CROSS_EMOJI,
+                                                    op.resource,
+                                                    op.resource.name(),
+                                                    e
+                                                );
+                                                op.error = Some(e);
+                                                result.push(op.clone());
+                                                continue;
+                                            }
                                         }
                                     }
                                     _ => {
@@ -2001,10 +2157,10 @@ impl DefaultScheduler {
                                     node_name
                                 );
                             }
-                            if let SupportedResources::Pod(ref pod) = op.resource {
+                            if let Some(pod) = Self::mounting_pod(&op.resource) {
                                 result.extend(
                                     Self::record_home_node(
-                                        conns, admin, state, pod, &node_name, true,
+                                        conns, admin, state, &pod, &node_name, true,
                                     )
                                     .await?,
                                 );
@@ -2044,10 +2200,10 @@ impl DefaultScheduler {
                                     );
                                 }
                                 result.push(op.clone());
-                                if let SupportedResources::Pod(ref pod) = op.resource {
+                                if let Some(pod) = Self::mounting_pod(&op.resource) {
                                     result.extend(
                                         Self::record_home_node(
-                                            conns, admin, state, pod, &node_name, false,
+                                            conns, admin, state, &pod, &node_name, false,
                                         )
                                         .await?,
                                     );
@@ -2075,15 +2231,14 @@ impl DefaultScheduler {
                         };
                         if dry_run {
                             if let Some(stop) = &mv.stop {
-                                let _ = state.reconcile_object_deletion(
-                                    &SupportedResources::Pod(stop.clone()),
-                                    &mv.source,
-                                );
+                                let _ =
+                                    state.reconcile_object_deletion(&stop.resource(), &mv.source);
                             }
                             let _ = state.reconcile_object_creation(&op.resource, &mv.target)?;
                             println!(
-                                "{} pod {} would move: {}",
+                                "{} {} {} would move: {}",
                                 op.operation.symbol(),
+                                op.resource.to_string().to_lowercase(),
                                 op.resource.name(),
                                 mv.describe()
                             );
@@ -2121,6 +2276,16 @@ impl DefaultScheduler {
             }
         }
         Ok(result)
+    }
+
+    /// The pod whose PVCs `resource` mounts: a pod itself, or the pod a CronJob's runs
+    /// start.
+    fn mounting_pod(resource: &SupportedResources) -> Option<Pod> {
+        match resource {
+            SupportedResources::Pod(p) => Some(p.clone()),
+            SupportedResources::CronJob(c) => Self::cron_run_pod(c),
+            _ => None,
+        }
     }
 
     /// Gives every PVC `pod` mounts that has no home node yet `node_name` as its home,
@@ -4342,7 +4507,7 @@ volumes:
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("can't move because pods"),
+                .contains("can't move because pod dpl-db-"),
             "{:?}",
             failures
         );
@@ -5059,5 +5224,356 @@ volumes:
                 "Deployment"
             ]
         );
+    }
+
+    /// CronJobs mounting PVCs (openspec change `cronjob-pvcs`).
+    mod cronjob_pvcs {
+        use super::*;
+
+        fn cron_yaml(image: &str, claims: &[&str]) -> String {
+            let volumes: String = claims
+                .iter()
+                .map(|c| {
+                    format!(
+                        "          - {{name: {c}, persistentVolumeClaim: {{claimName: {c}}}}}\n"
+                    )
+                })
+                .collect();
+            format!(
+                "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: backup, namespace: web}}\nspec:\n  schedule: '0 * * * *'\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - {{name: job, image: {image}}}\n          volumes:\n{volumes}"
+            )
+        }
+
+        fn template(cron: &CronJob) -> PodTemplateSpec {
+            cron.spec
+                .clone()
+                .unwrap()
+                .job_template
+                .spec
+                .unwrap()
+                .template
+        }
+
+        /// The CronJobs a plan creates, with their node.
+        fn created_crons(result: &ScheduleResult) -> Vec<(CronJob, String)> {
+            result
+                .placements
+                .iter()
+                .filter(|op| op.error.is_none() && op.operation == OpType::Create)
+                .filter_map(|op| match (&op.resource, &op.node) {
+                    (SupportedResources::CronJob(c), Some(n)) => {
+                        Some((c.clone(), n.node_name.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn homed_state(home: &str) -> ClusterState {
+            let mut state = pvc_state(&["node-1", "node-2"]);
+            for n in ["node-1", "node-2"] {
+                with_record(
+                    &mut state,
+                    n,
+                    pvc_record_item("data", "web", BASE, Some(home)),
+                );
+            }
+            state
+        }
+
+        #[tokio::test]
+        async fn cronjob_claim_gets_an_implicit_pvc_and_is_bound_to_its_volume() {
+            let mut state = pvc_state(&["node-1", "node-2"]);
+            let result = dry_apply(&mut state, &cron_yaml("busybox", &["data"])).await;
+            assert!(result.failures().is_empty(), "{:?}", result.failures());
+            let record = &records(&state, "node-1")[0];
+            assert_eq!(record.metadata.name.as_deref(), Some("data"));
+            let crons = created_crons(&result);
+            assert_eq!(crons.len(), 1, "{:?}", result.placements);
+            let t = template(&crons[0].0);
+            assert_eq!(
+                claim_names_of(&Pod {
+                    spec: t.spec.clone(),
+                    ..Default::default()
+                }),
+                ["skate-web_data"]
+            );
+            let labels = t.metadata.unwrap().labels.unwrap();
+            assert_eq!(
+                labels.get("pvc.skate.io/data").map(String::as_str),
+                Some("true")
+            );
+            assert_eq!(
+                labels.get(UID_BASE_LABEL).cloned(),
+                pvc_uid_base(record).map(|b| b.to_string())
+            );
+            // the first create gives the PVC its home node, on every node
+            for n in ["node-1", "node-2"] {
+                assert_eq!(
+                    pvc_home_node(&records(&state, n)[0]),
+                    Some(crons[0].1.as_str())
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn cronjob_mounting_pvcs_with_different_bases_is_refused() {
+            let mut state = pvc_state(&["node-1"]);
+            with_record(
+                &mut state,
+                "node-1",
+                pvc_record_item("a", "web", BASE, None),
+            );
+            with_record(
+                &mut state,
+                "node-1",
+                pvc_record_item("b", "web", BASE + crate::storage::UID_BLOCK, None),
+            );
+            let result = dry_apply(&mut state, &cron_yaml("busybox", &["a", "b"])).await;
+            let failures = result.failures();
+            assert_eq!(failures.len(), 1, "{:?}", result.placements);
+            assert!(
+                failures[0]
+                    .error
+                    .clone()
+                    .unwrap()
+                    .contains("different UID bases")
+            );
+            assert!(created_crons(&result).is_empty());
+        }
+
+        #[tokio::test]
+        async fn edited_cronjob_is_recreated_on_its_home_node() {
+            let mut state = homed_state("node-2");
+            let first = dry_apply(&mut state, &cron_yaml("busybox", &["data"])).await;
+            assert_eq!(created_crons(&first)[0].1, "node-2");
+            let edited = dry_apply(&mut state, &cron_yaml("alpine", &["data"])).await;
+            assert!(edited.failures().is_empty(), "{:?}", edited.failures());
+            let crons = created_crons(&edited);
+            assert_eq!(crons.len(), 1);
+            assert_eq!(crons[0].1, "node-2");
+            let unchanged = dry_apply(&mut state, &cron_yaml("alpine", &["data"])).await;
+            assert!(
+                created_crons(&unchanged).is_empty(),
+                "{:?}",
+                unchanged.placements
+            );
+        }
+
+        #[tokio::test]
+        async fn cronjob_with_a_cordoned_local_home_fails_and_plans_no_delete() {
+            let mut state = homed_state("node-2");
+            let first = dry_apply(&mut state, &cron_yaml("busybox", &["data"])).await;
+            assert!(first.failures().is_empty());
+            cordon(&mut state, "node-2");
+            let SupportedResources::CronJob(cron) =
+                fixed_up(&cron_yaml("alpine", &["data"])).remove(0)
+            else {
+                unreachable!()
+            };
+            let plan = DefaultScheduler::plan_cronjob(&state, &cron).unwrap();
+            let ops = plan.actions.values().next().unwrap();
+            assert_eq!(ops.len(), 1, "{ops:?}");
+            assert_eq!(ops[0].operation, OpType::Info);
+            let err = ops[0].error.clone().unwrap();
+            assert!(
+                err.contains("web/data lives on node node-2, which is cordoned"),
+                "{err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn pod_sharing_a_movable_pvc_with_a_cronjob_stays_home() {
+            let mut state = movable_state(&["db-data"], "eager", Some("moveMargin: \"10\""));
+            running_pod(&mut state, "db", &["db-data"]).await;
+            let r = dry_apply(&mut state, &cron_yaml("busybox", &["db-data"])).await;
+            assert!(r.failures().is_empty(), "{:?}", r.failures());
+            busy(&mut state, "slop", 3);
+            let result = dry_apply(&mut state, &pod_yaml("db", "alpine", &["db-data"])).await;
+            assert!(result.failures().is_empty(), "{:?}", result.failures());
+            assert!(moves(&result).is_empty(), "{:?}", result.placements);
+            assert_eq!(created_pods(&result)[0].1, "slop");
+        }
+
+        #[tokio::test]
+        async fn cronjob_moves_off_a_cordoned_home_with_its_run_active() {
+            let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+            let r = dry_apply(&mut state, &cron_yaml("busybox", &["db-data"])).await;
+            assert!(r.failures().is_empty(), "{:?}", r.failures());
+            assert_eq!(created_crons(&r)[0].1, "slop");
+            // an active run of the CronJob itself doesn't block its move
+            let mut run = DefaultScheduler::cron_run_pod(&created_crons(&r)[0].0).unwrap();
+            run.metadata.name = Some("crn-backup.web".into());
+            state
+                .reconcile_object_creation(&SupportedResources::Pod(run), "slop")
+                .unwrap();
+            mark_running(&mut state);
+            cordon(&mut state, "slop");
+            let result = dry_apply(&mut state, &cron_yaml("alpine", &["db-data"])).await;
+            assert!(result.failures().is_empty(), "{:?}", result.failures());
+            let m = moves(&result);
+            assert_eq!(m.len(), 1, "{:?}", result.placements);
+            assert!(matches!(m[0].resource, SupportedResources::CronJob(_)));
+            let mv = m[0].volume_move.as_ref().unwrap();
+            assert_eq!((mv.source.as_str(), mv.target.as_str()), ("slop", "slim"));
+            assert!(matches!(mv.stop, Some(Stop::CronJob(_))), "{:?}", mv.stop);
+            // the move suspends and removes it itself: no separate delete or create
+            assert!(created_crons(&result).is_empty(), "{:?}", result.placements);
+            assert!(
+                result
+                    .placements
+                    .iter()
+                    .all(|o| o.operation != OpType::Delete),
+                "{:?}",
+                result.placements
+            );
+        }
+
+        #[test]
+        fn daemonset_claims_are_warned_about() {
+            let SupportedResources::DaemonSet(ds) = fixed_up("apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n      volumes:\n      - {name: data, persistentVolumeClaim: {claimName: data}}\n").remove(0) else {
+                unreachable!()
+            };
+            let w = DefaultScheduler::daemonset_claim_warnings(&ds);
+            assert_eq!(w.len(), 1);
+            assert!(
+                w[0].contains("DaemonSet web/agent mounts claim data"),
+                "{}",
+                w[0]
+            );
+        }
+
+        /// CronJob `backup` mounting `db-data` runs on `slop`, which is then cordoned, and
+        /// is applied again for real with `slop`/`slim` mock clients.
+        async fn move_cronjob(
+            slop: crate::test_helpers::ssh_mocks::MockNodeClient,
+            slim: crate::test_helpers::ssh_mocks::MockNodeClient,
+            transfer: MockTransfer,
+        ) -> MoveRun {
+            let mut state = movable_state(&["db-data"], SKATE_MOVABLE_CLASS, None);
+            let yaml = cron_yaml("busybox", &["db-data"]);
+            let r = dry_apply(&mut state, &yaml).await;
+            assert!(r.failures().is_empty(), "{:?}", r.failures());
+            cordon(&mut state, "slop");
+            let conns = NodeClients {
+                clients: vec![Box::new(slop.clone()), Box::new(slim.clone())],
+            };
+            let transfer = Arc::new(transfer);
+            let result = dry_run_scheduler()
+                .with_volume_transfer(transfer.clone())
+                .schedule(&conns, &mut state, fixed_up(&yaml), false)
+                .await
+                .unwrap();
+            MoveRun {
+                result,
+                state,
+                slop,
+                slim,
+                transfer,
+            }
+        }
+
+        fn cron_ops(c: &crate::test_helpers::ssh_mocks::MockNodeClient) -> Vec<String> {
+            c.calls()
+                .into_iter()
+                .map(|(op, m)| {
+                    let what = if m.contains("kind: CronJob") {
+                        if m.contains("suspend: true") {
+                            "suspended-cronjob"
+                        } else {
+                            "cronjob"
+                        }
+                    } else if m.contains(crate::storage::MOVE_TARGET_ANNOTATION) {
+                        "move-target"
+                    } else if m.contains("kind: PersistentVolumeClaim") {
+                        "pvc"
+                    } else {
+                        "other"
+                    };
+                    format!("{op} {what}")
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn cronjob_move_suspends_copies_removes_and_creates() {
+            let run = move_cronjob(mock("slop"), mock("slim"), MockTransfer::default()).await;
+            assert!(
+                run.result.failures().is_empty(),
+                "{:?}",
+                run.result.failures()
+            );
+            assert_eq!(run.transfer.sent(), ["skate-web_db-data"]);
+            assert_eq!(
+                cron_ops(&run.slop),
+                [
+                    "apply_resource suspended-cronjob",
+                    "remove_resource_by_manifest cronjob",
+                    "apply_resource pvc"
+                ]
+            );
+            assert_eq!(
+                cron_ops(&run.slim),
+                [
+                    "apply_resource move-target",
+                    "apply_resource cronjob",
+                    "apply_resource pvc"
+                ]
+            );
+            for node in ["slop", "slim"] {
+                assert_eq!(pvc_home_node(&records(&run.state, node)[0]), Some("slim"));
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_cronjob_copy_resumes_it_on_the_source() {
+            let run = move_cronjob(
+                mock("slop"),
+                mock("slim"),
+                MockTransfer {
+                    fail_send: vec!["db-data".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(
+                run.result.failures().len(),
+                1,
+                "{:?}",
+                run.result.placements
+            );
+            assert_eq!(
+                cron_ops(&run.slop),
+                ["apply_resource suspended-cronjob", "apply_resource cronjob"]
+            );
+            for node in ["slop", "slim"] {
+                assert_eq!(pvc_home_node(&records(&run.state, node)[0]), Some("slop"));
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_cronjob_create_on_the_target_recreates_it_on_the_source() {
+            let run = move_cronjob(
+                mock("slop"),
+                mock("slim").rejecting_apply("kind: CronJob"),
+                MockTransfer::default(),
+            )
+            .await;
+            assert_eq!(
+                run.result.failures().len(),
+                1,
+                "{:?}",
+                run.result.placements
+            );
+            assert_eq!(
+                cron_ops(&run.slop),
+                [
+                    "apply_resource suspended-cronjob",
+                    "remove_resource_by_manifest cronjob",
+                    "apply_resource cronjob"
+                ]
+            );
+            assert_eq!(pvc_home_node(&records(&run.state, "slop")[0]), Some("slop"));
+        }
     }
 }
