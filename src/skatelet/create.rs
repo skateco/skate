@@ -78,8 +78,14 @@ pub async fn create_job_cronjob<D: CreateDeps>(
 
     let ctrl = CronjobController::new(deps.get_db(), execer);
 
-    ctrl.run(from_name, &create_args.namespace, args.wait, &policy)
-        .await?;
+    ctrl.run(
+        from_name,
+        &args.name,
+        &create_args.namespace,
+        args.wait,
+        &policy,
+    )
+    .await?;
     Ok(())
 }
 
@@ -173,6 +179,38 @@ spec:
         assert_eq!(
             calls,
             vec!["podman kube play --replace --userns=auto --network skate -".to_string()]
+        );
+    }
+
+    /// The pod a run plays, as given to `podman kube play` on stdin.
+    fn played_pod(deps: &TestDeps) -> k8s_openapi::api::core::v1::Pod {
+        let stdins = deps.exec.stdins();
+        let yaml = stdins.last().cloned().flatten().expect("no pod played");
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_manual_job_runs_under_its_own_name() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        store(&deps, &cronjob("{}")).await;
+        let mut manual = args();
+        let CreateCommand::Job(job) = &mut manual.command;
+        job.name = "backup-manual".to_string();
+        create(deps.clone(), manual).await.unwrap();
+        let pod = played_pod(&deps);
+        assert_eq!(pod.metadata.name.as_deref(), Some("crn-backup-manual.web"));
+        // still found as the cronjob's pod
+        assert_eq!(pod.metadata.labels.unwrap()["skate.io/cronjob"], "backup");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_job_runs_under_the_cronjob_name() {
+        let deps = TestDeps::new(Some(no_grants())).await;
+        store(&deps, &cronjob("{}")).await;
+        create(deps.clone(), args()).await.unwrap();
+        assert_eq!(
+            played_pod(&deps).metadata.name.as_deref(),
+            Some("crn-backup.web")
         );
     }
 }
