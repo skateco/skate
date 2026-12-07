@@ -2,6 +2,8 @@
 # Load test for a skate cluster.
 #
 #   hack/loadtest gen <from> <to>   print manifests for deployments lt-<from+1>..lt-<to>
+#   hack/loadtest run <context>     grow the namespace step by step, timing skate commands
+#                                   (SKATE=binary, STEPS="10 25 50 100 200")
 #
 # Each deployment lt-<i> is a Deployment, Service, Secret and ConfigMap, all in the
 # skate-load-test namespace.
@@ -10,7 +12,7 @@ set -euo pipefail
 NAMESPACE=skate-load-test
 
 usage() {
-  echo "usage: ${0##*/} gen <from> <to>" >&2
+  echo "usage: ${0##*/} gen <from> <to> | run <context>" >&2
   exit 2
 }
 
@@ -79,7 +81,139 @@ YAML
   done
 }
 
+MEM_LIMIT=75
+TIMEOUT=120
+
+# timed <outfile> <logfile> <stdin-file|-> cmd...: run cmd with a timeout, output to the
+# log; prints "<seconds> <exit-code>" (124 on timeout, 130 on interrupt).
+timed() {
+  local log=$1 in=$2
+  shift 2
+  python3 -I - "$log" "$in" "$TIMEOUT" "$@" <<'PY'
+import subprocess, sys, time
+log, inp, limit, cmd = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4:]
+stdin = subprocess.DEVNULL if inp == "-" else open(inp, "rb")
+t = time.time()
+rc = 0
+with open(log, "ab") as out:
+    out.write(("$ " + " ".join(cmd) + "\n").encode())
+    p = subprocess.Popen(cmd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        rc = p.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        p.kill(); p.wait(); rc = 124
+    except KeyboardInterrupt:
+        p.kill(); p.wait(); rc = 130
+print("%.2f %d" % (time.time() - t, rc))
+PY
+}
+
+summarize() {
+  awk -F, '
+    NR == 1 { next }
+    $1 != cur { cur = $1; printf "\n## %s deployments (%s objects)\n\n| command | seconds (top: MEMORY%%) | status |\n|---|---|---|\n", $1, $2 }
+    { printf "| %s | %s | %s |\n", $3, $4, $5 }
+  ' "$OUT/results.csv" >"$OUT/summary.md.tmp"
+  { printf '# Load test %s\n' "${OUT##*/}"; cat "$OUT/summary.md.tmp"; } >"$OUT/summary.md"
+  rm -f "$OUT/summary.md.tmp"
+}
+
+cleanup() {
+  local rc=$? res
+  trap - EXIT INT TERM
+  if [[ ${CREATED:-0} -eq 1 ]]; then
+    echo "cleaning up: deleting namespace $NAMESPACE" >&2
+    res=$(timed "$OUT/delete.log" - "$SKATE" delete namespace --context "$CTX" "$NAMESPACE")
+    local status=ok
+    [[ ${res#* } -eq 0 ]] || { status=fail; rc=1; }
+    echo "cleanup,0,delete-namespace,${res% *},$status" >>"$OUT/results.csv"
+    summarize
+  fi
+  exit "$rc"
+}
+
+# record <total> <objects> <command> <seconds> <status>
+record() { echo "$1,$2,$3,$4,$5" >>"$OUT/results.csv"; }
+
+# step_cmd <total> <objects> <name> <stdin> cmd...: time a command, record it, stop on failure
+step_cmd() {
+  local total=$1 objects=$2 name=$3 in=$4 res
+  shift 4
+  res=$(timed "$OUT/$name-$total.log" "$in" "$@")
+  local secs=${res% *} rc=${res#* } status=ok
+  [[ $rc -eq 0 ]] || status=fail
+  record "$total" "$objects" "$name" "$secs" "$status"
+  printf '%6s deployments  %-18s %8ss  %s\n' "$total" "$name" "$secs" "$status"
+  if [[ $rc -ne 0 ]]; then
+    echo "stopping: $name failed (exit $rc, see $OUT/$name-$total.log)" >&2
+    exit 1
+  fi
+}
+
+# top_nodes <total> <objects>: record each node's MEMORY% (5th column); stop above the limit
+top_nodes() {
+  local total=$1 objects=$2 over=0 node mem
+  step_cmd "$total" "$objects" top-nodes - "$SKATE" top nodes --context "$CTX"
+  while read -r node mem; do
+    local status=ok
+    if ((${mem%\%} > MEM_LIMIT)); then status=over; over=1; fi
+    record "$total" "$objects" "top:$node" "${mem%\%}" "$status"
+    printf '%6s deployments  top:%-13s %7s%%  %s\n' "$total" "$node" "${mem%\%}" "$status"
+  done < <(awk '!/^\$ / && $1 != "NAME" && $5 ~ /^[0-9]+%$/ {print $1, $5}' "$OUT/top-nodes-$total.log")
+  if [[ $over -eq 1 ]]; then
+    echo "stopping: a node is above ${MEM_LIMIT}% memory" >&2
+    exit 1
+  fi
+}
+
+run() {
+  [[ $# -eq 1 && -n $1 ]] || usage
+  CTX=$1
+  SKATE=${SKATE:-skate}
+  local steps=${STEPS:-10 25 50 100 200}
+  command -v "$SKATE" >/dev/null 2>&1 || { echo "skate binary not found: $SKATE" >&2; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 1; }
+  local total
+  for total in $steps; do [[ $total =~ ^[0-9]+$ ]] || { echo "bad step: $total" >&2; exit 2; }; done
+
+  local root sha
+  root=$(git rev-parse --show-toplevel)
+  sha=$(git rev-parse --short HEAD)
+  OUT="$root/loadtest-results/$(date +%Y-%m-%d-%H%M)-$sha"
+  mkdir -p "$OUT"
+  echo "step_total,objects,command,seconds,status" >"$OUT/results.csv"
+
+  # preflight: the namespace must hold nothing from an earlier run
+  local kind res
+  for kind in pods secrets deployments; do
+    res=$(timed "$OUT/preflight.log" - "$SKATE" get "$kind" --context "$CTX" -n "$NAMESPACE")
+    [[ ${res#* } -eq 0 ]] || { echo "preflight: get $kind failed, see $OUT/preflight.log" >&2; exit 1; }
+  done
+  if grep -v '^\$ ' "$OUT/preflight.log" | grep -qv 'No resources found'; then
+    echo "namespace $NAMESPACE already has objects (earlier run?); refusing to start. See $OUT/preflight.log" >&2
+    exit 1
+  fi
+
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM
+  CREATED=1
+  local prev=0
+  for total in $steps; do
+    ((total > prev)) || { echo "steps must increase: $total after $prev" >&2; exit 2; }
+    gen "$prev" "$total" >"$OUT/manifests-$total.yaml"
+    step_cmd "$total" $((total * 4)) apply "$OUT/manifests-$total.yaml" "$SKATE" apply --context "$CTX" -f -
+    step_cmd "$total" $((total * 4)) get-pods - "$SKATE" get pods --context "$CTX" -n "$NAMESPACE"
+    step_cmd "$total" $((total * 4)) get-deployments - "$SKATE" get deployments --context "$CTX" -n "$NAMESPACE"
+    step_cmd "$total" $((total * 4)) get-secrets - "$SKATE" get secrets --context "$CTX" -n "$NAMESPACE"
+    step_cmd "$total" $((total * 4)) rollout-restart - "$SKATE" rollout restart --context "$CTX" -n "$NAMESPACE" deployment/lt-1
+    top_nodes "$total" $((total * 4))
+    prev=$total
+  done
+  echo "results: $OUT"
+}
+
 case "${1:-}" in
   gen) shift; gen "$@" ;;
+  run) shift; run "$@" ;;
   *) usage ;;
 esac
