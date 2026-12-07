@@ -84,8 +84,14 @@ impl CronjobController {
         let suspended = spec.suspend.unwrap_or(false);
 
         if !suspended {
-            self.run(&ns_name.name, &ns_name.namespace, true, policy)
-                .await?;
+            self.run(
+                &ns_name.name,
+                &ns_name.name,
+                &ns_name.namespace,
+                true,
+                policy,
+            )
+            .await?;
         }
 
         let unit_name = format!("skate-cronjob-{}", &ns_name.to_string());
@@ -203,11 +209,15 @@ impl CronjobController {
         Ok(())
     }
 
-    /// Runs a job from the stored cronjob. The pod is admitted again here, since the policy
-    /// may have changed since the cronjob was applied.
+    /// Runs job `job_name` from the stored cronjob `name`, as pod `crn-<job_name>.<ns>`.
+    /// Scheduled runs use the cronjob's own name; a manual run (`skate create job`) its
+    /// own, so the two can be told apart. Either pod keeps the `skate.io/cronjob` label,
+    /// which is how logs and get find it. The pod is admitted again here, since the
+    /// policy may have changed since the cronjob was applied.
     pub async fn run(
         &self,
         name: &str,
+        job_name: &str,
         ns: &str,
         wait: bool,
         policy: &Policy,
@@ -226,7 +236,7 @@ impl CronjobController {
         let pod = cronjob_pod(
             &cronjob.metadata,
             &pod_template_spec,
-            &format!("crn-{}.{}", name, ns),
+            &format!("crn-{}.{}", job_name, ns),
         );
         if pod.spec.is_none() {
             return Err(anyhow!("cronjob has no pod spec").into());
@@ -428,7 +438,9 @@ spec:
 
         let exec = RecordingExec::default();
         let controller = CronjobController::new(db, Box::new(exec.clone()));
-        controller.run("backup", "web", true, policy).await?;
+        controller
+            .run("backup", "backup", "web", true, policy)
+            .await?;
         let calls = exec.podman_calls();
         assert_eq!(calls.len(), 1, "{:?}", calls);
         Ok(calls[0].clone())
@@ -482,7 +494,13 @@ spec:
         let exec = RecordingExec::default().fail_on("podman volume exists");
         CronjobController::new(db, Box::new(exec.clone()))
             .with_subuid_path(subuid.to_str().unwrap())
-            .run("backup", "web", true, &Policy::defaults_only(POLICY))
+            .run(
+                "backup",
+                "backup",
+                "web",
+                true,
+                &Policy::defaults_only(POLICY),
+            )
             .await?;
         Ok(exec.podman_calls())
     }
