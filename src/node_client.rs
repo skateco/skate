@@ -182,7 +182,8 @@ pub struct RealSsh {
     pub admin_client: Option<Client>,
     /// Set when connected with the node's deploy configuration.
     pub endpoint: Option<DeployEndpoint>,
-    /// The gateway session reused for this command's applies and deletes.
+    /// Pool of up to `NODE_CONCURRENCY` gateway sessions shared by this command's applies and
+    /// deletes: each request takes an idle one, so requests to the node run at once.
     pub gateway: std::sync::Arc<GatewayPool>,
 }
 
