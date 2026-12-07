@@ -41,7 +41,7 @@ spec:
       containers:
         - name: sleep
           image: docker.io/library/busybox:1.36
-          command: ["sleep", "infinity"]
+          command: ["sh", "-c", "trap 'exit 0' TERM; sleep infinity & wait"]
           resources:
             requests:
               cpu: 5m
@@ -83,9 +83,10 @@ YAML
 
 MEM_LIMIT=75
 TIMEOUT=120
+APPLY_PER_DEPLOYMENT=15
 
-# timed <outfile> <logfile> <stdin-file|-> cmd...: run cmd with a timeout, output to the
-# log; prints "<seconds> <exit-code>" (124 on timeout, 130 on interrupt).
+# timed <logfile> <stdin-file|-> cmd...: run cmd with a timeout (TIMEOUT_S, default
+# $TIMEOUT, 0 = none), appending its output to the log; prints "<seconds> <exit-code>" (124 on timeout, 130 on interrupt).
 timed() {
   local log=$1 in=$2 limit=${TIMEOUT_S:-$TIMEOUT}
   shift 2
@@ -97,6 +98,7 @@ t = time.time()
 rc = 0
 with open(log, "ab") as out:
     out.write(("$ " + " ".join(cmd) + "\n").encode())
+    out.flush()
     p = subprocess.Popen(cmd, stdin=stdin, stdout=out, stderr=subprocess.STDOUT)
     try:
         rc = p.wait(timeout=limit or None)
@@ -111,7 +113,11 @@ PY
 summarize() {
   awk -F, '
     NR == 1 { next }
-    $1 != cur { cur = $1; printf "\n## %s deployments (%s objects)\n\n| command | seconds (top: MEMORY%%) | status |\n|---|---|---|\n", $1, $2 }
+    $1 != cur {
+      cur = $1
+      if ($1 == "cleanup") title = "cleanup"; else title = sprintf("%s deployments (%s objects)", $1, $2)
+      printf "\n## %s\n\n| command | seconds (cpu/mem rows: %%) | status |\n|---|---|---|\n", title
+    }
     { printf "| %s | %s | %s |\n", $3, $4, $5 }
   ' "$OUT/results.csv" >"$OUT/summary.md.tmp"
   { printf '# Load test %s\n' "${OUT##*/}"; cat "$OUT/summary.md.tmp"; } >"$OUT/summary.md"
@@ -141,6 +147,7 @@ step_cmd() {
   shift 4
   res=$(timed "$OUT/$name-$total.log" "$in" "$@")
   local secs=${res% *} rc=${res#* } status=ok
+  LAST_SECS=$secs
   [[ $rc -eq 0 ]] || status=fail
   record "$total" "$objects" "$name" "$secs" "$status"
   printf '%6s deployments  %-18s %8ss  %s\n' "$total" "$name" "$secs" "$status"
@@ -150,16 +157,25 @@ step_cmd() {
   fi
 }
 
-# top_nodes <total> <objects>: record each node's MEMORY% (5th column); stop above the limit
+# top_nodes <total> <objects>: record each node's CPU% (3rd column) and MEMORY% (5th
+# column); fail if no node rows parse, stop above the memory limit
 top_nodes() {
-  local total=$1 objects=$2 over=0 node mem
+  local total=$1 objects=$2 over=0 rows=0 node cpu mem
   step_cmd "$total" "$objects" top-nodes - "$SKATE" top nodes --context "$CTX"
-  while read -r node mem; do
+  while read -r node cpu mem; do
     local status=ok
-    if ((${mem%\%} > MEM_LIMIT)); then status=over; over=1; fi
-    record "$total" "$objects" "top:$node" "${mem%\%}" "$status"
-    printf '%6s deployments  top:%-13s %7s%%  %s\n' "$total" "$node" "${mem%\%}" "$status"
-  done < <(awk '!/^\$ / && $1 != "NAME" && $5 ~ /^[0-9]+%$/ {print $1, $5}' "$OUT/top-nodes-$total.log")
+    rows=$((rows + 1))
+    if ((10#${mem%\%} > MEM_LIMIT)); then status=over; over=1; fi
+    record "$total" "$objects" "cpu:$node" "${cpu%\%}" ok
+    record "$total" "$objects" "mem:$node" "${mem%\%}" "$status"
+    printf '%6s deployments  cpu:%-13s %7s%%\n' "$total" "$node" "${cpu%\%}"
+    printf '%6s deployments  mem:%-13s %7s%%  %s\n' "$total" "$node" "${mem%\%}" "$status"
+  done < <(awk '!/^\$ / && $1 != "NAME" && $3 ~ /^[0-9]+%$/ && $5 ~ /^[0-9]+%$/ {print $1, $3, $5}' "$OUT/top-nodes-$total.log")
+  if [[ $rows -eq 0 ]]; then
+    record "$total" "$objects" top-nodes-parse 0 fail
+    echo "stopping: no node rows parsed from $OUT/top-nodes-$total.log" >&2
+    exit 1
+  fi
   if [[ $over -eq 1 ]]; then
     echo "stopping: a node is above ${MEM_LIMIT}% memory" >&2
     exit 1
@@ -173,8 +189,12 @@ run() {
   local steps=${STEPS:-10 25 50 100 200}
   command -v "$SKATE" >/dev/null 2>&1 || { echo "skate binary not found: $SKATE" >&2; exit 1; }
   command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 1; }
-  local total
-  for total in $steps; do [[ $total =~ ^[0-9]+$ ]] || { echo "bad step: $total" >&2; exit 2; }; done
+  local total prev=0
+  for total in $steps; do
+    [[ $total =~ ^[0-9]+$ ]] || { echo "bad step: $total" >&2; exit 2; }
+    ((10#$total > prev)) || { echo "steps must increase: $total after $prev" >&2; exit 2; }
+    prev=$((10#$total))
+  done
 
   local root sha
   root=$(git rev-parse --show-toplevel)
@@ -197,11 +217,13 @@ run() {
   trap cleanup EXIT
   trap 'exit 130' INT TERM
   CREATED=1
-  local prev=0
+  prev=0
   for total in $steps; do
-    ((total > prev)) || { echo "steps must increase: $total after $prev" >&2; exit 2; }
+    total=$((10#$total))
     gen "$prev" "$total" >"$OUT/manifests-$total.yaml"
-    step_cmd "$total" $((total * 4)) apply "$OUT/manifests-$total.yaml" "$SKATE" apply --context "$CTX" -f -
+    TIMEOUT_S=$(((total - prev) * APPLY_PER_DEPLOYMENT)) \
+      step_cmd "$total" $((total * 4)) apply "$OUT/manifests-$total.yaml" "$SKATE" apply --context "$CTX" -f -
+    record "$total" $((total * 4)) apply-per-deployment "$(awk -v s="$LAST_SECS" -v n=$((total - prev)) 'BEGIN { printf "%.2f", s / n }')" ok
     step_cmd "$total" $((total * 4)) get-pods - "$SKATE" get pods --context "$CTX" -n "$NAMESPACE"
     step_cmd "$total" $((total * 4)) get-deployments - "$SKATE" get deployments --context "$CTX" -n "$NAMESPACE"
     step_cmd "$total" $((total * 4)) get-secrets - "$SKATE" get secrets --context "$CTX" -n "$NAMESPACE"
