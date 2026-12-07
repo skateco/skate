@@ -3,7 +3,7 @@ use crate::supported_resources::SupportedResources;
 use crate::supported_resources::SupportedResources::{ClusterIssuer, CronJob, Ingress, Service};
 use clap::{Args, Subcommand};
 use k8s_openapi::api::batch::v1::CronJob as K8sCronJob;
-use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Pod, Secret};
 use std::collections::BTreeMap;
 use std::io;
 use std::io::Read;
@@ -412,22 +412,87 @@ impl<D: DeleteDeps> Deleter<D> {
                     Some(n) => n,
                     None => return Err(SkateError::String("no metadata name".to_string())),
                 };
-                let mut resources =
+                let resources =
                     list_resources_by_namespace(&self.deps.get_db(), name.as_str()).await?;
                 // PVCs last: their volumes can't be removed while the namespace's pods
                 // still use them
-                resources.sort_by_key(|r| {
-                    r.resource_type == crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim
-                });
+                let (pvcs, others): (Vec<_>, Vec<_>) =
+                    resources.into_iter().partition(|r| {
+                        r.resource_type == crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim
+                    });
 
-                for resource in resources {
-                    let str_manifest = serde_yaml::to_string(&resource.manifest)?;
-                    let object: serde_yaml::Value = serde_yaml::from_str(&str_manifest)?;
-                    let object = SupportedResources::try_from(&object)?;
-                    println!("deleting {} {}", resource.resource_type, resource.name);
-                    Box::pin(self.manifest_delete(&object, grace_period)).await?;
+                for resource in others {
+                    self.delete_stored_resource(&resource, grace_period).await?;
+                }
+                // pods and secrets the db doesn't track (bare pods applied before pods were
+                // stored, and every secret) are found on the node by namespace
+                self.delete_namespace_pods(name, grace_period).await?;
+                self.delete_namespace_secrets(name)?;
+                for resource in pvcs {
+                    self.delete_stored_resource(&resource, grace_period).await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn delete_stored_resource(
+        &self,
+        resource: &crate::skatelet::database::resource::Resource,
+        grace_period: Option<usize>,
+    ) -> Result<(), SkateError> {
+        let str_manifest = serde_yaml::to_string(&resource.manifest)?;
+        let object: serde_yaml::Value = serde_yaml::from_str(&str_manifest)?;
+        let object = SupportedResources::try_from(&object)?;
+        println!("deleting {} {}", resource.resource_type, resource.name);
+        Box::pin(self.manifest_delete(&object, grace_period)).await
+    }
+
+    /// Removes every podman pod labelled with namespace `ns`, and its stored record.
+    async fn delete_namespace_pods(
+        &self,
+        ns: &str,
+        grace_period: Option<usize>,
+    ) -> Result<(), SkateError> {
+        let filter = format!("label={}={}", SkateLabels::Namespace, ns);
+        let names = self.execer().exec(
+            "podman",
+            &["pod", "ps", "--filter", &filter, "--format", "{{.Name}}"],
+            None,
+        )?;
+        let ctrl = PodController::new(self.execer());
+        for pod_name in names.lines().map(str::trim).filter(|n| !n.is_empty()) {
+            println!("deleting pod {}", pod_name);
+            let pod = Pod {
+                metadata: ObjectMeta {
+                    name: Some(pod_name.to_string()),
+                    namespace: Some(ns.to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            ctrl.delete(&pod, grace_period)?;
+            crate::controllers::pod::forget_pod(&self.deps.get_db(), &pod).await?;
+        }
+        Ok(())
+    }
+
+    /// Removes every podman secret of namespace `ns`, named `<name>.<ns>`.
+    fn delete_namespace_secrets(&self, ns: &str) -> Result<(), SkateError> {
+        let names = self.execer().exec(
+            "podman",
+            &["secret", "ls", "--noheading", "--format", "{{.Name}}"],
+            None,
+        )?;
+        // namespaces have no dots, so the last segment is the secret's namespace
+        for secret in names
+            .lines()
+            .map(str::trim)
+            .filter(|n| n.rsplit_once('.').is_some_and(|(_, n_ns)| n_ns == ns))
+        {
+            println!("deleting secret {}", secret);
+            self.execer()
+                .exec("podman", &["secret", "rm", secret], None)?;
         }
         Ok(())
     }
@@ -439,6 +504,55 @@ mod tests {
     use crate::skatelet::database::resource::{ResourceType, get_resource};
     use crate::test_helpers::deps::TestDeps;
     use k8s_openapi::api::core::v1::Pod;
+
+    fn delete_namespace_args(ns: &str) -> DeleteArgs {
+        DeleteArgs::named("namespace", ns, ns).unwrap()
+    }
+
+    #[tokio::test]
+    async fn namespace_delete_removes_untracked_pods() {
+        let mut deps = TestDeps::new(None).await;
+        // `podman pod ps` lists a pod the db has no record of
+        deps.exec = crate::test_helpers::exec::RecordingExec::with_responses(&["app.web\n"]);
+        let deleter = Deleter { deps: deps.clone() };
+        deleter.delete(delete_namespace_args("web")).await.unwrap();
+
+        let calls = deps.exec.calls();
+        assert!(
+            calls.contains(
+                &"podman pod ps --filter label=skate.io/namespace=web --format {{.Name}}"
+                    .to_string()
+            ),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"podman pod rm --force app.web".to_string()),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_delete_removes_only_its_secrets() {
+        let mut deps = TestDeps::new(None).await;
+        // no pods, then `podman secret ls`
+        deps.exec = crate::test_helpers::exec::RecordingExec::with_responses(&[
+            "",
+            "creds.web\nother.prod\nx.y.web\nweb\n",
+        ]);
+        let deleter = Deleter { deps: deps.clone() };
+        deleter.delete(delete_namespace_args("web")).await.unwrap();
+
+        let removed: Vec<_> = deps
+            .exec
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("podman secret rm"))
+            .collect();
+        assert_eq!(
+            removed,
+            vec!["podman secret rm creds.web", "podman secret rm x.y.web"]
+        );
+    }
 
     #[tokio::test]
     async fn deleted_pod_forgets_its_record() {
