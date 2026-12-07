@@ -87,7 +87,7 @@ pub(crate) struct DaemonSetSummary {
     /// Nodes it should run on: every node in the cluster.
     pub desired: usize,
     pub pods: PodCounts,
-    /// `spec.selector.nodeSelector` as a string, empty when it isn't one.
+    /// `spec.template.spec.nodeSelector` as `k=v,k2=v2`, empty when there is none.
     pub node_selector: String,
     /// The stored manifest.
     #[serde(skip)]
@@ -99,10 +99,8 @@ pub(crate) fn daemonsets(state: &ClusterState, filter: &Filter) -> Vec<DaemonSet
     let mut pods: HashMap<String, Vec<&PodmanPodInfo>> = HashMap::new();
     for p in all_pods(state) {
         let daemonset = p.daemonset();
-        // Matches as `get daemonset` always has: by the pod's Deployment label, so a
-        // DaemonSet named in the filter lists no pods.
         if daemonset.is_empty()
-            || !p.matches_parent_ns_name(PodParent::Deployment, filter.name(), filter.namespace())
+            || !p.matches_parent_ns_name(PodParent::DaemonSet, filter.name(), filter.namespace())
         {
             continue;
         }
@@ -112,8 +110,7 @@ pub(crate) fn daemonsets(state: &ClusterState, filter: &Filter) -> Vec<DaemonSet
     }
     catalogued(state, ResourceType::DaemonSet, filter)
         .into_iter()
-        .map(|d| {
-            DaemonSetSummary {
+        .map(|d| DaemonSetSummary {
             namespace: d.name.namespace.clone(),
             name: d.name.name.clone(),
             desired: state.nodes.len(),
@@ -122,15 +119,38 @@ pub(crate) fn daemonsets(state: &ClusterState, filter: &Filter) -> Vec<DaemonSet
                     .map(Vec::as_slice)
                     .unwrap_or_default(),
             ),
-            node_selector: d.manifest.as_ref().unwrap_or(&serde_yaml::Value::Null)["spec"]
-                ["selector"]["nodeSelector"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
+            node_selector: node_selector(d.manifest.as_ref()),
             manifest: d.manifest.clone().unwrap_or_default(),
-        }
         })
         .collect()
+}
+
+/// The pod template's `nodeSelector` in `manifest`, as `k=v,k2=v2` in key order.
+fn node_selector(manifest: Option<&serde_yaml::Value>) -> String {
+    let Some(map) = manifest
+        .and_then(|m| {
+            m.get("spec")?
+                .get("template")?
+                .get("spec")?
+                .get("nodeSelector")
+        })
+        .and_then(|v| v.as_mapping())
+    else {
+        return String::new();
+    };
+    let mut pairs: Vec<String> = map
+        .iter()
+        .filter_map(|(k, v)| {
+            let v = match v {
+                serde_yaml::Value::String(s) => s.clone(),
+                serde_yaml::Value::Null => String::new(),
+                other => serde_yaml::to_string(other).ok()?.trim().to_string(),
+            };
+            Some(format!("{}={}", k.as_str()?, v))
+        })
+        .collect();
+    pairs.sort();
+    pairs.join(",")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -356,6 +376,27 @@ mod tests {
             (d[0].desired, d[0].pods.total, d[0].pods.running),
             (1, 1, 1)
         );
+        assert_eq!(d[0].node_selector, "");
+    }
+
+    #[test]
+    fn a_named_daemonset_lists_its_pods() {
+        let named = Filter {
+            namespace: Some("web".into()),
+            name: Some("agent".into()),
+        };
+        let d = daemonsets(&state(), &named);
+        assert_eq!((d.len(), d[0].pods.total, d[0].pods.running), (1, 1, 1));
+    }
+
+    #[test]
+    fn node_selector_renders_the_template_map() {
+        let m: serde_yaml::Value = serde_yaml::from_str(
+            "spec:\n  selector: {}\n  template:\n    spec:\n      nodeSelector: {zone: b, disk: ssd}\n",
+        )
+        .unwrap();
+        assert_eq!(node_selector(Some(&m)), "disk=ssd,zone=b");
+        assert_eq!(node_selector(None), "");
     }
 
     #[test]
