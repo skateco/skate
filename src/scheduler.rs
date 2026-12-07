@@ -2525,7 +2525,9 @@ impl Scheduler for DefaultScheduler {
                 .await
             {
                 Ok(placements) => {
-                    results.placements = [results.placements, placements].concat();
+                    // moved, not copied: each placement carries its node's whole state,
+                    // so copying the list per object grew with objects × cluster size
+                    results.placements.extend(placements);
                 }
                 Err(err) => {
                     println!(
@@ -2535,14 +2537,10 @@ impl Scheduler for DefaultScheduler {
                         object.name(),
                         err
                     );
-                    results.placements = [
-                        results.placements,
-                        vec![
-                            ScheduledOperation::new(OpType::Info, object.clone())
-                                .error(err.to_string()),
-                        ],
-                    ]
-                    .concat();
+                    results.placements.push(
+                        ScheduledOperation::new(OpType::Info, object.clone())
+                            .error(err.to_string()),
+                    );
                 }
             }
         }
@@ -3716,6 +3714,50 @@ volumes:
         assert_eq!(
             crate::spec::node_helpers::get_node_requests(&state.nodes[0], Some((100, 1))).unwrap(),
             (5, 8388608)
+        );
+    }
+
+    #[tokio::test]
+    async fn placements_of_every_object_are_kept_in_apply_order() {
+        let mut state = ClusterState {
+            cluster_name: "c".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![
+                test_helpers::objects::node_state("node-1"),
+                test_helpers::objects::node_state("node-2"),
+            ],
+        };
+        let mut objects = vec![];
+        for i in 0..3 {
+            objects.extend(fixed_up(&format!(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: c{i}, namespace: apps}}\ndata: {{k: v}}\n"
+            )));
+        }
+        // one that fails to schedule: no node has the capacity
+        objects.extend(fixed_up(
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: big, namespace: apps}\nspec:\n  containers:\n  - name: c\n    image: busybox\n    resources: {requests: {cpu: \"1000\"}}\n",
+        ));
+        let result = dry_run_scheduler()
+            .schedule(&NodeClients { clients: vec![] }, &mut state, objects, true)
+            .await
+            .unwrap();
+        let names: Vec<_> = result
+            .placements
+            .iter()
+            .map(|p| (p.resource.name().name, p.error.is_some()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("c0".to_string(), false),
+                ("c0".to_string(), false),
+                ("c1".to_string(), false),
+                ("c1".to_string(), false),
+                ("c2".to_string(), false),
+                ("c2".to_string(), false),
+                ("big".to_string(), true),
+            ]
         );
     }
 
