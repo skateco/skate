@@ -20,6 +20,8 @@ pub struct Nodes {
     pub other: Vec<MockNodeClient>,
     /// The cluster of each `node_connect` or `cluster_connect`, in order.
     pub connected: Arc<Mutex<Vec<String>>>,
+    /// Nodes `cluster_connect` reports as unreachable.
+    pub unreachable: Vec<String>,
 }
 
 impl Nodes {
@@ -28,6 +30,7 @@ impl Nodes {
             current,
             other: vec![MockNodeClient::new("o1"), MockNodeClient::new("o2")],
             connected: Default::default(),
+            unreachable: vec![],
         }
     }
 
@@ -68,7 +71,17 @@ impl SshManager for Nodes {
             .iter()
             .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
             .collect();
-        (Some(NodeClients { clients }), None)
+        let errors = (!self.unreachable.is_empty()).then(|| NodeClientErrors {
+            errors: self
+                .unreachable
+                .iter()
+                .map(|n| NodeClientError {
+                    node_name: n.clone(),
+                    error: "connection refused".into(),
+                })
+                .collect(),
+        });
+        (Some(NodeClients { clients }), errors)
     }
 }
 

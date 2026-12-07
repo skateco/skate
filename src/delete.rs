@@ -78,6 +78,21 @@ pub struct DeleteClusterArgs {
     pub yes: bool,
 }
 
+/// An error per node `cluster_connect` couldn't reach: a delete didn't happen there.
+fn unreachable(errors: Option<crate::node_client::NodeClientErrors>) -> Vec<String> {
+    errors
+        .map(|e| e.errors)
+        .unwrap_or_default()
+        .iter()
+        .map(|e| {
+            format!(
+                "node {} unreachable, not deleted there: {}",
+                e.node_name, e.error
+            )
+        })
+        .collect()
+}
+
 pub trait DeleteDeps: With<dyn SshManager> + RefreshDeps {}
 
 pub struct Delete<D: DeleteDeps> {
@@ -136,34 +151,37 @@ impl<D: DeleteDeps> Delete<D> {
         r_type: ResourceType,
         args: DeleteResourceArgs,
     ) -> Result<(), SkateError> {
-        let conns = self.connect(&args.config).await?;
+        let (conns, unreachable) = self.connect(&args.config).await?;
         let outcome = crate::api::delete(&conns, &r_type, &args.namespace, &args.name).await?;
-        self.report(&r_type, &args, outcome)
+        self.report(&r_type, &args, outcome, unreachable)
     }
 
-    /// Connects to `--context`'s cluster, printing any node that couldn't be reached.
-    async fn connect(&self, config: &ConfigFileArgs) -> Result<NodeClients, SkateError> {
+    /// Connects to `--context`'s cluster. Also returns an error for each node that
+    /// couldn't be reached, since the object stays on it.
+    async fn connect(
+        &self,
+        config: &ConfigFileArgs,
+    ) -> Result<(NodeClients, Vec<String>), SkateError> {
         let loaded = Config::load(Some(config.skateconfig.clone()))?;
         let (conns, errors) = self
             .deps
             .get()
             .cluster_connect(loaded.active_cluster(config.context.clone())?)
             .await;
-        if let Some(errors) = errors {
-            eprintln!("{}", errors)
-        }
-        conns.ok_or_else(|| anyhow!("failed to create cluster connections").into())
+        let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
+        Ok((conns, unreachable(errors)))
     }
 
-    /// Prints each node's output, then fails listing each node's error, or says it's
-    /// deleted.
+    /// Prints each node's output, then fails listing each unreachable node and each
+    /// node's error, or says it's deleted.
     fn report(
         &self,
         r_type: &ResourceType,
         args: &DeleteResourceArgs,
         outcome: crate::api::DeleteOutcome,
+        unreachable: Vec<String>,
     ) -> Result<(), SkateError> {
-        let mut errors = vec![];
+        let mut errors = unreachable;
         for node in outcome.nodes {
             match node.result {
                 Ok(lines) => lines
@@ -175,10 +193,15 @@ impl<D: DeleteDeps> Delete<D> {
         match errors.is_empty() {
             false => Err(anyhow!("\n{}", errors.join("\n")).into()),
             true => {
-                println!(
-                    "{} deleted {} {}.{}",
-                    CHECKBOX_EMOJI, r_type, args.name, args.namespace
-                );
+                match r_type {
+                    ResourceType::Namespace => {
+                        println!("{} deleted {} {}", CHECKBOX_EMOJI, r_type, args.name)
+                    }
+                    _ => println!(
+                        "{} deleted {} {}.{}",
+                        CHECKBOX_EMOJI, r_type, args.name, args.namespace
+                    ),
+                }
                 Ok(())
             }
         }
@@ -190,14 +213,17 @@ impl<D: DeleteDeps> Delete<D> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
         let cluster = config.active_cluster(args.config.context.clone())?;
         let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
-        if let Some(errors) = &errors {
-            eprintln!("{}", errors)
-        }
+        let unreachable = unreachable(errors);
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
         let scope = InfoScope::removing(&[ResourceType::PersistentVolumeClaim]);
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
         let outcome = crate::api::delete_pvc(&conns, &state, &args.namespace, &args.name).await?;
-        self.report(&ResourceType::PersistentVolumeClaim, &args, outcome)
+        self.report(
+            &ResourceType::PersistentVolumeClaim,
+            &args,
+            outcome,
+            unreachable,
+        )
     }
 
     /// Removes a stale copy left by a move (openspec `add-movable-storage-class`).
@@ -483,6 +509,29 @@ mod tests {
             assert!(err.contains("podman exploded"), "{err}");
             assert_eq!(
                 nodes.current[1].calls(),
+                vec![(
+                    "remove_resource".to_string(),
+                    "deployment web shop".to_string()
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn delete_fails_when_a_node_is_unreachable_but_still_removes_on_the_others() {
+            let dir = TempDir::new();
+            let mut nodes = Nodes::new(vec![MockNodeClient::new("n2")]);
+            nodes.unreachable = vec!["n1".into()];
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            let err = delete
+                .delete(delete_args(&dir, DeleteCommands::Deployment))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("node n1 unreachable"), "{err}");
+            assert_eq!(
+                nodes.current[0].calls(),
                 vec![(
                     "remove_resource".to_string(),
                     "deployment web shop".to_string()
