@@ -27,8 +27,8 @@
 
 ## 6. End-to-end check
 
-- [ ] 6.1 Build CLI + x86_64 skatelet from the same commit, `skate upgrade node` slop, slim, flim; verify only the shared timer exists, `server.homepage` still serves on its old VIP, and its stored `spec.clusterIP` equals the old unit's IP.
-- [ ] 6.2 Re-run `hack/loadtest run home` (Mac kept awake, no `skate ui` running) and compare apply-per-deployment with the 2026-12-07 baseline; record results in the PR.
+- [x] 6.1 Build CLI + x86_64 skatelet from the same commit, `skate upgrade node` slop, slim, flim; verify only the shared timer exists, `server.homepage` still serves on its old VIP, and its stored `spec.clusterIP` equals the old unit's IP.
+- [x] 6.2 Re-run `hack/loadtest run home` (Mac kept awake, no `skate ui` running) and compare apply-per-deployment with the 2026-12-07 baseline; record results in the PR.
 
 ## Workflow follow-up
 
