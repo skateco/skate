@@ -631,6 +631,55 @@ impl SupportedResources {
         template
     }
 
+    /// Undoes only the `<name>.<ns>` names `fixup` gives Pods, Secrets and the Secret
+    /// references in pod specs, leaving the rest of the record as stored, so `get -o yaml`
+    /// output applies again.
+    pub fn unqualify_names(self) -> Self {
+        let mut resource = self;
+        match resource {
+            SupportedResources::Secret(ref mut s) => {
+                let ns = s.metadata.namespace.clone().unwrap_or_default();
+                if let Some(name) = s.metadata.name.as_mut() {
+                    Self::unqualify(name, &ns);
+                }
+            }
+            SupportedResources::Pod(ref mut p) => {
+                let ns = p.metadata.namespace.clone().unwrap_or_default();
+                if let Some(name) = p.metadata.name.as_mut() {
+                    Self::unqualify(name, &ns);
+                }
+                if let Some(spec) = p.spec.as_mut() {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
+            SupportedResources::Deployment(ref mut d) => {
+                let ns = d.metadata.namespace.clone().unwrap_or_default();
+                if let Some(spec) = d.spec.as_mut().and_then(|s| s.template.spec.as_mut()) {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
+            SupportedResources::DaemonSet(ref mut ds) => {
+                let ns = ds.metadata.namespace.clone().unwrap_or_default();
+                if let Some(spec) = ds.spec.as_mut().and_then(|s| s.template.spec.as_mut()) {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
+            SupportedResources::CronJob(ref mut c) => {
+                let ns = c.metadata.namespace.clone().unwrap_or_default();
+                if let Some(spec) = c
+                    .spec
+                    .as_mut()
+                    .and_then(|s| s.job_template.spec.as_mut())
+                    .and_then(|j| j.template.spec.as_mut())
+                {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
+            _ => {}
+        }
+        resource
+    }
+
     /// Inverse of `fixup`: turns a stored resource back into the manifest the user applied,
     /// so it can be applied again. Also drops what the scheduler adds (`generation`, the
     /// `skate.io/hash` label, PVC `skate.io/*` annotations).
@@ -993,6 +1042,38 @@ volumes:
         let stored = scheduled(fixed);
         let reapplied = stored.clone().unfixup().fixup().unwrap();
         assert_eq!(hash(&reapplied), hash(&stored));
+    }
+
+    /// A stored record with its names unqualified, as `get -o yaml` prints it, applies
+    /// again with the same names, refs and hash.
+    #[test]
+    fn records_with_unqualified_names_apply_again_unchanged() {
+        for yaml in [
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: web}\nstringData: {password: x}\n".to_string(),
+            format!(
+                "apiVersion: v1\nkind: Pod\nmetadata: {{name: tool, namespace: web}}\nspec:\n{}",
+                secret_refs_spec(2)
+            ),
+            format!(
+                "apiVersion: apps/v1\nkind: Deployment\nmetadata: {{name: api, namespace: web}}\nspec:\n  selector: {{}}\n  template:\n    spec:\n{}",
+                secret_refs_spec(6)
+            ),
+            format!(
+                "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: agent, namespace: web}}\nspec:\n  selector: {{}}\n  template:\n    spec:\n{}",
+                secret_refs_spec(6)
+            ),
+            format!(
+                "apiVersion: batch/v1\nkind: CronJob\nmetadata: {{name: backup, namespace: web}}\nspec:\n  schedule: \"* * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n{}",
+                secret_refs_spec(10)
+            ),
+        ] {
+            let stored = scheduled(parsed(&yaml).fixup().unwrap());
+            let printed = stored.clone().unqualify_names();
+            assert_ne!(printed, stored, "{yaml}");
+            assert_eq!(printed.clone().unqualify_names(), printed);
+            let reapplied = printed.fixup().unwrap();
+            assert_eq!(hash(&reapplied), hash(&stored), "{yaml}");
+        }
     }
 
     #[test]
