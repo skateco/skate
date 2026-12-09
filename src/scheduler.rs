@@ -343,6 +343,44 @@ impl DefaultScheduler {
             .collect()
     }
 
+    /// How many characters of a node's machine id name its DaemonSet pods.
+    const DAEMONSET_POD_SUFFIX_LEN: usize = 8;
+
+    /// Each node's DaemonSet pod suffix: the start of its machine id, which stays the same
+    /// when the node is renamed. Fails if a node reports none, or two share one (eg VMs
+    /// cloned with their `/etc/machine-id`), since their pods would then share a name.
+    fn daemonset_pod_suffixes(
+        state: &ClusterState,
+    ) -> Result<HashMap<String, String>, Box<dyn Error>> {
+        let mut suffixes: HashMap<String, String> = HashMap::new();
+        for node in state.nodes.iter().filter(|n| n.schedulable()) {
+            let id = node
+                .host_info
+                .as_ref()
+                .map(|h| h.machine_id.as_str())
+                .unwrap_or_default();
+            let suffix: String = id.chars().take(Self::DAEMONSET_POD_SUFFIX_LEN).collect();
+            if suffix.len() < Self::DAEMONSET_POD_SUFFIX_LEN {
+                return Err(anyhow!(
+                    "node {} reports no machine id (/etc/machine-id), which names its DaemonSet pods",
+                    node.node_name
+                )
+                .into());
+            }
+            if let Some((other, _)) = suffixes.iter().find(|(_, s)| **s == suffix) {
+                return Err(anyhow!(
+                    "nodes {} and {} have machine ids starting {}, so their DaemonSet pods would share a name; give one a new /etc/machine-id",
+                    other,
+                    node.node_name,
+                    suffix
+                )
+                .into());
+            }
+            suffixes.insert(node.node_name.clone(), suffix);
+        }
+        Ok(suffixes)
+    }
+
     fn plan_daemonset(state: &ClusterState, ds: &DaemonSet) -> Result<ApplyPlan, Box<dyn Error>> {
         let mut ds = ds.clone();
         let daemonset_name = ds
@@ -407,6 +445,7 @@ impl DefaultScheduler {
             }
         }
 
+        let pod_suffixes = Self::daemonset_pod_suffixes(state)?;
         for node in schedulable_nodes {
             let node_name = node.node_name.clone();
             let mut pod_spec = ds
@@ -423,7 +462,7 @@ impl DefaultScheduler {
                 .and_then(|s| s.template.metadata.clone())
                 .unwrap_or_default();
 
-            let name = format!("dms-{}-{}", daemonset_name.clone(), node_name);
+            let name = format!("dms-{}-{}", daemonset_name, pod_suffixes[&node_name]);
 
             let ns_name = NamespacedName {
                 name: name.clone(),
@@ -452,8 +491,22 @@ impl DefaultScheduler {
                 status: None,
             };
 
+            // its pods here under any other name (eg named after the node, as before, or
+            // after another node) go first
+            let stale: Vec<_> = node
+                .filter_pods(&|p| {
+                    p.labels.get(&SkateLabels::Daemonset.to_string()) == Some(&daemonset_name)
+                        && p.labels.get(&SkateLabels::Namespace.to_string()) == Some(&ns)
+                        && NamespacedName::from(p.name.as_str()) != ns_name
+                })
+                .iter()
+                .map(|p| {
+                    ScheduledOperation::new(OpType::Delete, SupportedResources::Pod(p.into()))
+                        .node(node.clone())
+                })
+                .collect();
             let result = Self::plan_pod(state, &pod)?;
-            actions.insert(ns_name, result);
+            actions.insert(ns_name, [stale, result].concat());
         }
 
         Ok(ApplyPlan { actions })
@@ -2453,8 +2506,10 @@ pub(crate) struct PlannedOp {
     pub key: (String, String, String),
     /// Position in the plan.
     pub seq: usize,
-    /// Set on the operations of a Recreate Deployment, to the Deployment's key: a create
-    /// in the group waits for every earlier delete in it, on any node (design D7).
+    /// Set on the operations of a Recreate Deployment or a DaemonSet, to its key: a create
+    /// in the group waits for every earlier delete in it, on any node for a Deployment
+    /// (design D7), on the same node for a DaemonSet (an old-named pod goes before its
+    /// replacement starts).
     pub group: Option<(String, String, String)>,
     /// PVC records a pod create makes its node the home of, written to every node once
     /// the create succeeds (`record_home_node`).
@@ -2494,8 +2549,16 @@ impl ObjectStep {
     fn conflicts(&self, later: &ObjectStep) -> bool {
         let same_object =
             self.key == later.key && (self.node == later.node || self.delete != later.delete);
-        let group_order =
-            self.group.is_some() && self.group == later.group && self.delete && !later.delete;
+        // a DaemonSet's group (see `ordering_group`) orders each node on its own
+        let per_node = self
+            .group
+            .as_ref()
+            .is_some_and(|(kind, _, _)| kind == "DaemonSet");
+        let group_order = self.group.is_some()
+            && self.group == later.group
+            && self.delete
+            && !later.delete
+            && (!per_node || self.node == later.node);
         same_object || group_order
     }
 }
@@ -2518,7 +2581,7 @@ impl DefaultScheduler {
         for object in apply_order(objects) {
             // a failed object's ops are dropped, so what it planned into `state` is too
             let before = state.clone();
-            let group = Self::recreate_group(&object);
+            let group = Self::ordering_group(&object);
             match self
                 .schedule_one(conns, state, object.clone(), &siblings, true)
                 .await
@@ -2553,20 +2616,22 @@ impl DefaultScheduler {
         (planned, failed)
     }
 
-    /// The ordering group of a Recreate Deployment's operations: the Deployment's key.
-    fn recreate_group(object: &SupportedResources) -> Option<(String, String, String)> {
-        let SupportedResources::Deployment(d) = object else {
-            return None;
+    /// The ordering group of a Recreate Deployment's or a DaemonSet's operations: its key.
+    fn ordering_group(object: &SupportedResources) -> Option<(String, String, String)> {
+        let name = object.name();
+        let d = match object {
+            SupportedResources::Deployment(d) => d,
+            SupportedResources::DaemonSet(_) => {
+                return Some((object.to_string(), name.namespace, name.name));
+            }
+            _ => return None,
         };
         let strategy = d.spec.as_ref().and_then(|s| s.strategy.as_ref());
         match strategy
             .and_then(|s| s.type_.as_deref())
             .unwrap_or_default()
         {
-            "" | "Recreate" => {
-                let name = object.name();
-                Some((object.to_string(), name.namespace, name.name))
-            }
+            "" | "Recreate" => Some((object.to_string(), name.namespace, name.name)),
             _ => None,
         }
     }
@@ -3188,6 +3253,148 @@ mod tests {
             ops.iter().any(|(op, _, _)| *op == OpType::Delete),
             "{ops:?}"
         );
+    }
+
+    fn agent_daemonset() -> DaemonSet {
+        let SupportedResources::DaemonSet(ds) = fixed_up(
+            "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {name: agent, namespace: web}\nspec:\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n",
+        )
+        .remove(0) else {
+            unreachable!()
+        };
+        ds
+    }
+
+    fn cluster_of(nodes: Vec<NodeState>) -> ClusterState {
+        ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes,
+        }
+    }
+
+    /// The pods a DaemonSet plan creates, as (pod name, node it's bound to).
+    fn daemonset_pods(state: &ClusterState) -> Vec<(String, String)> {
+        let plan = DefaultScheduler::plan_daemonset(state, &agent_daemonset()).unwrap();
+        let mut pods: Vec<_> = plan
+            .actions
+            .values()
+            .flatten()
+            .filter_map(|op| match &op.resource {
+                SupportedResources::Pod(p) => Some((
+                    op.resource.name().name,
+                    p.spec.as_ref()?.node_selector.as_ref()?[&SkateLabels::Nodename.to_string()]
+                        .clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        pods.sort();
+        pods
+    }
+
+    #[test]
+    fn daemonset_pods_are_named_by_machine_id_not_node_name() {
+        let renamed = |node: &str, machine: &str| {
+            let mut n = test_helpers::objects::node_state(node);
+            n.host_info.as_mut().unwrap().machine_id = test_helpers::objects::machine_id(machine);
+            n
+        };
+        let id = |m: &str| test_helpers::objects::machine_id(m)[..8].to_string();
+        let before = daemonset_pods(&cluster_of(vec![renamed("a", "m1"), renamed("b", "m2")]));
+        let mut expected = vec![
+            (format!("dms-agent-{}", id("m1")), "a".to_string()),
+            (format!("dms-agent-{}", id("m2")), "b".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(before, expected);
+        // the nodes swap names: each machine's pod keeps its name
+        let after = daemonset_pods(&cluster_of(vec![renamed("b", "m1"), renamed("a", "m2")]));
+        let mut expected = vec![
+            (format!("dms-agent-{}", id("m1")), "b".to_string()),
+            (format!("dms-agent-{}", id("m2")), "a".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn a_daemonset_needs_each_node_s_machine_id_and_distinct_ones() {
+        let mut missing = test_helpers::objects::node_state("n2");
+        missing.host_info.as_mut().unwrap().machine_id = String::new();
+        let state = cluster_of(vec![test_helpers::objects::node_state("n1"), missing]);
+        let err = DefaultScheduler::plan_daemonset(&state, &agent_daemonset())
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            err,
+            "node n2 reports no machine id (/etc/machine-id), which names its DaemonSet pods"
+        );
+
+        let mut clone = test_helpers::objects::node_state("n2");
+        clone.host_info.as_mut().unwrap().machine_id = test_helpers::objects::machine_id("n1");
+        let state = cluster_of(vec![test_helpers::objects::node_state("n1"), clone]);
+        let err = DefaultScheduler::plan_daemonset(&state, &agent_daemonset())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.starts_with("nodes n1 and n2 have machine ids starting "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_daemonset_removes_its_old_named_pod_before_creating_the_new_one() {
+        use test_helpers::objects::WithPod;
+        let old = Pod {
+            metadata: ObjectMeta {
+                name: Some("dms-agent-n1.web".into()),
+                namespace: Some("web".into()),
+                labels: Some(BTreeMap::from([
+                    (SkateLabels::Name.to_string(), "dms-agent-n1".into()),
+                    (SkateLabels::Namespace.to_string(), "web".into()),
+                    (SkateLabels::Daemonset.to_string(), "agent".into()),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let state = cluster_of(vec![test_helpers::objects::node_state("n1").with_pod(&old)]);
+        let plan = DefaultScheduler::plan_daemonset(&state, &agent_daemonset()).unwrap();
+        let new = format!(
+            "dms-agent-{}",
+            &test_helpers::objects::machine_id("n1")[..8]
+        );
+        let ops: Vec<_> = plan.actions[&NamespacedName::new(&new, "web")]
+            .iter()
+            .map(|op| (op.operation.clone(), op.resource.name().name))
+            .collect();
+        assert_eq!(
+            ops,
+            [
+                (OpType::Delete, "dms-agent-n1".to_string()),
+                (OpType::Create, new)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_daemonset_create_waits_only_for_deletes_on_its_node() {
+        let step = |node: &str, delete: bool, object: &SupportedResources| ObjectStep {
+            key: ("Pod".into(), "web".into(), format!("{node}-{delete}")),
+            node: node.into(),
+            delete,
+            group: DefaultScheduler::ordering_group(object),
+        };
+        let ds = SupportedResources::DaemonSet(agent_daemonset());
+        assert!(step("n1", true, &ds).conflicts(&step("n1", false, &ds)));
+        assert!(!step("n1", true, &ds).conflicts(&step("n2", false, &ds)));
+        // a Recreate Deployment's create waits for deletes on every node
+        let d = fixed_up("apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  strategy: {type: Recreate}\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n").remove(0);
+        assert!(step("n1", true, &d).conflicts(&step("n2", false, &d)));
     }
 
     #[test]

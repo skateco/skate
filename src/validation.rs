@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn pod_name_label_may_be_subdomain() {
-        // daemonset pods are named dms-<daemonset>-<node name>, and node names may be dotted
+        // pod names may be dotted, eg a pod applied as `agent.lan`
         let mut m = meta("dms-agent-node1.lan.default", "default");
         m.labels.as_mut().unwrap().insert(
             SkateLabels::Name.to_string(),

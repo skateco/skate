@@ -621,6 +621,9 @@ fn host_facts(execer: &dyn ShellExec, host: bool) -> HostFacts {
     };
     HostFacts {
         hostname: sysinfo::System::host_name().unwrap_or_default(),
+        machine_id: std::fs::read_to_string("/etc/machine-id")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default(),
         arch: std::env::consts::ARCH.to_string(),
         os: std::env::consts::OS.to_string(),
         os_release: std::fs::read_to_string("/etc/os-release").unwrap_or_default(),

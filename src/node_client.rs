@@ -388,6 +388,7 @@ pub(crate) async fn gateway_host_info(
     Ok(HostInfo {
         node_name: node_name.to_string(),
         hostname: facts.hostname,
+        machine_id: facts.machine_id,
         platform: Platform {
             arch: facts.arch,
             distribution: Distribution::from_dist_variant(&os_release.name, &os_release.variant_id),
@@ -531,6 +532,8 @@ pub struct NodeClients {
 pub struct HostInfo {
     pub node_name: String,
     pub hostname: String,
+    /// The node's `/etc/machine-id`; see [`HostFacts::machine_id`].
+    pub machine_id: String,
     pub platform: Platform,
     pub skatelet_version: Option<String>,
     pub system_info: Option<SystemInfo>,
@@ -619,6 +622,7 @@ echo ovs="$(cat /tmp/ovs-$$)";
         let mut host_info = HostInfo {
             node_name: self.node_name.clone(),
             hostname: "".to_string(),
+            machine_id: "".to_string(),
             platform: Platform {
                 arch: "".to_string(),
                 distribution: Distribution::Unknown,
@@ -1523,6 +1527,7 @@ mod tests {
             data: serde_json::json!({
                 HOST_FACTS_EVENT: HostFacts {
                     hostname: "host-1".into(),
+                    machine_id: "0123456789abcdef0123456789abcdef".into(),
                     arch: "aarch64".into(),
                     os: "linux".into(),
                     os_release: "NAME=\"Ubuntu\"\nVARIANT_ID=\n".into(),
@@ -1560,6 +1565,7 @@ mod tests {
         );
         assert_eq!(info.node_name, "n1");
         assert_eq!(info.hostname, "host-1");
+        assert_eq!(info.machine_id, "0123456789abcdef0123456789abcdef");
         assert_eq!(info.platform.arch, "aarch64");
         assert_eq!(info.platform.distribution, Distribution::Ubuntu);
         assert_eq!(info.skatelet_version.as_deref(), Some("0.2.0"));
