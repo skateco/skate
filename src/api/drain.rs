@@ -46,6 +46,9 @@ pub(crate) struct DrainPlan {
     /// The operations that reschedule what can move, in plan order.
     ops: Vec<PlannedOp>,
     pub pinned: Vec<Pinned>,
+    /// The DaemonSets whose pods keep running on the node, eg `daemonset skate/coredns`:
+    /// DaemonSets tolerate cordons, as in Kubernetes (design D2).
+    pub kept: Vec<String>,
     /// Failures that leave nothing on the node, eg a replica elsewhere that can't be
     /// placed.
     pub errors: Vec<String>,
@@ -123,20 +126,35 @@ fn pods_on(state: &ClusterState, node: &str) -> Vec<PodmanPodInfo> {
         .unwrap_or_default()
 }
 
+/// What to do with the pods on a node to drain it.
+pub(crate) struct DrainTargets {
+    /// The objects to reschedule.
+    pub targets: Vec<SupportedResources>,
+    /// Pods that can't be rescheduled.
+    pub pinned: Vec<Pinned>,
+    /// DaemonSets whose pods stay, once each.
+    pub kept: Vec<String>,
+}
+
 /// The objects to reschedule to drain `node` (design D2): the owner of each pod on it,
-/// once each, and each CronJob stored on it. A pod whose owner has no stored manifest
-/// can't be rescheduled, so it's returned as pinned.
-pub(crate) fn drain_targets(
-    state: &ClusterState,
-    node: &str,
-) -> Result<(Vec<SupportedResources>, Vec<Pinned>), SkateError> {
+/// once each, and each CronJob stored on it. DaemonSet pods are left running. A pod whose
+/// owner has no stored manifest can't be rescheduled, so it's returned as pinned.
+pub(crate) fn drain_targets(state: &ClusterState, node: &str) -> Result<DrainTargets, SkateError> {
     if !state.nodes.iter().any(|n| n.node_name == node) {
         return Err(anyhow!("node {} not found", node).into());
     }
     let mut owners: Vec<(ResourceType, NamespacedName)> = vec![];
     let mut pinned = vec![];
+    let mut kept = vec![];
     for pod in pods_on(state, node) {
         let owner = owner(&pod);
+        if owner.0 == ResourceType::DaemonSet {
+            let ds = describe("daemonset", &owner.1);
+            if !kept.contains(&ds) {
+                kept.push(ds);
+            }
+            continue;
+        }
         if owner.0 == ResourceType::CronJob {
             // a run: its CronJob moves only if stored here (below), a finished run is
             // left, and one still going finishes where it is
@@ -201,7 +219,11 @@ pub(crate) fn drain_targets(
                 .and_then(|c| SupportedResources::from_record(c.object).ok())
         })
         .collect();
-    Ok((targets, pinned))
+    Ok(DrainTargets {
+        targets,
+        pinned,
+        kept,
+    })
 }
 
 /// What a failed operation leaves on `node`: the pod itself, or the pods (and CronJob) of
@@ -264,7 +286,11 @@ pub(crate) async fn plan_drain(
 ) -> Result<DrainPlan, SkateError> {
     let mut planned = state.clone();
     cordon_in(&mut planned, node)?;
-    let (targets, mut pinned) = drain_targets(&planned, node)?;
+    let DrainTargets {
+        targets,
+        mut pinned,
+        kept,
+    } = drain_targets(&planned, node)?;
     let pods = pods_on(&planned, node);
     let before = planned.clone();
     let (ops, failed) = scheduler.plan_all(conns, &mut planned, targets).await;
@@ -289,6 +315,7 @@ pub(crate) async fn plan_drain(
         node: node.to_string(),
         ops,
         pinned,
+        kept,
         errors,
         state: planned,
     })
@@ -296,8 +323,19 @@ pub(crate) async fn plan_drain(
 
 impl DrainPlan {
     /// The plan as lines to show before confirming (design D5): what's removed, created
-    /// and moved, then what stays (or, with `force`, is stopped) and what failed.
+    /// and moved, then what stays (or, with `force`, is stopped) and what failed, then the
+    /// DaemonSets whose pods keep running.
     pub fn lines(&self, force: bool) -> Vec<String> {
+        let mut lines = self.change_lines(force);
+        lines.extend(
+            self.kept
+                .iter()
+                .map(|ds| format!("= {ds} keeps its pod on {}", self.node)),
+        );
+        lines
+    }
+
+    fn change_lines(&self, force: bool) -> Vec<String> {
         let mut lines = vec![];
         for p in &self.ops {
             let op = &p.op;
@@ -331,9 +369,10 @@ impl DrainPlan {
         lines
     }
 
-    /// Whether there's nothing to do: nothing to move, stop or report.
+    /// Whether there's nothing to do: nothing to move, stop or report. DaemonSet pods
+    /// that stay don't count.
     pub fn is_empty(&self) -> bool {
-        self.lines(false).is_empty()
+        self.change_lines(false).is_empty()
     }
 }
 
@@ -352,6 +391,7 @@ pub(crate) async fn drain(
         pinned,
         errors: plan_errors,
         mut state,
+        ..
     } = plan;
     let conn = conns
         .find(&node)
@@ -565,13 +605,18 @@ mod tests {
         let cron_node = state.catalogue(None, &[ResourceType::CronJob], None, None)[0].nodes[0]
             .node_name
             .clone();
-        let (targets, pinned) = drain_targets(&state, &n).unwrap();
+        let DrainTargets {
+            targets,
+            pinned,
+            kept,
+        } = drain_targets(&state, &n).unwrap();
         assert!(pinned.is_empty(), "{pinned:?}");
-        let mut expected = vec!["deployment web/api", "daemonset web/agent", "pod web/tool"];
+        let mut expected = vec!["deployment web/api", "pod web/tool"];
         if cron_node == n {
             expected.push("cronjob web/backup");
         }
         assert_eq!(names(&targets), expected);
+        assert_eq!(kept, ["daemonset web/agent"]);
     }
 
     #[tokio::test]
@@ -590,8 +635,13 @@ mod tests {
             si.resources
                 .retain(|r| r.resource_type != ResourceType::Pod);
         }
-        let (targets, pinned) = drain_targets(&state, &n).unwrap();
+        let DrainTargets {
+            targets,
+            pinned,
+            kept,
+        } = drain_targets(&state, &n).unwrap();
         assert!(targets.is_empty());
+        assert!(kept.is_empty());
         assert_eq!(pinned.len(), 1);
         assert_eq!(pinned[0].what, "pod web/tool");
         assert_eq!(
@@ -643,8 +693,13 @@ mod tests {
         add_run(&mut state, n, "backup", true, PodmanPodStatus::Exited);
         add_run(&mut state, n, "backup-old", false, PodmanPodStatus::Exited);
         add_run(&mut state, n, "backup-now", true, PodmanPodStatus::Running);
-        let (targets, pinned) = drain_targets(&state, n).unwrap();
+        let DrainTargets {
+            targets,
+            pinned,
+            kept,
+        } = drain_targets(&state, n).unwrap();
         assert!(targets.is_empty(), "{:?}", names(&targets));
+        assert!(kept.is_empty());
         assert_eq!(pinned.len(), 1, "{pinned:?}");
         assert_eq!(pinned[0].what, "pod web/crn-backup-now");
         assert_eq!(
@@ -728,15 +783,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_daemonset_pod_is_removed() {
+    async fn a_daemonset_pod_keeps_running() {
         let mut state = cluster(&["n1", "n2"]);
         apply(&mut state, DAEMONSET).await;
         let plan = plan(&state, "n1").await;
         let ops = ops_of(&plan);
-        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert!(ops.is_empty(), "{ops:?}");
+        assert!(plan.is_empty());
         assert_eq!(
-            (ops[0].0.clone(), ops[0].2.as_str()),
-            (OpType::Delete, "n1")
+            plan.lines(false),
+            ["= daemonset web/agent keeps its pod on n1"]
         );
     }
 
@@ -815,7 +871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_volume_pins_its_pod_and_the_rest_still_moves() {
+    async fn a_local_volume_pins_its_pod() {
         let mut state = cluster(&["n1", "n2"]);
         apply(&mut state, &pvc("pgdata", SKATE_LOCAL_CLASS)).await;
         apply(&mut state, &bare_pod("pg", &["pgdata"])).await;
@@ -835,13 +891,9 @@ mod tests {
             plan.pinned[0].reason
         );
         assert!(plan.errors.is_empty(), "{:?}", plan.errors);
-        // the DaemonSet's pod still goes
-        let ops = ops_of(&plan);
-        assert_eq!(ops.len(), 1, "{ops:?}");
-        assert_eq!(
-            (ops[0].0.clone(), ops[0].2.clone()),
-            (OpType::Delete, n.clone())
-        );
+        // the DaemonSet's pod stays too
+        assert!(ops_of(&plan).is_empty());
+        assert_eq!(plan.kept, ["daemonset web/agent"]);
         let lines = plan.lines(false);
         assert!(
             lines
@@ -928,7 +980,8 @@ mod tests {
     #[tokio::test]
     async fn pinned_pods_fail_the_drain_after_the_rest_ran() {
         let (mut state, n) = pinned_state().await;
-        apply(&mut state, DAEMONSET).await;
+        // replicas spread over both nodes, so some run beside pg
+        apply(&mut state, &deployment("api", 4, "RollingUpdate")).await;
         let (mocks, conns) = conns(&["n1", "n2"]);
         let sched = scheduler();
         let plan = plan_drain(&sched, &conns, &state, &n).await.unwrap();
@@ -941,13 +994,18 @@ mod tests {
             outcome.errors
         );
         let calls = mocks.iter().find(|m| m.name == n).unwrap().calls();
-        // the DaemonSet's pod went; pg didn't
+        // the replicas went; pg didn't
         let removed: Vec<_> = calls
             .iter()
             .filter(|(op, _)| op == "remove_resource_by_manifest")
             .collect();
-        assert_eq!(removed.len(), 1, "{calls:?}");
-        assert!(removed[0].1.contains("agent"), "{removed:?}");
+        assert!(!removed.is_empty(), "{calls:?}");
+        assert!(
+            removed
+                .iter()
+                .all(|(_, m)| m.contains("api") && !m.contains("pgdata")),
+            "{removed:?}"
+        );
     }
 
     #[tokio::test]

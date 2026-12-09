@@ -359,7 +359,7 @@ impl DefaultScheduler {
         state: &ClusterState,
     ) -> Result<HashMap<String, String>, Box<dyn Error>> {
         let mut suffixes: HashMap<String, String> = HashMap::new();
-        for node in state.nodes.iter().filter(|n| n.schedulable()) {
+        for node in state.nodes.iter().filter(|n| n.runs_daemonsets()) {
             let id = node
                 .host_info
                 .as_ref()
@@ -421,8 +421,8 @@ impl DefaultScheduler {
 
         let mut actions = HashMap::from([(metadata_name(&ds), default_ops)]);
 
-        let schedulable_nodes = state.nodes.iter().filter(|n| n.schedulable());
-        let unschedulable_nodes = state.nodes.iter().filter(|n| !n.schedulable());
+        let schedulable_nodes = state.nodes.iter().filter(|n| n.runs_daemonsets());
+        let unschedulable_nodes = state.nodes.iter().filter(|n| !n.runs_daemonsets());
 
         for node in unschedulable_nodes {
             let existing_pods = node.filter_pods(&|p| {
@@ -805,7 +805,9 @@ impl DefaultScheduler {
                 .unwrap_or_default();
             previous_hash == new_hash
                 && pod_info.status == PodmanPodStatus::Running
-                && node.schedulable()
+                && (node.schedulable()
+                    || (crate::scheduler::unschedulable::is_daemonset_pod(&new_pod)
+                        && node.runs_daemonsets()))
         });
 
         let op = |operation: OpType, node: Option<NodeState>| ScheduledOperation {
@@ -3336,6 +3338,104 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(after, expected);
+    }
+
+    fn cordoned(name: &str) -> NodeState {
+        let mut n = test_helpers::objects::node_state(name);
+        n.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .cordoned = true;
+        n.status = crate::state::state::NodeStatus::Unhealthy;
+        n.message = Some(crate::node_client::CORDONED_MESSAGE.into());
+        n
+    }
+
+    #[test]
+    fn daemonset_pods_run_on_cordoned_nodes_but_not_on_unhealthy_ones() {
+        // n2's skatelet doesn't answer properly: unhealthy for more than a cordon
+        let mut broken = cordoned("n3");
+        broken.host_info.as_mut().unwrap().skatelet_version = None;
+        let state = cluster_of(vec![
+            test_helpers::objects::node_state("n1"),
+            cordoned("n2"),
+            broken,
+        ]);
+        let nodes: Vec<_> = daemonset_pods(&state).into_iter().map(|(_, n)| n).collect();
+        assert_eq!(nodes, ["n1", "n2"]);
+    }
+
+    #[test]
+    fn a_daemonset_pod_on_a_cordoned_node_is_unchanged() {
+        use test_helpers::objects::WithPod;
+        let empty = cluster_of(vec![test_helpers::objects::node_state("n1")]);
+        let plan = DefaultScheduler::plan_daemonset(&empty, &agent_daemonset()).unwrap();
+        let SupportedResources::Pod(pod) = plan
+            .actions
+            .values()
+            .flatten()
+            .find(|op| matches!(op.resource, SupportedResources::Pod(_)))
+            .unwrap()
+            .resource
+            .clone()
+        else {
+            unreachable!()
+        };
+        // the node runs the planned pod
+        let running = |node: NodeState| {
+            let mut node = node.with_pod(&pod);
+            let si = node
+                .host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap();
+            for p in si.pods.iter_mut().flatten() {
+                p.status = PodmanPodStatus::Running;
+            }
+            node
+        };
+        let pod_ops = |node: NodeState| -> Vec<OpType> {
+            DefaultScheduler::plan_daemonset(&cluster_of(vec![node]), &agent_daemonset())
+                .unwrap()
+                .actions
+                .values()
+                .flatten()
+                .filter(|op| matches!(op.resource, SupportedResources::Pod(_)))
+                .map(|op| op.operation.clone())
+                .collect()
+        };
+        assert_eq!(
+            pod_ops(running(test_helpers::objects::node_state("n1"))),
+            [OpType::Unchanged]
+        );
+        assert_eq!(pod_ops(running(cordoned("n1"))), [OpType::Unchanged]);
+    }
+
+    #[test]
+    fn only_daemonset_pods_pass_the_unschedulable_filter_on_a_cordoned_node() {
+        use crate::scheduler::plugins::Filter;
+        let filter = unschedulable::UnschedulableFilter {};
+        let node = cordoned("n1");
+        let labelled = |labels: &[(&str, &str)]| Pod {
+            metadata: ObjectMeta {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ds_pod = labelled(&[(&SkateLabels::Daemonset.to_string(), "agent")]);
+        assert!(filter.filter(&ds_pod, &node).is_ok());
+        assert!(filter.filter(&labelled(&[]), &node).is_err());
     }
 
     #[test]

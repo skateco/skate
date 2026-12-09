@@ -84,10 +84,14 @@ impl<D: DrainDeps + RefreshDeps> Drain<D> {
 /// The plan as printed before the prompt (design D5).
 fn plan_text(plan: &DrainPlan, force: bool) -> String {
     if plan.is_empty() {
-        return format!(
+        let mut text = format!(
             "Nothing to reschedule on {}; it will be cordoned.",
             plan.node
         );
+        for line in plan.lines(force) {
+            text.push_str(&format!("\n  {line}"));
+        }
+        return text;
     }
     let mut text = format!("Draining {} will:\n", plan.node);
     for line in plan.lines(force) {
@@ -121,7 +125,6 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockNodeClient;
     use crate::test_helpers::tempdir::TempDir;
     use crate::util::SkateLabels;
-    use k8s_openapi::api::core::v1::Pod;
 
     const POD: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: tool\n  namespace: web\nspec:\n  containers:\n  - {name: app, image: busybox}\n";
 
@@ -145,7 +148,7 @@ mod tests {
                 .labels
                 .get_or_insert_default()
                 .insert(SkateLabels::Name.to_string(), "tool".into());
-            let mut info: crate::skatelet::system::podman::PodmanPodInfo = Pod::from(pod).into();
+            let mut info: crate::skatelet::system::podman::PodmanPodInfo = pod.into();
             info.status = crate::skatelet::system::podman::PodmanPodStatus::Running;
             si.pods = Some(vec![info]);
         }

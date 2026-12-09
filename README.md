@@ -97,10 +97,11 @@ pods` reads pods and not Secrets, and applying a Deployment skips Ingresses and 
 
 ### Draining a node
 
-`skate cordon <node>` stops new pods landing on a node; `skate drain <node>` also empties
-it. It cordons the node, then reschedules every Deployment, DaemonSet, CronJob and bare pod
-with a pod on it, as reapplying each would: Deployments follow their strategy, DaemonSet
-pods on the node are removed, and pods with `skate-movable` volumes move with them.
+`skate cordon <node>` stops new pods (other than DaemonSets') landing on a node; `skate drain <node>` also empties
+it. It cordons the node, then reschedules every Deployment, CronJob and bare pod with a pod
+on it, as reapplying each would: Deployments follow their strategy, and pods with
+`skate-movable` volumes move with them. DaemonSet pods stay, as in Kubernetes: DaemonSets
+run on cordoned nodes, so a drained node keeps its DNS and ingress.
 
 Before changing anything it shows the plan, volume moves with their estimated time
 included, and asks to confirm (`-y` doesn't ask; `--dry-run` only prints the plan):
@@ -111,6 +112,7 @@ Draining node-1 will:
   + pod web/dpl-api-0 on node-2
   ⇄ pod web/app moves: PersistentVolumeClaim web/data (120.0 MiB used) from node-1 to node-2, about 3s
   ✖ pod web/pg stays on node-1: can't place pod pg.web: its PersistentVolumeClaim web/pgdata lives on node node-1, which is cordoned
+  = daemonset skate/coredns keeps its pod on node-1
 Pods marked ✖ keep running on the node; --force stops them.
 ```
 
