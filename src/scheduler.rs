@@ -316,7 +316,13 @@ impl DefaultScheduler {
     /// Hashes a workload's Pod template once and stores it as the workload's
     /// `skate.io/template-hash` annotation; generated Pods carry it as a label.
     fn stamp_template_hash(meta: &mut ObjectMeta, template: Option<&PodTemplateSpec>) -> String {
-        let hash = pod_template_hash(&template.cloned().unwrap_or_default());
+        // a CronJob's stored template carries the label (its runs are played from it); a
+        // record applied again (eg from `get -o yaml`) must hash as it did without it
+        let mut template = template.cloned().unwrap_or_default();
+        if let Some(labels) = template.metadata.as_mut().and_then(|m| m.labels.as_mut()) {
+            labels.remove(&SkateLabels::TemplateHash.to_string());
+        }
+        let hash = pod_template_hash(&template);
         meta.annotations
             .get_or_insert_with(Default::default)
             .insert(SkateLabels::TemplateHash.to_string(), hash.clone());
@@ -6331,6 +6337,55 @@ volumes:
                 ("node-2".to_string(), OpType::Create),
             ])
         );
+    }
+
+    /// A CronJob printed by `get -o yaml` and applied again is unchanged.
+    #[test]
+    fn a_cronjob_printed_by_get_applies_again_unchanged() {
+        let yaml = "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web, labels: {app: backup}}\nspec:\n  schedule: \"* * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        metadata: {labels: {app: backup}}\n        spec:\n          containers:\n          - name: app\n            image: busybox\n            env:\n            - name: PW\n              valueFrom: {secretKeyRef: {name: db, key: pw}}\n";
+        let empty = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
+        let SupportedResources::CronJob(cron) = fixed_up(yaml).remove(0) else {
+            unreachable!()
+        };
+        // what the node stores: the planned CronJob
+        let plan = DefaultScheduler::plan_cronjob(&empty, &cron).unwrap();
+        let stored = plan
+            .actions
+            .values()
+            .flatten()
+            .next()
+            .unwrap()
+            .resource
+            .clone();
+        let mut item = crate::object_list_item::ObjectListItem::try_from(&stored).unwrap();
+        let manifest = crate::api::manifest::to_manifest(&stored).unwrap();
+        item.manifest = Some(manifest.clone());
+        let mut node = test_helpers::objects::node_state("node-1");
+        node.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![item];
+        let state = cluster_of(vec![node]);
+
+        let printed = crate::api::manifest::printable_record(&manifest);
+        let SupportedResources::CronJob(again) = SupportedResources::try_from(&printed)
+            .unwrap()
+            .fixup()
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let ops: Vec<_> = DefaultScheduler::plan_cronjob(&state, &again)
+            .unwrap()
+            .actions
+            .into_values()
+            .flatten()
+            .map(|op| op.operation)
+            .collect();
+        assert_eq!(ops, [OpType::Unchanged]);
     }
 
     #[test]
