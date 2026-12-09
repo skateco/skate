@@ -4,6 +4,7 @@
 pub(crate) mod actions;
 mod config;
 mod describe;
+pub(crate) mod drain;
 mod filter;
 mod logs;
 pub(crate) mod manifest;

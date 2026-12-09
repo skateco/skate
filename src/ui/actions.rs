@@ -7,6 +7,7 @@ use super::{AppState, UiDeps, html};
 use crate::api;
 use crate::config::Config;
 use crate::refresh::Refresh;
+use crate::scheduler::DefaultScheduler;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::InfoScope;
 use axum::extract::{Path, State};
@@ -21,15 +22,17 @@ use std::sync::Arc;
 pub(crate) enum Verb {
     Cordon,
     Uncordon,
+    Drain,
     Restart,
     Run,
     Delete,
 }
 
 impl Verb {
-    const ALL: [Verb; 5] = [
+    const ALL: [Verb; 6] = [
         Verb::Cordon,
         Verb::Uncordon,
+        Verb::Drain,
         Verb::Restart,
         Verb::Run,
         Verb::Delete,
@@ -39,6 +42,7 @@ impl Verb {
         match self {
             Verb::Cordon => "cordon",
             Verb::Uncordon => "uncordon",
+            Verb::Drain => "drain",
             Verb::Restart => "restart",
             Verb::Run => "run",
             Verb::Delete => "delete",
@@ -53,6 +57,7 @@ impl Verb {
         match self {
             Verb::Cordon => "Cordon",
             Verb::Uncordon => "Uncordon",
+            Verb::Drain => "Drain",
             Verb::Restart => "Restart",
             Verb::Run => "Run now",
             Verb::Delete => "Delete",
@@ -94,7 +99,8 @@ pub(crate) struct Pending {
 
 impl Pending {
     fn node(name: String, verb: &str) -> Option<Pending> {
-        let verb = Verb::parse(verb).filter(|v| matches!(v, Verb::Cordon | Verb::Uncordon))?;
+        let verb = Verb::parse(verb)
+            .filter(|v| matches!(v, Verb::Cordon | Verb::Uncordon | Verb::Drain))?;
         Some(Pending {
             target: Target::Node(name),
             verb,
@@ -186,8 +192,13 @@ impl Pending {
         }
     }
 
-    fn action(&self, now: i64) -> Action {
+    /// The action to run; `force` is the drain confirm step's force option.
+    fn action(&self, now: i64, force: bool) -> Action {
         match (&self.target, self.verb) {
+            (Target::Node(node), Verb::Drain) => Action::Drain {
+                node: node.clone(),
+                force,
+            },
             (Target::Node(node), verb) => Action::Cordon {
                 node: node.clone(),
                 cordon: verb == Verb::Cordon,
@@ -229,6 +240,10 @@ impl Pending {
         match self.verb {
             Verb::Cordon => format!("Cordoned {what} on {cluster}."),
             Verb::Uncordon => format!("Uncordoned {what} on {cluster}."),
+            Verb::Drain => match detail {
+                Some(stopped) => format!("Drained {what} on {cluster}. Stopped: {stopped}."),
+                None => format!("Drained {what} on {cluster}."),
+            },
             Verb::Restart => format!("Restarted {what} on {cluster}."),
             Verb::Run => match detail {
                 Some(node) => format!("Started a run of {what} on {cluster}, node {node}."),
@@ -256,6 +271,11 @@ pub(crate) enum Action {
         node: String,
         cordon: bool,
     },
+    /// Cordon `node` and reschedule what runs on it, as `skate drain` does.
+    Drain {
+        node: String,
+        force: bool,
+    },
     Restart {
         kind: ResourceType,
         namespace: String,
@@ -280,7 +300,16 @@ pub(crate) type ActionResult = Result<Option<String>, Vec<String>>;
 /// Carries out actions (design D4): on the nodes in `skate ui`, a script in tests.
 pub(crate) trait ActionRunner: Send + Sync {
     fn run(&self, cluster: String, action: Action) -> BoxFuture<'static, ActionResult>;
+
+    /// What draining `node` would do, as lines for its confirm step, or why it can't be
+    /// planned.
+    fn preview_drain(&self, _cluster: String, _node: String) -> BoxFuture<'static, Preview> {
+        Box::pin(async { Ok(vec![]) })
+    }
 }
+
+/// A drain's plan as lines, or why it couldn't be planned.
+pub(crate) type Preview = Result<Vec<String>, Vec<String>>;
 
 /// No runner: every action fails.
 pub(crate) struct NoActionRunner;
@@ -312,6 +341,42 @@ impl<D: UiDeps> ActionRunner for SshActionRunner<D> {
             .unwrap_or_else(|e| Err(one(format!("the action stopped: {e}"))))
         })
     }
+
+    fn preview_drain(&self, cluster: String, node: String) -> BoxFuture<'static, Preview> {
+        let (deps, config) = (self.deps.clone(), self.config.clone());
+        // planning goes through the scheduler too, which isn't `Send`
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current()
+                    .block_on(preview_over_ssh(&deps, &config, &cluster, &node))
+            })
+            .await
+            .unwrap_or_else(|e| Err(one(format!("planning stopped: {e}"))))
+        })
+    }
+}
+
+/// Plans draining `node` of `cluster` without changing anything.
+async fn preview_over_ssh<D: UiDeps>(
+    deps: &D,
+    config: &Config,
+    cluster: &str,
+    node: &str,
+) -> Preview {
+    let cluster = config
+        .active_cluster(Some(cluster.to_string()))
+        .map_err(one)?;
+    let ssh: Box<dyn crate::deps::SshManager> = deps.get();
+    let (conns, _) = ssh.cluster_connect(cluster).await;
+    let conns = conns.ok_or_else(|| one("no node connected"))?;
+    let state =
+        Refresh::<D>::refreshed_state(&cluster.name, &conns, config, &api::drain::drain_scope())
+            .await
+            .map_err(one)?;
+    let plan = api::drain::plan_drain(&DefaultScheduler::new(), &conns, &state, node)
+        .await
+        .map_err(one)?;
+    Ok(plan.lines(false))
 }
 
 fn one(e: impl ToString) -> Vec<String> {
@@ -359,6 +424,20 @@ async fn run_over_ssh<D: UiDeps>(
                 .await
                 .map_err(one)?;
             Ok(None)
+        }
+        Action::Drain { node, force } => {
+            let state = state(api::drain::drain_scope()).await.map_err(one)?;
+            let scheduler = DefaultScheduler::new();
+            let plan = api::drain::plan_drain(&scheduler, conns, &state, &node)
+                .await
+                .map_err(one)?;
+            let outcome = api::drain::drain(&scheduler, conns, plan, force)
+                .await
+                .map_err(one)?;
+            if !outcome.errors.is_empty() {
+                return Err(outcome.errors);
+            }
+            Ok((!outcome.stopped.is_empty()).then(|| outcome.stopped.join(", ")))
         }
         Action::RunNow {
             namespace,
@@ -420,6 +499,11 @@ struct ActionView {
     back_label: String,
     /// Why the last attempt was refused, shown above the confirm step.
     refused: String,
+    /// A drain's plan, and why it couldn't be planned (spec: Drain confirm shows the plan).
+    plan: Vec<String>,
+    plan_errors: Vec<String>,
+    /// Offer a drain's force option.
+    force_option: bool,
     outcome: Option<OutcomeView>,
 }
 
@@ -433,7 +517,12 @@ struct OutcomeView {
 }
 
 impl AppState {
-    fn confirm_view(&self, pending: &Pending, refused: String) -> ActionView {
+    fn confirm_view(
+        &self,
+        pending: &Pending,
+        refused: String,
+        preview: Option<Preview>,
+    ) -> ActionView {
         let cluster = self.snapshot.get().cluster;
         let (back_url, back_label) = pending.back();
         ActionView {
@@ -449,8 +538,23 @@ impl AppState {
             back_label: back_label.to_string(),
             refused,
             cluster,
+            force_option: pending.verb == Verb::Drain,
+            plan: preview.clone().and_then(Result::ok).unwrap_or_default(),
+            plan_errors: preview.and_then(Result::err).unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// `pending`'s confirm step, planning a drain first.
+    async fn confirm(&self, pending: &Pending, refused: String) -> ActionView {
+        let preview = match (&pending.target, pending.verb) {
+            (Target::Node(node), Verb::Drain) => {
+                let cluster = self.snapshot.get().cluster;
+                Some(self.actions.preview_drain(cluster, node.clone()).await)
+            }
+            _ => None,
+        };
+        self.confirm_view(pending, refused, preview)
     }
 
     fn outcome_view(&self, pending: &Pending, cluster: &str, result: ActionResult) -> ActionView {
@@ -523,6 +627,9 @@ pub(crate) struct ActionForm {
     cluster: String,
     #[serde(default)]
     confirm: String,
+    /// A drain's force option: present when ticked.
+    #[serde(default)]
+    force: Option<String>,
 }
 
 fn not_found() -> Response {
@@ -535,12 +642,10 @@ pub(crate) async fn confirm_node(
     Path((name, verb)): Path<(String, String)>,
 ) -> Response {
     match Pending::node(name, &verb) {
-        Some(p) => app.respond(
-            &headers,
-            StatusCode::OK,
-            &p,
-            &app.confirm_view(&p, String::new()),
-        ),
+        Some(p) => {
+            let view = app.confirm(&p, String::new()).await;
+            app.respond(&headers, StatusCode::OK, &p, &view)
+        }
         None => not_found(),
     }
 }
@@ -555,7 +660,7 @@ pub(crate) async fn confirm_object(
             &headers,
             StatusCode::OK,
             &p,
-            &app.confirm_view(&p, String::new()),
+            &app.confirm_view(&p, String::new(), None),
         ),
         None => not_found(),
     }
@@ -589,7 +694,12 @@ pub(crate) async fn run_object(
 /// time, and wakes the poller when it ends (design D4, D5).
 async fn run(app: AppState, headers: HeaderMap, pending: Pending, form: ActionForm) -> Response {
     let refuse = |status: StatusCode, why: String| {
-        app.respond(&headers, status, &pending, &app.confirm_view(&pending, why))
+        app.respond(
+            &headers,
+            status,
+            &pending,
+            &app.confirm_view(&pending, why, None),
+        )
     };
     let active = app.active.borrow().clone();
     if form.cluster != active {
@@ -616,7 +726,7 @@ async fn run(app: AppState, headers: HeaderMap, pending: Pending, form: ActionFo
             "Another action is running. Nothing was changed; try again when it ends.".to_string(),
         );
     };
-    let action = pending.action(chrono::Utc::now().timestamp());
+    let action = pending.action(chrono::Utc::now().timestamp(), form.force.is_some());
     let (runner, wake, cluster) = (app.actions.clone(), app.refresh_now.clone(), form.cluster);
     let task_cluster = cluster.clone();
     // a dropped request drops this handler, not the task (design D4)
@@ -745,6 +855,18 @@ mod tests {
             })
             .await,
             vec![scope("Some([PersistentVolumeClaim, CronJob])", true, false)]
+        );
+        assert_eq!(
+            scopes_of(Action::Drain {
+                node: "node-1".to_string(),
+                force: false,
+            })
+            .await,
+            vec![scope(
+                "Some([Deployment, DaemonSet, CronJob, Pod, PersistentVolumeClaim, StorageClass])",
+                true,
+                true
+            )]
         );
         // other deletes and cordons need no refresh at all
         assert!(

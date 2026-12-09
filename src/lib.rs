@@ -22,6 +22,7 @@ mod controllers;
 mod cordon;
 mod cron;
 mod describe;
+mod drain;
 mod logs;
 mod object_list_item;
 mod oci;

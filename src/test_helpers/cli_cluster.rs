@@ -133,6 +133,7 @@ impl crate::refresh::RefreshDeps for Nodes {}
 impl crate::apply::ApplyDeps for Nodes {}
 impl crate::cluster::ClusterDeps for Nodes {}
 impl crate::cordon::CordonDeps for Nodes {}
+impl crate::drain::DrainDeps for Nodes {}
 impl crate::rollout::RolloutDeps for Nodes {}
 impl crate::create::CreateDeps for Nodes {}
 impl crate::delete::DeleteDeps for Nodes {}
