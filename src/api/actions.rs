@@ -89,7 +89,7 @@ pub(crate) async fn restart(
                 && targets.contains(&item.object.name)
         })
         .filter_map(|item| {
-            let deserialized = SupportedResources::try_from(item.object.deref()).ok();
+            let deserialized = SupportedResources::from_record(item.object.deref()).ok();
             // invalidate the stored hash, so the scheduler sees a change
             item.object.manifest_hash = "".to_string();
             item.object.manifest = item.object.manifest.clone().map(taint_manifest);

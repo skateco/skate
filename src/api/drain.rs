@@ -198,7 +198,7 @@ pub(crate) fn drain_targets(
                 )
                 .into_iter()
                 .find(|c| c.object.manifest.is_some())
-                .and_then(|c| SupportedResources::try_from(c.object).ok())
+                .and_then(|c| SupportedResources::from_record(c.object).ok())
         })
         .collect();
     Ok((targets, pinned))

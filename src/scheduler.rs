@@ -4840,6 +4840,109 @@ volumes:
             .unwrap()
     }
 
+    /// Replans every stored record of `kinds` as reschedule does, in a dry run.
+    async fn replan_records(state: &mut ClusterState, kinds: &[ResourceType]) -> ScheduleResult {
+        let objects: Vec<_> = state
+            .catalogue(None, kinds, None, None)
+            .into_iter()
+            .map(|c| SupportedResources::from_record(c.object).unwrap())
+            .collect();
+        for kind in kinds {
+            assert!(
+                objects
+                    .iter()
+                    .any(|o| Into::<ResourceType>::into(o) == *kind),
+                "no {kind} record"
+            );
+        }
+        dry_run_scheduler()
+            .schedule(&NodeClients { clients: vec![] }, state, objects, true)
+            .await
+            .unwrap()
+    }
+
+    /// The operations of `result` that change something.
+    fn changes(result: &ScheduleResult) -> Vec<String> {
+        result
+            .placements
+            .iter()
+            .filter(|op| {
+                // a silent create rewrites a workload's record on each node, every apply
+                (!matches!(op.operation, OpType::Unchanged | OpType::Info) && !op.silent)
+                    || op.error.is_some()
+            })
+            .map(|op| format!("{:?} {}", op.operation, op.resource.name()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replanned_records_are_unchanged() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let yaml = format!(
+            "{SERVICE}---\n{}",
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: apps}\nspec:\n  replicas: 2\n  selector: {}\n  template:\n    spec:\n      containers:\n      - name: app\n        image: busybox\n        env:\n        - name: PW\n          valueFrom: {secretKeyRef: {name: db, key: pw}}\n"
+        );
+        let yaml = format!(
+            "{yaml}---\n{}",
+            "apiVersion: v1\nkind: Pod\nmetadata: {name: tool, namespace: apps}\nspec:\n  nodeSelector: {skate.io/nodename: node-1}\n  containers:\n  - name: app\n    image: busybox\n    resources: {requests: {cpu: 100m, memory: 64Mi}}\n"
+        );
+        let first = dry_apply(&mut state, &yaml).await;
+        assert!(first.failures().is_empty(), "{:?}", first.failures());
+        // a dry run leaves Deployment and Pod records to the nodes: store what they're sent
+        for op in &first.placements {
+            let stored = match &op.resource {
+                SupportedResources::Deployment(_) => true,
+                SupportedResources::Pod(_) => op.resource.name().name == "tool",
+                _ => false,
+            };
+            if !stored || op.operation != OpType::Create {
+                continue;
+            }
+            // the node hashes what it stores, if the scheduler didn't
+            let mut r = op.resource.clone();
+            if let SupportedResources::Deployment(d) = &mut r {
+                hash_k8s_resource(d);
+            }
+            let mut item = crate::object_list_item::ObjectListItem::try_from(&r).unwrap();
+            item.manifest = Some(crate::api::manifest::to_manifest(&r).unwrap());
+            let node = op.node.as_ref().map(|n| n.node_name.clone());
+            for n in state
+                .nodes
+                .iter()
+                .map(|n| n.node_name.clone())
+                .collect::<Vec<_>>()
+            {
+                if node.is_none() || node.as_deref() == Some(n.as_str()) {
+                    with_record(&mut state, &n, item.clone());
+                }
+            }
+        }
+        // each node gives the Service a cluster IP, which its record keeps; pods run
+        for n in state.nodes.iter_mut() {
+            let si = n.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+            for p in si.pods.iter_mut().flatten() {
+                p.status = PodmanPodStatus::Running;
+            }
+            for r in si.resources.iter_mut() {
+                if r.resource_type == ResourceType::Service
+                    && let Some(m) = r.manifest.as_mut()
+                {
+                    m["spec"]["clusterIP"] = serde_yaml::Value::from("10.1.2.3");
+                }
+            }
+        }
+        let again = replan_records(
+            &mut state,
+            &[
+                ResourceType::Service,
+                ResourceType::Deployment,
+                ResourceType::Pod,
+            ],
+        )
+        .await;
+        assert_eq!(changes(&again), Vec::<String>::new());
+    }
+
     fn created_pods(result: &ScheduleResult) -> Vec<(Pod, String)> {
         result
             .placements
@@ -6587,6 +6690,15 @@ volumes:
                 "{:?}",
                 unchanged.placements
             );
+        }
+
+        #[tokio::test]
+        async fn a_replanned_cronjob_record_with_a_claim_is_unchanged() {
+            let mut state = homed_state("node-2");
+            let first = dry_apply(&mut state, &cron_yaml("busybox", &["data"])).await;
+            assert!(first.failures().is_empty(), "{:?}", first.failures());
+            let again = replan_records(&mut state, &[ResourceType::CronJob]).await;
+            assert_eq!(changes(&again), Vec::<String>::new());
         }
 
         #[tokio::test]

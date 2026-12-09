@@ -580,6 +580,13 @@ impl SupportedResources {
             }
         }
         for volume in spec.volumes.iter_mut().flatten() {
+            // the scheduler binds a claim to its PVC's podman volume, `skate-<ns>_<claim>`
+            if let Some(c) = volume.persistent_volume_claim.as_mut()
+                && let Some((claim_ns, claim, _)) = crate::storage::parse_volume_name(&c.claim_name)
+                && claim_ns == ns
+            {
+                c.claim_name = claim;
+            }
             if let Some(name) = volume.secret.as_mut().and_then(|s| s.secret_name.as_mut()) {
                 Self::unqualify(name, ns);
             }
@@ -587,10 +594,20 @@ impl SupportedResources {
     }
 
     /// Inverse of `fixup_metadata` plus what the scheduler adds: drops every `skate.io/`
-    /// label and annotation, the `io.skate` annotation and `generation`. Maps that end up
-    /// empty become `None`.
+    /// label and annotation, the labels it puts on pods and templates (`pvc.skate.io/`,
+    /// `nodeselector/`, `requests/`), the `io.skate` annotation and `generation`. Maps
+    /// that end up empty become `None`.
     fn unfixup_metadata(mut meta: ObjectMeta) -> ObjectMeta {
-        let is_skate = |k: &String| k.starts_with("skate.io/");
+        let is_skate = |k: &String| {
+            [
+                "skate.io/",
+                "pvc.skate.io/",
+                "nodeselector/",
+                crate::spec::node_helpers::REQUESTS_LABEL_PREFIX,
+            ]
+            .iter()
+            .any(|p| k.starts_with(p))
+        };
         meta.labels = meta
             .labels
             .map(|l| l.into_iter().filter(|(k, _)| !is_skate(k)).collect())
@@ -678,6 +695,14 @@ impl SupportedResources {
             _ => {}
         }
         resource
+    }
+
+    /// The manifest a stored record was applied as, fixed up again: what to replan the
+    /// record from (reschedule, drain, a new node). Replanning the record as stored would
+    /// hash what the scheduler and node added (a Service's cluster IP, a CronJob's bound
+    /// claims and template hash) and recreate it every time.
+    pub fn from_record(item: &ObjectListItem) -> Result<Self, Box<dyn Error>> {
+        Self::try_from(item)?.unfixup().fixup()
     }
 
     /// Inverse of `fixup`: turns a stored resource back into the manifest the user applied,
