@@ -9,6 +9,7 @@ use crate::create::{Create, CreateArgs, CreateDeps};
 use crate::delete::{Delete, DeleteArgs, DeleteDeps};
 use crate::deps::SkateDeps;
 use crate::describe::{Describe, DescribeArgs, DescribeDeps};
+use crate::drain::{Drain, DrainArgs, DrainDeps};
 use crate::errors::SkateError;
 use crate::get::{Get, GetArgs, GetDeps};
 use crate::logs::{LogArgs, Logs, LogsDeps};
@@ -74,6 +75,10 @@ enum Commands {
     Cordon(CordonArgs),
     #[command(long_about = "Remove unschedulable taint on a node")]
     Uncordon(UncordonArgs),
+    #[command(
+        long_about = "Cordon a node and reschedule everything running on it: Deployments, DaemonSets, CronJobs and bare pods. Pods that can't leave the node (eg a skate-local PVC lives there) keep running and make the command fail, unless --force stops them."
+    )]
+    Drain(DrainArgs),
     #[command(long_about = "Cluster actions")]
     Cluster(ClusterArgs),
     #[command(long_about = "Rollout actions")]
@@ -106,6 +111,7 @@ impl ClusterDeps for SkateDeps {}
 impl CreateDeps for SkateDeps {}
 impl DeleteDeps for SkateDeps {}
 impl CordonDeps for SkateDeps {}
+impl DrainDeps for SkateDeps {}
 impl RefreshDeps for SkateDeps {}
 impl GetDeps for SkateDeps {}
 impl DescribeDeps for SkateDeps {}
@@ -126,6 +132,7 @@ pub trait AllDeps:
     + CreateDeps
     + DeleteDeps
     + CordonDeps
+    + DrainDeps
     + RefreshDeps
     + GetDeps
     + DescribeDeps
@@ -189,6 +196,13 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
         Commands::Uncordon(args) => {
             let cordon = Cordon { deps };
             cordon.uncordon(args).await
+        }
+        Commands::Drain(args) => {
+            let drain = Drain {
+                deps,
+                confirm: crate::drain::ask,
+            };
+            drain.drain(args).await
         }
         Commands::Cluster(args) => {
             let cluster = Cluster { deps };
@@ -336,6 +350,7 @@ mod tests {
     impl CreateDeps for TestDeps {}
     impl DeleteDeps for TestDeps {}
     impl CordonDeps for TestDeps {}
+    impl crate::drain::DrainDeps for TestDeps {}
     impl GetDeps for TestDeps {}
     impl DescribeDeps for TestDeps {}
     impl LogsDeps for TestDeps {}
@@ -410,6 +425,7 @@ mod tests {
         impl CreateDeps for Recording {}
         impl DeleteDeps for Recording {}
         impl CordonDeps for Recording {}
+        impl crate::drain::DrainDeps for Recording {}
         impl GetDeps for Recording {}
         impl DescribeDeps for Recording {}
         impl LogsDeps for Recording {}

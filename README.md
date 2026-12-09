@@ -95,6 +95,30 @@ that node until it's upgraded. Commands ask each node only for what they use: `s
 pods` reads pods and not Secrets, and applying a Deployment skips Ingresses and Secrets.
 `skate get all` and `skate ui` read everything.
 
+### Draining a node
+
+`skate cordon <node>` stops new pods landing on a node; `skate drain <node>` also empties
+it. It cordons the node, then reschedules every Deployment, DaemonSet, CronJob and bare pod
+with a pod on it, as reapplying each would: Deployments follow their strategy, DaemonSet
+pods on the node are removed, and pods with `skate-movable` volumes move with them.
+
+Before changing anything it shows the plan, volume moves with their estimated time
+included, and asks to confirm (`-y` doesn't ask; `--dry-run` only prints the plan):
+
+```
+Draining node-1 will:
+  - pod web/dpl-api-0 removed from node-1
+  + pod web/dpl-api-0 on node-2
+  ⇄ pod web/app moves: PersistentVolumeClaim web/data (120.0 MiB used) from node-1 to node-2, about 3s
+  ✖ pod web/pg stays on node-1: can't place pod pg.web: its PersistentVolumeClaim web/pgdata lives on node node-1, which is cordoned
+Pods marked ✖ keep running on the node; --force stops them.
+```
+
+A pod that can't leave the node, such as one mounting a `skate-local` PVC that lives there,
+keeps running: everything else is drained, and the command fails naming it. `--force`
+stops such pods instead, leaving their volumes on the node. They don't come back when the
+node is uncordoned: reapply them, or `skate rollout restart` their workload.
+
 ### Built on
 - Podman
 - Openresty
@@ -480,6 +504,8 @@ cluster they started on. It doesn't change your config or the CLI's current cont
 The UI can also make everyday changes, each the same as its CLI command:
 
 - **Cordon** or **Uncordon** a node, from the Nodes page (`skate cordon`/`uncordon`).
+- **Drain** a node (`skate drain`). The confirm step shows the plan, and a force option
+  stops pods that can't leave the node.
 - **Restart** a Deployment or DaemonSet (`skate rollout restart`).
 - **Run now** a CronJob (`skate create job --from cronjob/<name>`). It starts the run
   and doesn't wait for it to finish.

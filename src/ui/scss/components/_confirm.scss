@@ -24,6 +24,25 @@
     color: var(--muted);
   }
 
+  // A drain's plan: one line per change, wrapping long ones.
+  &__plan {
+    @include font("sm", "normal", $font-mono);
+
+    margin: 0 0 space(4);
+    padding-left: 0;
+    list-style: none;
+    overflow-wrap: anywhere;
+
+    li + li { margin-top: space(1); }
+  }
+
+  &__check {
+    display: flex;
+    gap: space(2);
+    align-items: baseline;
+    margin: 0 0 space(4);
+  }
+
   &__input {
     @include control;
     @include font("sm", "normal", $font-mono);

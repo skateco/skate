@@ -486,9 +486,10 @@ impl AppState {
             &NodeView {
                 status: StatusView::from(&snap),
                 missing,
-                action: detail
+                actions: detail
                     .as_ref()
-                    .map(|d| node_action(name, d.summary.cordoned)),
+                    .map(|d| node_actions(name, d.summary.cordoned))
+                    .unwrap_or_default(),
                 node: detail.as_ref().zip(snap.state.as_deref()).map(|(d, s)| {
                     views::node_page(d, &api::pod_usage(s, &snap.node_details), selected)
                 }),
@@ -810,8 +811,8 @@ struct NodeRow {
     skatelet: String,
     /// Its page.
     href: String,
-    /// Cordon, or Uncordon if it's cordoned.
-    action: ActionLink,
+    /// Cordon (or Uncordon if it's cordoned), then Drain.
+    actions: Vec<ActionLink>,
 }
 
 const MISSING: &str = "–";
@@ -843,26 +844,31 @@ impl From<&NodeSummary> for NodeRow {
             },
             skatelet: n.skatelet_version.clone().unwrap_or(MISSING.to_string()),
             href: views::node_path(&n.name),
-            action: node_action(&n.name, n.cordoned),
+            actions: node_actions(&n.name, n.cordoned),
         }
     }
 }
 
-/// Cordon node `name`, or Uncordon it if it's `cordoned`.
-fn node_action(name: &str, cordoned: bool) -> ActionLink {
-    let verb = match cordoned {
+/// Cordon node `name` (or Uncordon it if it's `cordoned`), and Drain it.
+fn node_actions(name: &str, cordoned: bool) -> Vec<ActionLink> {
+    let cordon = match cordoned {
         true => actions::Verb::Uncordon,
         false => actions::Verb::Cordon,
     };
-    let pending = actions::Pending {
-        target: actions::Target::Node(name.to_string()),
-        verb,
-    };
-    ActionLink {
-        url: pending.path(),
-        label: verb.label(),
-        destructive: false,
-    }
+    [cordon, actions::Verb::Drain]
+        .into_iter()
+        .map(|verb| {
+            let pending = actions::Pending {
+                target: actions::Target::Node(name.to_string()),
+                verb,
+            };
+            ActionLink {
+                url: pending.path(),
+                label: verb.label(),
+                destructive: false,
+            }
+        })
+        .collect()
 }
 
 /// A node's page (openspec change `web-ui-node-detail`, design D5).
@@ -873,7 +879,7 @@ struct NodeView {
     /// Why there's no node to show, once the cluster has been read; empty otherwise.
     missing: String,
     node: Option<views::NodePage>,
-    action: Option<ActionLink>,
+    actions: Vec<ActionLink>,
 }
 
 /// A kind's list as JSON: its `api` summaries as `items`, with the snapshot's time.
@@ -3254,7 +3260,7 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
     mod action_routes {
         use super::*;
         use crate::skatelet::database::resource::ResourceType;
-        use actions::{Action, ActionResult, ActionRunner};
+        use actions::{Action, ActionResult, ActionRunner, Preview};
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3265,6 +3271,9 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             result: ActionResult,
             hold: Option<Arc<Notify>>,
             finished: Arc<AtomicBool>,
+            /// What a drain's confirm step is shown, and the (cluster, node) of each ask.
+            preview: Preview,
+            previewed: Arc<Mutex<Vec<(String, String)>>>,
         }
 
         impl Scripted {
@@ -3274,7 +3283,14 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                     result,
                     hold: None,
                     finished: Default::default(),
+                    preview: Ok(vec![]),
+                    previewed: Default::default(),
                 }
+            }
+
+            fn previewing(mut self, preview: Preview) -> Self {
+                self.preview = preview;
+                self
             }
 
             fn calls(&self) -> Vec<(String, Action)> {
@@ -3297,6 +3313,12 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                     finished.store(true, Ordering::SeqCst);
                     result
                 })
+            }
+
+            fn preview_drain(&self, cluster: String, node: String) -> BoxFuture<'static, Preview> {
+                self.previewed.lock().unwrap().push((cluster, node));
+                let preview = self.preview.clone();
+                Box::pin(async move { preview })
             }
         }
 
@@ -3729,6 +3751,143 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             );
             assert!(body.contains(">Uncordon</a>"), "{body}");
             assert!(!body.contains(">Cordon</a>"), "{body}");
+        }
+
+        // --- drain (openspec change `drain-nodes`) ---------------------------------
+
+        #[tokio::test]
+        async fn nodes_offer_drain_beside_cordon() {
+            let link = r##"<a class="button button--small" href="/actions/node/n1%3Cscript%3E/drain" hx-get="/actions/node/n1%3Cscript%3E/drain" hx-target="#action-panel" hx-push-url="false">Drain</a>"##;
+            let body = get_ok(&app(), "/fragments/nodes").await;
+            assert!(body.contains(link), "{body}");
+            let body = get_ok(&app(), "/cluster/nodes/n1%3Cscript%3E").await;
+            assert!(
+                body.contains(r#"href="/actions/node/n1%3Cscript%3E/drain""#),
+                "{body}"
+            );
+            assert!(body.contains(">Uncordon</a>"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn the_drain_confirm_step_shows_the_plan_and_a_force_option() {
+            let runner = Scripted::answering(Ok(None)).previewing(Ok(vec![
+                "⇄ pod web/app moves: PersistentVolumeClaim web/data (1.0 MiB) from n1<script> to n2, about 1s".into(),
+                "✖ pod web/pg stays on n1<script>: its PersistentVolumeClaim web/pgdata lives there".into(),
+            ]));
+            let app = with_runner(&runner);
+            let (status, body) = htmx_get(&app, "/actions/node/n1%3Cscript%3E/drain").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("Drain node n1&lt;script&gt; on prod?"),
+                "{body}"
+            );
+            assert!(
+                body.contains("<li>⇄ pod web/app moves: PersistentVolumeClaim web/data (1.0 MiB) from n1&lt;script&gt; to n2, about 1s</li>"),
+                "{body}"
+            );
+            assert!(
+                body.contains("<li>✖ pod web/pg stays on n1&lt;script&gt;: its PersistentVolumeClaim web/pgdata lives there</li>"),
+                "{body}"
+            );
+            assert!(
+                body.contains(r#"<input type="checkbox" name="force" value="on">"#),
+                "{body}"
+            );
+            assert_eq!(
+                runner.previewed.lock().unwrap().clone(),
+                [("prod".to_string(), "n1<script>".to_string())]
+            );
+            // other actions plan nothing and offer no force
+            let (_, body) = htmx_get(&app, "/actions/node/n1/cordon").await;
+            assert!(!body.contains(r#"name="force""#), "{body}");
+            assert_eq!(runner.previewed.lock().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_drain_that_cant_be_planned_says_why() {
+            let runner = Scripted::answering(Ok(None))
+                .previewing(Err(vec!["node n1 is unreachable".into()]));
+            let (_, body) = htmx_get(&with_runner(&runner), "/actions/node/n1/drain").await;
+            assert!(body.contains("The drain couldn't be planned:"), "{body}");
+            assert!(body.contains("<li>node n1 is unreachable</li>"), "{body}");
+        }
+
+        #[tokio::test]
+        async fn a_confirmed_drain_reaches_the_runner_with_its_force_option() {
+            let runner = Scripted::answering(Ok(None));
+            let app = with_runner(&runner);
+            for form in ["cluster=prod", "cluster=prod&force=on"] {
+                let (status, _, body) = send(
+                    &app,
+                    post(
+                        "/actions/node/n1%3Cscript%3E/drain",
+                        same_origin(),
+                        true,
+                        form,
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(
+                    body.contains("Drained node n1&lt;script&gt; on prod."),
+                    "{body}"
+                );
+            }
+            let actions: Vec<_> = runner.calls().into_iter().collect();
+            assert_eq!(
+                actions,
+                [
+                    (
+                        "prod".to_string(),
+                        Action::Drain {
+                            node: "n1<script>".into(),
+                            force: false
+                        }
+                    ),
+                    (
+                        "prod".to_string(),
+                        Action::Drain {
+                            node: "n1<script>".into(),
+                            force: true
+                        }
+                    ),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_drain_s_outcome_lists_pinned_pods_and_what_force_stopped() {
+            let pinned = "pod web/pg stays on n1: its PersistentVolumeClaim web/pgdata lives there";
+            let app = with_runner(&Scripted::answering(Err(vec![pinned.into()])));
+            let (status, _, body) = send(
+                &app,
+                post(
+                    "/actions/node/n1/drain",
+                    same_origin(),
+                    true,
+                    "cluster=prod",
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(body.contains("Drain node n1 on prod failed:"), "{body}");
+            assert!(body.contains(&format!("<li>{pinned}</li>")), "{body}");
+
+            let app = with_runner(&Scripted::answering(Ok(Some("pod web/pg".into()))));
+            let (_, _, body) = send(
+                &app,
+                post(
+                    "/actions/node/n1/drain",
+                    same_origin(),
+                    true,
+                    "cluster=prod&force=on",
+                ),
+            )
+            .await;
+            assert!(
+                body.contains("Drained node n1 on prod. Stopped: pod web/pg."),
+                "{body}"
+            );
         }
 
         #[test]

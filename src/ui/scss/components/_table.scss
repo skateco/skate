@@ -54,6 +54,12 @@
   [aria-sort="descending"] &__sort::after { content: " ↓"; }
   &__num { text-align: right; }
 
+  &__actions {
+    white-space: nowrap;
+
+    .button + .button { margin-left: space(2); }
+  }
+
   &__note {
     color: var(--muted);
     font-size: font-size("xs");

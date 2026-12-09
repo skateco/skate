@@ -10,11 +10,18 @@
 <form class="confirm{{#if destructive}} confirm--danger{{/if}}" action="{{post_url}}" method="post" hx-post="{{post_url}}" hx-target="#action-panel" hx-disabled-elt="find button" hx-indicator="this">
 <p class="confirm__title">{{title}}</p>
 {{#if refused}}<p class="notice notice--warn" role="alert">{{refused}}</p>{{/if}}
+{{#if plan}}<ul class="confirm__plan">
+{{#each plan}}<li>{{this}}</li>
+{{/each}}</ul>{{/if}}
+{{#if plan_errors}}<div class="notice notice--warn" role="alert"><p>The drain couldn't be planned:</p><ul>
+{{#each plan_errors}}<li>{{this}}</li>
+{{/each}}</ul></div>{{/if}}
 <input type="hidden" name="cluster" value="{{cluster}}">
 {{#if confirm_name}}<label class="confirm__field">Type <code>{{confirm_name}}</code> to confirm
 <input class="confirm__input" name="confirm" autocomplete="off" spellcheck="false" required>
 </label>{{/if}}
-<div class="confirm__buttons">
+{{#if force_option}}<label class="confirm__check"><input type="checkbox" name="force" value="on"> Stop pods that can't leave the node (<code>--force</code>); their volumes stay on it</label>
+{{/if}}<div class="confirm__buttons">
 <button type="submit" class="button {{#if destructive}}button--danger{{else}}button--primary{{/if}}">{{button}}</button>
 <a class="button button--text" href="{{back_url}}" data-dialog-close>Cancel</a>
 <span class="spinner" aria-hidden="true"></span><span class="confirm__running">Running…</span>

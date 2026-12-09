@@ -2895,9 +2895,8 @@ impl Scheduler for DefaultScheduler {
         let mut results = ScheduleResult { placements: vec![] };
         if !dry_run {
             let (plan, failed) = self.plan_all(conns, state, objects).await;
-            results.placements = self.execute_plan(conns, state, plan).await;
+            let mut results = self.run_plan(conns, state, plan).await;
             results.placements.extend(failed);
-            self.run_moves(conns, state, &mut results).await;
             return Ok(results);
         }
         let siblings = Self::claim_siblings(&objects);
@@ -2932,6 +2931,20 @@ impl Scheduler for DefaultScheduler {
 }
 
 impl DefaultScheduler {
+    /// Runs a plan from `plan_all`: `execute_plan`, then its volume moves.
+    pub(crate) async fn run_plan(
+        &self,
+        conns: &NodeClients,
+        state: &mut ClusterState,
+        plan: Vec<PlannedOp>,
+    ) -> ScheduleResult {
+        let mut results = ScheduleResult {
+            placements: self.execute_plan(conns, state, plan).await,
+        };
+        self.run_moves(conns, state, &mut results).await;
+        results
+    }
+
     /// Runs the planned moves in `results` one after another, after every other
     /// operation, replacing each with its outcome. A failed move doesn't stop the others
     /// (design D3).
