@@ -152,7 +152,7 @@ impl<D: ClusterDeps> Cluster<D> {
 
         let all_manifests: Result<Vec<SupportedResources>, _> = catalogue
             .iter()
-            .map(|item| SupportedResources::try_from(item.object))
+            .map(|item| SupportedResources::from_record(item.object))
             .collect();
         let all_manifests = all_manifests?;
 

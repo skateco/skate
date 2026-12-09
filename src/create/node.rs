@@ -358,7 +358,7 @@ async fn propagate_static_resources(
 
     let all_manifests: Result<Vec<_>, _> = catalogue
         .into_iter()
-        .map(|item| SupportedResources::try_from(item.object))
+        .map(|item| SupportedResources::from_record(item.object))
         .collect();
     let all_manifests = all_manifests?;
 
