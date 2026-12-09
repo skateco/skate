@@ -211,6 +211,9 @@ pub const HOST_FACTS_EVENT: &str = "host-facts";
 #[serde(rename_all = "kebab-case")]
 pub struct HostFacts {
     pub hostname: String,
+    /// `/etc/machine-id`, trimmed: a stable id for the machine whatever the node is
+    /// called, which names its DaemonSet pods.
+    pub machine_id: String,
     pub arch: String,
     pub os: String,
     /// Contents of `/etc/os-release`.

@@ -9,6 +9,17 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::collections::BTreeMap;
 
+/// A machine id for test node `name`: 32 hex digits, distinct per name.
+pub fn machine_id(name: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let h = |salt: u8| {
+        let mut s = DefaultHasher::new();
+        (salt, name).hash(&mut s);
+        s.finish()
+    };
+    format!("{:016x}{:016x}", h(0), h(1))
+}
+
 #[allow(unused)]
 pub fn node_state(name: &str) -> NodeState {
     NodeState {
@@ -18,6 +29,7 @@ pub fn node_state(name: &str) -> NodeState {
         host_info: Some(HostInfo {
             node_name: name.to_string(),
             hostname: name.to_string(),
+            machine_id: machine_id(name),
             platform: Platform {
                 arch: "x86_84".to_string(),
                 distribution: Distribution::Ubuntu,

@@ -1,5 +1,17 @@
 # Upgrading
 
+## DaemonSet pods named by machine id
+
+DaemonSet pods are now named `dms-<daemonset>-<machine id>` (the first 8 characters of
+the node's `/etc/machine-id`) rather than `dms-<daemonset>-<node name>`, so renaming a
+node no longer leaves its pods with another node's name. Upgrade the CLI and every
+node's skatelet together: the skatelet now reports the machine id, and the CLI needs it
+to apply a DaemonSet. The next apply of each DaemonSet replaces its pod on each
+node: the old pod stops, then the new one starts.
+
+Nodes cloned from one image can share a machine id; apply then fails, naming them. Give
+each a new one (`rm /etc/machine-id && systemd-machine-id-setup`).
+
 ## v1.0.x to persistent volumes
 
 This release adds `PersistentVolumeClaim`s (see [Persistent volumes](./README.md#persistent-volumes)).
