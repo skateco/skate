@@ -524,6 +524,70 @@ impl Debug for RealSsh {
     }
 }
 
+/// Parses the admin path's host info script output (`key=value` lines) for `node_name`.
+fn parse_admin_host_info(node_name: &str, stdout: &str) -> Result<HostInfo, Box<dyn Error>> {
+    let mut host_info = HostInfo {
+        node_name: node_name.to_string(),
+        hostname: "".to_string(),
+        machine_id: "".to_string(),
+        platform: Platform {
+            arch: "".to_string(),
+            distribution: Distribution::Unknown,
+        },
+        skatelet_version: None,
+        system_info: None,
+        podman_version: None,
+        ovs_version: None,
+        os_name: None,
+    };
+    let mut arch: Option<String> = None;
+    for line in stdout.split('\n') {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "hostname" => host_info.hostname = v.to_string(),
+                "machineid" => host_info.machine_id = v.trim().to_string(),
+                "arch" => arch = Some(v.to_string()),
+                "osrelease" => {
+                    let v = general_purpose::STANDARD.decode(v)?;
+                    let os_release = OsRelease::from_str(String::from_utf8_lossy(&v).as_ref());
+                    host_info.platform.distribution =
+                        Distribution::from_dist_variant(&os_release.name, &os_release.variant_id);
+                    host_info.os_name = os_release.display_name();
+                }
+                "skatelet" => {
+                    host_info.skatelet_version = match v {
+                        "" => None,
+                        _ => Some(if v.starts_with("v") {
+                            v.strip_prefix("v").map(|v| v.to_string()).unwrap()
+                        } else {
+                            v.to_string()
+                        }),
+                    }
+                }
+                "podman" => {
+                    host_info.podman_version = match v {
+                        "" => None,
+                        _ => Some(v.to_string()),
+                    }
+                }
+                "ovs" => {
+                    host_info.ovs_version = match v {
+                        "" => None,
+                        _ => Some(v.to_string()),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(arch) = arch {
+        host_info.platform.arch = arch;
+    }
+
+    Ok(host_info)
+}
+
 pub struct NodeClients {
     pub clients: Vec<Box<dyn NodeClient>>,
 }
@@ -605,6 +669,7 @@ ovs-vsctl --version|head -1| awk '{print $NF}' > /tmp/ovs-$$ &
 wait;
 
 echo hostname="$(cat /tmp/hostname-$$)";
+echo machineid="$(cat /etc/machine-id)";
 echo arch="$(cat /tmp/arch-$$)";
 echo os="$(cat /tmp/os-$$)";
 echo osrelease="$(cat /etc/os-release|base64 -w0)";
@@ -618,68 +683,7 @@ echo ovs="$(cat /tmp/ovs-$$)";
             let mut errlines = result.stderr.lines();
             return Err(anyhow!(errlines.join("\n")).into());
         }
-        let lines = result.stdout.split("\n");
-        let mut host_info = HostInfo {
-            node_name: self.node_name.clone(),
-            hostname: "".to_string(),
-            machine_id: "".to_string(),
-            platform: Platform {
-                arch: "".to_string(),
-                distribution: Distribution::Unknown,
-            },
-            skatelet_version: None,
-            system_info: None,
-            podman_version: None,
-            ovs_version: None,
-            os_name: None,
-        };
-        let mut arch: Option<String> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once('=') {
-                match k {
-                    "hostname" => host_info.hostname = v.to_string(),
-                    "arch" => arch = Some(v.to_string()),
-                    "osrelease" => {
-                        let v = general_purpose::STANDARD.decode(v)?;
-                        let os_release = OsRelease::from_str(String::from_utf8_lossy(&v).as_ref());
-                        host_info.platform.distribution = Distribution::from_dist_variant(
-                            &os_release.name,
-                            &os_release.variant_id,
-                        );
-                        host_info.os_name = os_release.display_name();
-                    }
-                    "skatelet" => {
-                        host_info.skatelet_version = match v {
-                            "" => None,
-                            _ => Some(if v.starts_with("v") {
-                                v.strip_prefix("v").map(|v| v.to_string()).unwrap()
-                            } else {
-                                v.to_string()
-                            }),
-                        }
-                    }
-                    "podman" => {
-                        host_info.podman_version = match v {
-                            "" => None,
-                            _ => Some(v.to_string()),
-                        }
-                    }
-                    "ovs" => {
-                        host_info.ovs_version = match v {
-                            "" => None,
-                            _ => Some(v.to_string()),
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        if let Some(arch) = arch {
-            host_info.platform.arch = arch;
-        }
-
-        Ok(host_info)
+        parse_admin_host_info(&self.node_name, &result.stdout)
     }
 
     /// Admin path: host info plus `skatelet system info --include-secret-values`, run as
@@ -1520,6 +1524,23 @@ mod tests {
             Some("Debian")
         );
         assert_eq!(OsRelease::from_str("ID=x\n").display_name(), None);
+    }
+
+    #[test]
+    fn admin_host_info_reports_the_machine_id() {
+        let os_release = general_purpose::STANDARD.encode("NAME=\"Ubuntu\"\nVARIANT_ID=\n");
+        let stdout = format!(
+            "hostname=host-1\nmachineid=0123456789abcdef0123456789abcdef\narch=x86_64\nos=Linux\nosrelease={os_release}\nskatelet=v1.2.0\npodman=5.2.1\novs=\n"
+        );
+        let info = parse_admin_host_info("n1", &stdout).unwrap();
+        assert_eq!(info.node_name, "n1");
+        assert_eq!(info.hostname, "host-1");
+        assert_eq!(info.machine_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(info.platform.arch, "x86_64");
+        assert_eq!(info.platform.distribution, Distribution::Ubuntu);
+        assert_eq!(info.skatelet_version.as_deref(), Some("1.2.0"));
+        assert_eq!(info.podman_version.as_deref(), Some("5.2.1"));
+        assert_eq!(info.ovs_version, None);
     }
 
     fn facts_event() -> Response {
