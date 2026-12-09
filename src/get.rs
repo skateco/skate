@@ -29,7 +29,7 @@ use tabled::{Table, Tabled};
 
 use crate::skate::ConfigFileArgs;
 
-use crate::api::manifest::export_manifest;
+use crate::api::manifest::{export_manifest, printable_record};
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 pub use crate::get::all::GetAllArgs;
@@ -252,6 +252,18 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             match one {
                 true => output_format.print_serialized(&manifests[0]),
                 false => output_format.print_serialized(&GetListV1 { items: &manifests }),
+            }
+            return;
+        }
+
+        if !matches!(output_format, OutputFormat::Name) {
+            let records: Vec<serde_yaml::Value> = objects
+                .iter()
+                .map(|o| printable_record(&serde_yaml::to_value(o).expect("failed to serialize")))
+                .collect();
+            match one {
+                true => output_format.print_serialized(&records[0]),
+                false => output_format.print_serialized(&GetListV1 { items: &records }),
             }
             return;
         }

@@ -25,6 +25,16 @@ pub(crate) fn try_export_manifest(
         .and_then(|r| to_manifest(&r.unfixup()).map_err(|e| e.to_string()))
 }
 
+/// A stored record as `get -o yaml|json` prints it without `--neat`: as stored, but with
+/// Pod and Secret names and Secret references in the form the user wrote, so applying it
+/// again doesn't qualify them twice. Anything that doesn't parse prints as is.
+pub(crate) fn printable_record(record: &serde_yaml::Value) -> serde_yaml::Value {
+    SupportedResources::try_from(record)
+        .ok()
+        .and_then(|r| to_manifest(&r.unqualify_names()).ok())
+        .unwrap_or_else(|| record.clone())
+}
+
 pub(crate) fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, serde_yaml::Error> {
     match r {
         SupportedResources::Pod(x) => serde_yaml::to_value(x),
