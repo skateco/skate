@@ -121,6 +121,11 @@ keeps running: everything else is drained, and the command fails naming it. `--f
 stops such pods instead, leaving their volumes on the node. They don't come back when the
 node is uncordoned: reapply them, or `skate rollout restart` their workload.
 
+Uncordoning doesn't move anything back: replicas stay where the drain put them. `skate
+cluster reschedule --rebalance` spreads each Deployment's replicas evenly again. A node runs
+at most `ceil(replicas / nodes)` of them, and replicas over that move to nodes under it,
+following the Deployment's strategy. Replicas that mount PVCs stay with their volumes.
+
 ### Built on
 - Podman
 - Openresty
