@@ -624,6 +624,9 @@ impl From<HostInfo> for NodeState {
     }
 }
 
+/// Why a cordoned node is unhealthy.
+pub const CORDONED_MESSAGE: &str = "Node is cordoned";
+
 impl HostInfo {
     pub fn healthy(&self) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
@@ -637,7 +640,7 @@ impl HostInfo {
             .map(|si| si.cordoned)
             .unwrap_or(false);
         if cordoned {
-            errs.push("Node is cordoned".to_string());
+            errs.push(CORDONED_MESSAGE.to_string());
         }
         if errs.is_empty() {
             return Ok(());

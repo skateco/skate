@@ -6,8 +6,8 @@ Before maintenance an operator wants a node empty. Today they can cordon it, but
 
 ## What Changes
 
-- New `skate drain <node> [--dry-run] [-y] [--force]` command. It cordons the node, then reschedules every object that has a pod on it: Deployments, DaemonSets, CronJobs and bare pods.
-- DaemonSet pods on the drained node are removed, not skipped.
+- New `skate drain <node> [--dry-run] [-y] [--force]` command. It cordons the node, then reschedules every object that has a pod on it: Deployments, CronJobs and bare pods.
+- DaemonSet pods on the drained node keep running, as with Kubernetes' `--ignore-daemonsets`: DaemonSets run on cordoned nodes.
 - Bare pods are moved to another node.
 - Deployments are rescheduled with their own strategy, as apply does (Recreate: all stopped first; RollingUpdate: replica by replica).
 - Pods that can't leave the node (a `skate-local` PVC homed there, or movable volumes that other pods also mount) are left running. The rest of the drain still goes ahead, and the command exits with an error naming each one.

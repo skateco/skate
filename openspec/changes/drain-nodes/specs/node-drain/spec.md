@@ -7,7 +7,7 @@ Lets operators empty a node of workloads before maintenance: it is cordoned and 
 ## ADDED Requirements
 
 ### Requirement: Drain cordons the node and reschedules its workloads
-`skate drain <node>` SHALL cordon the node and reschedule every Deployment, DaemonSet, CronJob and bare pod that has a pod on it, so that no rescheduled pod remains on the node. Pods on other nodes that are already up to date SHALL be left alone.
+`skate drain <node>` SHALL cordon the node and reschedule every Deployment, CronJob and bare pod that has a pod on it, so that no rescheduled pod remains on the node. DaemonSet pods SHALL keep running on the node. Pods on other nodes that are already up to date SHALL be left alone.
 
 #### Scenario: Deployment replica moves off the node
 - **GIVEN** Deployment `web` has replica 0 on `n1` and replica 1 on `n2`
@@ -19,10 +19,10 @@ Lets operators empty a node of workloads before maintenance: it is cordoned and 
 - **WHEN** an operator drains `n1` and confirms
 - **THEN** `tool` runs on another node and not on `n1`
 
-#### Scenario: DaemonSet pod is removed
+#### Scenario: DaemonSet pod keeps running
 - **GIVEN** DaemonSet `agent` has a pod on every node
 - **WHEN** an operator drains `n1` and confirms
-- **THEN** `agent` has no pod on `n1` and its pods on other nodes are unchanged
+- **THEN** `agent`'s pod on `n1` keeps running, the plan says so, and its pods on other nodes are unchanged
 
 #### Scenario: CronJob moves
 - **GIVEN** CronJob `backup` is placed on `n1`

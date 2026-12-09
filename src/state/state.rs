@@ -279,6 +279,24 @@ impl NodeState {
         Ok(ReconciledResult::removed())
     }
 
+    /// Whether DaemonSet pods run here: the node is schedulable, or cordoned and otherwise
+    /// healthy. DaemonSets tolerate cordons, as in Kubernetes, so a drained node keeps its
+    /// DNS and ingress.
+    pub fn runs_daemonsets(&self) -> bool {
+        if self.schedulable() {
+            return true;
+        }
+        match &self.host_info {
+            Some(hi) => match hi.healthy() {
+                Ok(()) => false,
+                Err(errs) => errs
+                    .iter()
+                    .all(|e| e == crate::node_client::CORDONED_MESSAGE),
+            },
+            None => false,
+        }
+    }
+
     // whether we can schedule workloads on this node
     pub fn schedulable(&self) -> bool {
         if self.status != Healthy {
