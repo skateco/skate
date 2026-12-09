@@ -108,6 +108,9 @@ pub struct DefaultScheduler {
     admin: Arc<AdminSession>,
     /// Copies volumes between nodes for planned moves.
     transfer: Arc<dyn VolumeTransfer>,
+    /// Moves up-to-date Deployment replicas to spread them evenly over the nodes
+    /// (`cluster reschedule --rebalance`); see `rebalance_replicas`.
+    rebalance: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,7 +296,14 @@ impl DefaultScheduler {
             pod_scheduler: PodScheduler::new(),
             admin,
             transfer: Arc::new(NodeTransfer),
+            rebalance: false,
         }
+    }
+
+    /// Spreads each Deployment's replicas evenly over the nodes as it plans them.
+    pub fn rebalancing(mut self, rebalance: bool) -> Self {
+        self.rebalance = rebalance;
+        self
     }
 
     /// Uses `transfer` to copy volumes for planned moves.
@@ -519,6 +529,15 @@ impl DefaultScheduler {
     }
 
     fn plan_deployment(state: &ClusterState, d: &Deployment) -> Result<ApplyPlan, Box<dyn Error>> {
+        Self::plan_deployment_with(state, d, false)
+    }
+
+    /// Plans `d` by its strategy, spreading its replicas evenly first if `rebalance`.
+    fn plan_deployment_with(
+        state: &ClusterState,
+        d: &Deployment,
+        rebalance: bool,
+    ) -> Result<ApplyPlan, Box<dyn Error>> {
         // check if  there are more pods than replicas running
         // cull them if so
         let strategy = d
@@ -545,17 +564,19 @@ impl DefaultScheduler {
                 state,
                 d,
                 strategy.rolling_update.unwrap_or_default(),
+                rebalance,
             );
         }
-        Self::plan_deployment_recreate(state, d)
+        Self::plan_deployment_recreate(state, d, rebalance)
     }
 
     fn plan_deployment_rolling_update(
         state: &ClusterState,
         d: &Deployment,
         _: RollingUpdateDeployment,
+        rebalance: bool,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
-        let actions = Self::plan_deployment_generic(state, d)?;
+        let actions = Self::plan_deployment_generic(state, d, rebalance)?;
 
         // max unavailable = 25% == 75% must be available
         // max surge = 25% == max 125% number of pods
@@ -577,8 +598,9 @@ impl DefaultScheduler {
     fn plan_deployment_recreate(
         state: &ClusterState,
         d: &Deployment,
+        rebalance: bool,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
-        let plan = Self::plan_deployment_generic(state, d)?;
+        let plan = Self::plan_deployment_generic(state, d, rebalance)?;
 
         // have one top level key, with all the actions, sorted by delete, create, unchanged
 
@@ -605,6 +627,7 @@ impl DefaultScheduler {
     fn plan_deployment_generic(
         state: &ClusterState,
         d: &Deployment,
+        rebalance: bool,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
         let mut d = d.clone();
 
@@ -727,7 +750,100 @@ impl DefaultScheduler {
             };
         }
 
+        if rebalance {
+            Self::rebalance_replicas(state, &ns, &deployment_name, replicas, &mut actions);
+        }
+
         Ok(ApplyPlan { actions })
+    }
+
+    /// Spreads a Deployment's replicas: a node may run at most `ceil(replicas / nodes)` of
+    /// them, over the schedulable nodes. An up-to-date replica on a node over that moves
+    /// (deleted there, created on the node the pod scheduler picks among those under it),
+    /// so replicas left on few nodes by a cordon or drain spread out again on the next
+    /// apply or reschedule. A replica mounting PVCs stays with its volumes, and one with
+    /// nowhere to go stays.
+    fn rebalance_replicas(
+        state: &ClusterState,
+        ns: &str,
+        deployment: &str,
+        replicas: i32,
+        actions: &mut HashMap<NamespacedName, Vec<ScheduledOperation>>,
+    ) {
+        let nodes: Vec<&NodeState> = state.nodes.iter().filter(|n| n.schedulable()).collect();
+        if nodes.len() < 2 || replicas < 2 {
+            return;
+        }
+        let cap = (replicas as usize).div_ceil(nodes.len());
+        let mut counts: BTreeMap<String, usize> =
+            nodes.iter().map(|n| (n.node_name.clone(), 0)).collect();
+        // (replica, its node), for the up-to-date replicas that may move
+        let mut movable = vec![];
+        for i in 0..replicas {
+            let name = NamespacedName {
+                name: format!("dpl-{}-{}", deployment, i),
+                namespace: ns.to_string(),
+            };
+            let Some(ops) = actions.get(&name) else {
+                continue;
+            };
+            // where it ends up; a create without a node is placed later
+            let Some(op) = ops.iter().rev().find(|op| {
+                matches!(
+                    op.operation,
+                    OpType::Unchanged | OpType::Create | OpType::Clobber | OpType::Move
+                )
+            }) else {
+                continue;
+            };
+            let Some(node) = op.node.as_ref() else {
+                continue;
+            };
+            if let Some(c) = counts.get_mut(&node.node_name) {
+                *c += 1;
+            }
+            let free =
+                matches!(&op.resource, SupportedResources::Pod(p) if pod_claims(p).is_empty());
+            if ops.len() == 1 && op.operation == OpType::Unchanged && free {
+                movable.push((name, node.node_name.clone()));
+            }
+        }
+
+        let scheduler = PodScheduler::new();
+        // the highest replicas move first
+        for (name, source) in movable.into_iter().rev() {
+            if counts.get(&source).copied().unwrap_or(0) <= cap {
+                continue;
+            }
+            let Some(ops) = actions.get_mut(&name) else {
+                continue;
+            };
+            let SupportedResources::Pod(pod) = ops[0].resource.clone() else {
+                continue;
+            };
+            let under: Vec<NodeState> = nodes
+                .iter()
+                .filter(|n| n.node_name != source && counts[&n.node_name] < cap)
+                .map(|n| (*n).clone())
+                .collect();
+            let Some(target) = scheduler.choose_node(&under, &pod).selected else {
+                continue;
+            };
+            let Some((info, from)) = state
+                .locate_pods(&name.name, &name.namespace)
+                .into_iter()
+                .find(|(_, n)| n.node_name == source)
+            else {
+                continue;
+            };
+            *counts.get_mut(&source).unwrap() -= 1;
+            *counts.get_mut(&target.node_name).unwrap() += 1;
+            *ops = vec![
+                ScheduledOperation::new(OpType::Delete, SupportedResources::Pod((&info).into()))
+                    .node(from.clone()),
+                ScheduledOperation::new(OpType::Create, SupportedResources::Pod(pod)).node(target),
+            ];
+        }
     }
 
     fn plan_pod(
@@ -1308,6 +1424,7 @@ impl DefaultScheduler {
     fn plan(
         state: &mut ClusterState,
         object: &SupportedResources,
+        rebalance: bool,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
         match object {
             SupportedResources::Pod(pod) => {
@@ -1322,7 +1439,9 @@ impl DefaultScheduler {
                     actions: HashMap::from([(ns_name, ops)]),
                 })
             }
-            SupportedResources::Deployment(deployment) => Self::plan_deployment(state, deployment),
+            SupportedResources::Deployment(deployment) => {
+                Self::plan_deployment_with(state, deployment, rebalance)
+            }
             SupportedResources::DaemonSet(ds) => Self::plan_daemonset(state, ds),
             SupportedResources::Ingress(ingress) => Self::plan_ingress(state, ingress),
             SupportedResources::CronJob(cron) => Self::plan_cronjob(state, cron),
@@ -2479,7 +2598,7 @@ impl DefaultScheduler {
                 let name = metadata_name(p);
                 Self::plan_pvc(state, p, siblings_of(&name.namespace, &name.name))?
             }
-            _ => Self::plan(state, &object)?,
+            _ => Self::plan(state, &object, self.rebalance)?,
         };
         if plan.actions.is_empty() {
             return Err(anyhow!("failed to schedule resources, no planned actions").into());
@@ -3078,7 +3197,7 @@ mod tests {
                 }
                 _ => String::new(),
             };
-            match DefaultScheduler::plan(&mut state, object) {
+            match DefaultScheduler::plan(&mut state, object, false) {
                 Ok(plan) => {
                     // each operation carries its node's whole state, which a scope trims
                     // by design: compare the node by name, and everything else in full
@@ -4814,6 +4933,125 @@ volumes:
     fn dry_run_scheduler() -> DefaultScheduler {
         let session = crate::admin_session::testing::ScriptedPrompt::new(&[]).session();
         DefaultScheduler::with_admin_session(Arc::new(session))
+    }
+
+    fn uncordon(state: &mut ClusterState, node: &str) {
+        let n = state
+            .nodes
+            .iter_mut()
+            .find(|n| n.node_name == node)
+            .unwrap();
+        n.status = NodeStatus::Healthy;
+        n.message = None;
+        n.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .cordoned = false;
+    }
+
+    /// (operation, pod, node) of each pod operation that changes something.
+    fn pod_changes(result: &ScheduleResult) -> Vec<(OpType, String, String)> {
+        result
+            .placements
+            .iter()
+            .filter(|op| matches!(op.resource, SupportedResources::Pod(_)))
+            .filter(|op| op.operation != OpType::Unchanged)
+            .map(|op| {
+                (
+                    op.operation.clone(),
+                    op.resource.name().name,
+                    op.node
+                        .as_ref()
+                        .map(|n| n.node_name.clone())
+                        .unwrap_or_default(),
+                )
+            })
+            .sorted_by_key(|(op, pod, node)| (format!("{op:?}"), pod.clone(), node.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn rebalance_spreads_replicas_left_on_one_node() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: api, namespace: web}\nspec:\n  replicas: 4\n  strategy: {type: RollingUpdate}\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n";
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        cordon(&mut state, "node-2");
+        let first = dry_apply(&mut state, yaml).await;
+        assert!(first.failures().is_empty(), "{:?}", first.failures());
+        uncordon(&mut state, "node-2");
+        mark_running(&mut state);
+        let conns = NodeClients { clients: vec![] };
+
+        // without --rebalance, the replicas stay where they are
+        let mut plain = state.clone();
+        let kept = dry_run_scheduler()
+            .schedule(&conns, &mut plain, fixed_up(yaml), true)
+            .await
+            .unwrap();
+        assert_eq!(pod_changes(&kept), vec![]);
+
+        let moved = dry_run_scheduler()
+            .rebalancing(true)
+            .schedule(&conns, &mut state, fixed_up(yaml), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            pod_changes(&moved),
+            vec![
+                (
+                    OpType::Create,
+                    "dpl-api-2".to_string(),
+                    "node-2".to_string()
+                ),
+                (
+                    OpType::Create,
+                    "dpl-api-3".to_string(),
+                    "node-2".to_string()
+                ),
+                (
+                    OpType::Delete,
+                    "dpl-api-2".to_string(),
+                    "node-1".to_string()
+                ),
+                (
+                    OpType::Delete,
+                    "dpl-api-3".to_string(),
+                    "node-1".to_string()
+                ),
+            ]
+        );
+        // once spread, it's left alone
+        mark_running(&mut state);
+        let again = dry_run_scheduler()
+            .rebalancing(true)
+            .schedule(&conns, &mut state, fixed_up(yaml), true)
+            .await
+            .unwrap();
+        assert_eq!(pod_changes(&again), vec![]);
+    }
+
+    #[tokio::test]
+    async fn rebalance_leaves_replicas_with_their_volumes() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: db, namespace: web}\nspec:\n  replicas: 2\n  strategy: {type: RollingUpdate}\n  selector: {}\n  template:\n    spec:\n      containers:\n      - {name: app, image: busybox}\n      volumes:\n      - {name: data, persistentVolumeClaim: {claimName: data}}\n";
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        cordon(&mut state, "node-2");
+        let first = dry_apply(&mut state, yaml).await;
+        assert!(first.failures().is_empty(), "{:?}", first.failures());
+        uncordon(&mut state, "node-2");
+        mark_running(&mut state);
+        let again = dry_run_scheduler()
+            .rebalancing(true)
+            .schedule(
+                &NodeClients { clients: vec![] },
+                &mut state,
+                fixed_up(yaml),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pod_changes(&again), vec![]);
     }
 
     /// Pods a dry run created are `Created`; a node would report them running.

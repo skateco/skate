@@ -47,6 +47,11 @@ pub struct RescheduleArgs {
     pub config: ConfigFileArgs,
     #[arg(long, long_help = "Will not affect the cluster if set to true")]
     pub dry_run: bool,
+    #[arg(
+        long,
+        long_help = "Also spread each Deployment's replicas evenly over the schedulable nodes: a node runs at most ceil(replicas / nodes) of them, and up-to-date replicas over that move (following the Deployment's strategy) to nodes under it. Replicas mounting PVCs stay with their volumes."
+    )]
+    pub rebalance: bool,
 }
 
 pub trait ClusterDeps: With<dyn SshManager> + RefreshDeps {}
@@ -102,6 +107,7 @@ impl<D: ClusterDeps> Cluster<D> {
             &config,
             args.config.context,
             args.dry_run,
+            args.rebalance,
             Arc::new(AdminSession::for_cli()),
         )
         .await
@@ -116,6 +122,7 @@ impl<D: ClusterDeps> Cluster<D> {
         config: &Config,
         context: Option<String>,
         dry_run: bool,
+        rebalance: bool,
         session: Arc<AdminSession>,
     ) -> Result<(), SkateError> {
         let cluster = config.active_cluster(context)?;
@@ -134,7 +141,7 @@ impl<D: ClusterDeps> Cluster<D> {
         )
         .await?;
 
-        self.propagate_existing_resources(&conns, None, &state, dry_run, session)
+        self.propagate_existing_resources(&conns, None, &state, dry_run, rebalance, session)
             .await?;
 
         Ok(())
@@ -146,6 +153,7 @@ impl<D: ClusterDeps> Cluster<D> {
         exclude_donor_node: Option<&str>,
         state: &ClusterState,
         dry_run: bool,
+        rebalance: bool,
         session: Arc<AdminSession>,
     ) -> Result<(), Box<dyn Error>> {
         let catalogue = state.catalogue(None, &[], None, None);
@@ -167,7 +175,7 @@ impl<D: ClusterDeps> Cluster<D> {
             filtered_state.nodes.len()
         );
 
-        let scheduler = DefaultScheduler::with_admin_session(session);
+        let scheduler = DefaultScheduler::with_admin_session(session).rebalancing(rebalance);
 
         scheduler
             .schedule(all_conns, &mut filtered_state, all_manifests, dry_run)
@@ -262,7 +270,7 @@ mod tests {
         };
         let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
         cluster
-            .reschedule_with(&config(), None, true, session)
+            .reschedule_with(&config(), None, true, false, session)
             .await
             .unwrap();
         let calls = client.calls();
@@ -283,7 +291,7 @@ mod tests {
         };
         let session = Arc::new(AdminSession::with_password(Some("pw".to_string().into())));
         cluster
-            .reschedule_with(&config, args.context, true, session)
+            .reschedule_with(&config, args.context, true, false, session)
             .await
             .unwrap();
         assert_eq!(nodes.connected(), vec![OTHER]);
@@ -325,6 +333,7 @@ mod tests {
                 &conns,
                 None,
                 &state,
+                false,
                 false,
                 Arc::new(AdminSession::with_password(None)),
             )
