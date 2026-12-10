@@ -358,7 +358,13 @@ async fn propagate_static_resources(
 
     let all_manifests: Result<Vec<_>, _> = catalogue
         .into_iter()
-        .map(|item| SupportedResources::from_record(item.object))
+        .map(|item| {
+            // planned against the new node alone, so the generation is carried over
+            // rather than restarting at 1 there
+            let mut manifest = SupportedResources::from_record(item.object)?;
+            manifest.metadata_mut().generation = Some(item.object.generation);
+            Ok::<_, Box<dyn Error>>(manifest)
+        })
         .collect();
     let all_manifests = all_manifests?;
 
