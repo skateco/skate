@@ -13,7 +13,11 @@ impl Plugin for NodeNameFilter {
 impl Filter for NodeNameFilter {
     fn filter(&self, pod: &Pod, node: &NodeState) -> Result<(), String> {
         if !fits(pod, node) {
-            return Err("unschedulable and unresolvable".to_string());
+            let wanted = pod.spec.as_ref().and_then(|s| s.node_name.as_deref());
+            return Err(format!(
+                "pod must run on node {}",
+                wanted.unwrap_or_default()
+            ));
         }
         Ok(())
     }

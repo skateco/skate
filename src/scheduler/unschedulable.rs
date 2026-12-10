@@ -26,7 +26,10 @@ impl Filter for UnschedulableFilter {
             return Ok(());
         }
         if node.status != NodeStatus::Healthy {
-            return Err("Node is unschedulable".to_string());
+            return Err(match node.runs_daemonsets() {
+                true => "node is cordoned".to_string(),
+                false => "node is unhealthy".to_string(),
+            });
         }
         Ok(())
     }

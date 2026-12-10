@@ -8,6 +8,7 @@ mod delete;
 mod node_client;
 mod node_spec;
 mod refresh;
+mod report;
 mod scheduler;
 mod skate;
 mod skatelet;

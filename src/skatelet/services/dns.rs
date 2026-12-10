@@ -439,10 +439,11 @@ impl<'a> DnsService<'a> {
                         .exec("podman", &["pod", "inspect", &pod_id.unwrap()], None)?;
                 let json: serde_json::Value = serde_json::from_str(&output)
                     .map_err(|e| anyhow!("failed to parse podman inspect output: {}", e))?;
-                let infra_container_id = json["InfraContainerID"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("no infra container found"))?;
-                infra_container_id.to_string()
+                match infra_container_id(&json) {
+                    Some(id) => id,
+                    // a pod on the host network has no infra container, and no DNS entry
+                    None => return Ok(()),
+                }
             } else {
                 return Err(anyhow!("no container or pod id supplied").into());
             }
@@ -578,5 +579,33 @@ mod tests {
         let calls = exec.calls();
         assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|c| c.starts_with("timeout 5 podman ")));
+    }
+}
+
+/// The infra container of a pod from `podman pod inspect`, which prints an object (podman
+/// 4) or a list of one (podman 5). `None` if the pod has none.
+fn infra_container_id(inspected: &serde_json::Value) -> Option<String> {
+    let pod = match inspected {
+        serde_json::Value::Array(pods) => pods.first()?,
+        pod => pod,
+    };
+    pod["InfraContainerID"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod infra_container_tests {
+    use super::*;
+
+    #[test]
+    fn infra_container_id_reads_podman_4_and_5_output() {
+        let pod = serde_json::json!({"InfraContainerID": "abc"});
+        assert_eq!(infra_container_id(&pod).as_deref(), Some("abc"));
+        let pods = serde_json::json!([{"InfraContainerID": "abc"}]);
+        assert_eq!(infra_container_id(&pods).as_deref(), Some("abc"));
+        let host_network = serde_json::json!([{"InfraContainerID": ""}]);
+        assert_eq!(infra_container_id(&host_network), None);
     }
 }

@@ -159,7 +159,7 @@ impl PodController {
         {
             Ok(ips) => ips,
             Err(e) => {
-                eprintln!("warning: dns cleanup for pod {pod_name} failed: {e}");
+                eprintln!("warning: dns cleanup failed: {e}");
                 String::new()
             }
         };
@@ -208,7 +208,7 @@ impl PodController {
                     )
                 });
                 if let Err(e) = disabled {
-                    eprintln!("warning: ipvs cleanup for pod {pod_name} failed: {e}");
+                    eprintln!("warning: ipvs cleanup failed: {e}");
                 }
             }
         }
@@ -238,7 +238,8 @@ impl PodController {
         let result = self.execer.exec("timeout", &args, None);
 
         if result.is_err() {
-            eprintln!("failed to stop {}: {}", id, result.unwrap_err());
+            log::debug!("waiting for {} to stop: {}", id, result.unwrap_err());
+            eprintln!("warning: didn't stop within {grace}s, so it was killed");
         }
 
         println!("removing {}", id);
@@ -256,7 +257,7 @@ impl PodController {
                     .exec("podman", &["pod", "exists", id], None)
                     .is_err() =>
             {
-                eprintln!("{} removed, ignoring: {}", id, e);
+                log::debug!("{} removed, ignoring: {}", id, e);
                 String::new()
             }
             Err(e) => return Err(e),

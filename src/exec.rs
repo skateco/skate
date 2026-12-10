@@ -74,11 +74,10 @@ impl ShellExec for RealExec {
 
         if !output.status.success() {
             return Err(anyhow!(
-                "{} {} failed, exit code {}, stderr: {}",
+                "`{} {}` {}",
                 command,
                 args.join(" "),
-                output.status,
-                String::from_utf8_lossy(&output.stderr).to_string()
+                failure_text(&output.status, &output.stderr)
             )
             .into());
         }
@@ -177,5 +176,44 @@ mod tests {
         let execer = RealExec {};
         let result = execer.exec_stdout("echo", &["Hello, World!"], None);
         assert!(result.is_ok());
+    }
+}
+
+/// How a command failed, for an error after the command line: its exit code and stderr
+/// on one line, without the "Error: " podman and others start it with.
+fn failure_text(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stderr = stderr.strip_prefix("Error: ").unwrap_or(&stderr);
+    let exited = match status.code() {
+        Some(code) => format!("exited {code}"),
+        None => format!("failed ({status})"),
+    };
+    match stderr.is_empty() {
+        true => exited,
+        false => format!("{exited}: {stderr}"),
+    }
+}
+
+#[cfg(test)]
+mod failure_text_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn failure_text_puts_exit_code_and_stderr_on_one_line() {
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        assert_eq!(
+            failure_text(
+                &status,
+                b"Job for x.service failed.\nSee \"systemctl status x.service\".\n"
+            ),
+            "exited 1: Job for x.service failed. See \"systemctl status x.service\"."
+        );
+        assert_eq!(
+            failure_text(&status, b"Error: no such pod\n"),
+            "exited 1: no such pod"
+        );
+        assert_eq!(failure_text(&status, b""), "exited 1");
     }
 }
