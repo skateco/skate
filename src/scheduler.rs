@@ -73,20 +73,20 @@ impl ScheduleResult {
         if failures.is_empty() {
             return Ok(());
         }
-        let names = failures
+        let failures: Vec<_> = failures
             .iter()
-            .map(|op| match &op.node {
-                Some(n) => format!(
-                    "{} {} on node {}",
-                    op.resource,
-                    op.resource.name(),
-                    n.node_name
-                ),
-                None => format!("{} {}", op.resource, op.resource.name()),
+            .map(|op| crate::report::Failure {
+                what: format!("{} {}", op.resource, op.resource.name()),
+                node: op.node.as_ref().map(|n| n.node_name.clone()),
+                reason: op.error.clone().unwrap_or_default(),
             })
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(anyhow!("{} operation(s) failed: {}", failures.len(), names).into())
+            .collect();
+        Err(anyhow!(
+            "{} operation(s) failed:\n{}",
+            failures.len(),
+            crate::report::summary(&failures).join("\n")
+        )
+        .into())
     }
 }
 
@@ -2012,14 +2012,9 @@ impl DefaultScheduler {
         let (selection, totals) = PodScheduler::new().choose_node_scored(&nodes, pod, &[&locality]);
         let home_total = totals.get(&home).copied();
         let Some(best) = selection.selected else {
-            let reasons = selection
-                .rejected
-                .iter()
-                .map(|r| format!("{} - {}", r.node_name, r.reason))
-                .join(", ");
             return Err(why(&format!(
-                "can't take it, and no other node can either: {}",
-                reasons
+                "can't take it, and no other node can either:{}",
+                crate::report::node_reasons(&selection.rejected)
             )));
         };
         let best_total = totals.get(&best.node_name).copied().unwrap_or_default();
@@ -2187,7 +2182,7 @@ impl DefaultScheduler {
                             CROSS_EMOJI,
                             op.resource,
                             op.resource.name(),
-                            err
+                            crate::report::hang(&err.to_string(), "  ")
                         );
                     }
                     result.push(op.clone());
@@ -2237,7 +2232,7 @@ impl DefaultScheduler {
                                                         CROSS_EMOJI,
                                                         op.resource,
                                                         op.resource.name(),
-                                                        e
+                                                        crate::report::hang(&e.to_string(), "  ")
                                                     );
                                                 }
                                                 op.error = Some(e);
@@ -2271,7 +2266,7 @@ impl DefaultScheduler {
                                                         CROSS_EMOJI,
                                                         op.resource,
                                                         op.resource.name(),
-                                                        e
+                                                        crate::report::hang(&e.to_string(), "  ")
                                                     );
                                                 }
                                                 op.error = Some(e);
@@ -2293,22 +2288,9 @@ impl DefaultScheduler {
                         };
 
                         let Some(selected) = selection.selected else {
-                            let reasons = selection
-                                .rejected
-                                .iter()
-                                .map(|r| format!("{} - {}", r.node_name, r.reason))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let reasons = if reasons.is_empty() {
-                                "<none>".to_string()
-                            } else {
-                                reasons
-                            };
-
                             return Err(anyhow!(
-                                "failed to find feasible node ({} rejected): {}",
-                                selection.rejected.len(),
-                                reasons
+                                "no node can take it:{}",
+                                crate::report::node_reasons(&selection.rejected)
                             )
                             .into());
                         };
@@ -2729,11 +2711,11 @@ impl DefaultScheduler {
                 Err(err) => {
                     *state = before;
                     println!(
-                        "{} failed to schedule {} {} : {}",
+                        "{} failed to schedule {} {}: {}",
                         CROSS_EMOJI,
                         object,
                         object.name(),
-                        err
+                        crate::report::hang(&err.to_string(), "  ")
                     );
                     failed
                         .push(ScheduledOperation::new(OpType::Info, object).error(err.to_string()));
@@ -2858,7 +2840,7 @@ impl DefaultScheduler {
                 CROSS_EMOJI,
                 op.resource,
                 op.resource.name(),
-                err
+                crate::report::hang(&err.to_string(), "  ")
             );
             return vec![op];
         }
@@ -2908,29 +2890,25 @@ impl DefaultScheduler {
         if op.operation == OpType::Delete {
             match Self::remove_existing(conns, admin, op.clone()).await {
                 Ok((_, stderr)) => {
-                    if !stderr.is_empty() {
-                        stderr
-                            .trim()
-                            .split("\n")
-                            .for_each(|line| eprintln!("{} - ERROR: {}", node_name, line));
-                    }
-                    if !op.silent {
-                        println!(
-                            "{} {} {} deleted on node {} ",
+                    if !op.silent || !stderr.trim().is_empty() {
+                        let line = format!(
+                            "{} {} {} deleted on node {}",
                             op.operation.symbol(),
                             op.resource,
                             op.resource.name(),
                             node_name
                         );
+                        println!("{}", crate::report::with_warnings(line, &stderr));
                     }
                 }
                 Err(err) => {
                     println!(
-                        "{} failed to delete {} on node {}: {}",
+                        "{} {} {} deletion failed on node {}: {}",
                         CROSS_EMOJI,
+                        op.resource,
                         op.resource.name(),
                         node_name,
-                        err
+                        crate::report::hang(&err.to_string(), "  ")
                     );
                     op.error = Some(err.to_string());
                 }
@@ -2952,14 +2930,8 @@ impl DefaultScheduler {
         .await;
         match applied {
             Ok((_, stderr)) => {
-                if !stderr.is_empty() {
-                    stderr
-                        .trim()
-                        .split("\n")
-                        .for_each(|line| eprintln!("{} - ERROR: {}", node_name, line));
-                }
-                if !op.silent {
-                    println!(
+                if !op.silent || !stderr.trim().is_empty() {
+                    let line = format!(
                         "{} {} {} {} on node {}",
                         op.operation.symbol(),
                         op.resource,
@@ -2967,6 +2939,7 @@ impl DefaultScheduler {
                         op.operation.applied(),
                         node_name
                     );
+                    println!("{}", crate::report::with_warnings(line, &stderr));
                 }
                 let mut ops = vec![op];
                 // `state` already holds the records: only the nodes need them
@@ -2999,9 +2972,9 @@ impl DefaultScheduler {
                     "{} {} {} creation failed on node {}: {}",
                     CROSS_EMOJI,
                     op.resource,
-                    op.resource.name().name,
+                    op.resource.name(),
                     node_name,
-                    err
+                    crate::report::hang(&err.to_string(), "  ")
                 );
                 op.error = Some(err.to_string());
                 vec![op]
@@ -3040,11 +3013,11 @@ impl Scheduler for DefaultScheduler {
                 }
                 Err(err) => {
                     println!(
-                        "{} failed to schedule {} {} : {}",
+                        "{} failed to schedule {} {}: {}",
                         CROSS_EMOJI,
                         object,
                         object.name(),
-                        err
+                        crate::report::hang(&err.to_string(), "  ")
                     );
                     results.placements.push(
                         ScheduledOperation::new(OpType::Info, object.clone())

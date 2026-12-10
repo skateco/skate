@@ -32,6 +32,7 @@
     padding-left: 0;
     list-style: none;
     overflow-wrap: anywhere;
+    white-space: pre-wrap;
 
     li + li { margin-top: space(1); }
   }
@@ -86,6 +87,7 @@
   &__errors {
     margin: 0 0 space(3);
     padding-left: space(5);
+    white-space: pre-line;
   }
 
   &__next { margin: 0; }

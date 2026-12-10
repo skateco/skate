@@ -74,7 +74,7 @@ impl<D: DrainDeps + RefreshDeps> Drain<D> {
                 "{} problem(s) draining {}:\n{}",
                 outcome.errors.len(),
                 args.node,
-                outcome.errors.join("\n")
+                crate::report::summary(&outcome.errors).join("\n")
             )
             .into()),
         }
@@ -93,12 +93,12 @@ fn plan_text(plan: &DrainPlan, force: bool) -> String {
         }
         return text;
     }
-    let mut text = format!("Draining {} will:\n", plan.node);
+    let mut text = format!("Draining {} will:", plan.node);
     for line in plan.lines(force) {
-        text.push_str(&format!("  {line}\n"));
+        text.push_str(&format!("\n  {line}"));
     }
     if !force && plan.pinned.iter().any(|p| p.stoppable()) {
-        text.push_str("Pods marked ✖ keep running on the node; --force stops them.\n");
+        text.push_str("\nPods marked ✖ keep running on the node; --force stops them.");
     }
     text
 }
@@ -280,7 +280,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             plan_text(&plan, false),
-            "Draining n1 will:\n  - pod web/tool removed from n1\n  + pod web/tool on n2\n"
+            "Draining n1 will:\n  - pod web/tool removed from n1\n  + pod web/tool on n2"
         );
         let empty = plan_drain(&DefaultScheduler::new(), &conns, &state, "n2")
             .await

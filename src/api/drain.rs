@@ -2,6 +2,7 @@
 //! with a pod on it, shared by `skate drain` and the UI. Callers own any prompts.
 use crate::errors::SkateError;
 use crate::node_client::NodeClients;
+use crate::report::{Failure, hang};
 use crate::scheduler::{DefaultScheduler, OpType, PlannedOp, ScheduledOperation};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::InfoScope;
@@ -51,7 +52,7 @@ pub(crate) struct DrainPlan {
     pub kept: Vec<String>,
     /// Failures that leave nothing on the node, eg a replica elsewhere that can't be
     /// placed.
-    pub errors: Vec<String>,
+    pub errors: Vec<Failure>,
     /// The cluster as it will be once `ops` have run.
     state: ClusterState,
 }
@@ -61,8 +62,8 @@ pub(crate) struct DrainPlan {
 pub(crate) struct DrainOutcome {
     /// What `--force` stopped.
     pub stopped: Vec<String>,
-    /// What failed or was left on the node, one per line.
-    pub errors: Vec<String>,
+    /// What failed or was left on the node.
+    pub errors: Vec<Failure>,
 }
 
 /// `kind ns/name`, lowercase kind, as drain prints objects.
@@ -299,11 +300,11 @@ pub(crate) async fn plan_drain(
     for op in bad.iter().map(|p| &p.op).chain(failed.iter()) {
         let on_node = pinned_by(&before, &pods, node, op);
         if on_node.is_empty() {
-            errors.push(format!(
-                "{}: {}",
-                describe(&op.resource.to_string(), &op.resource.name()),
-                op.error.clone().unwrap_or_default()
-            ));
+            errors.push(Failure {
+                what: describe(&op.resource.to_string(), &op.resource.name()),
+                node: None,
+                reason: op.error.clone().unwrap_or_default(),
+            });
         }
         for p in on_node {
             if !pinned.iter().any(|q| q.what == p.what) {
@@ -363,9 +364,18 @@ impl DrainPlan {
                 true => "is stopped on",
                 false => "stays on",
             };
-            lines.push(format!("✖ {} {fate} {}: {}", p.what, self.node, p.reason));
+            lines.push(format!(
+                "✖ {} {fate} {}: {}",
+                p.what,
+                self.node,
+                hang(&p.reason, "  ")
+            ));
         }
-        lines.extend(self.errors.iter().map(|e| format!("✖ {e}")));
+        lines.extend(
+            self.errors
+                .iter()
+                .map(|e| format!("✖ {}", hang(&e.to_string(), "  "))),
+        );
         lines
     }
 
@@ -424,30 +434,29 @@ pub(crate) async fn drain(
                 });
                 outcome.stopped.push(p.what);
             }
-            _ => outcome
-                .errors
-                .push(format!("{} stays on {}: {}", p.what, node, p.reason)),
+            _ => outcome.errors.push(Failure {
+                what: format!("{} stays on {}", p.what, node),
+                node: None,
+                reason: p.reason,
+            }),
         }
     }
 
     let result = scheduler.run_plan(conns, &mut state, ops).await;
-    let failed: Vec<String> = result
+    let failed: Vec<Failure> = result
         .failures()
         .into_iter()
-        .map(|op| {
-            let what = describe(&op.resource.to_string(), &op.resource.name());
-            let err = op.error.clone().unwrap_or_default();
-            match &op.node {
-                Some(n) => format!("{what} on {}: {err}", n.node_name),
-                None => format!("{what}: {err}"),
-            }
+        .map(|op| Failure {
+            what: describe(&op.resource.to_string(), &op.resource.name()),
+            node: op.node.as_ref().map(|n| n.node_name.clone()),
+            reason: op.error.clone().unwrap_or_default(),
         })
         .collect();
     // a stop that failed wasn't a stop
     outcome.stopped.retain(|s| {
         !failed
             .iter()
-            .any(|f| f.starts_with(&format!("{s} on {node}:")))
+            .any(|f| f.what == *s && f.node.as_deref() == Some(node.as_str()))
     });
     outcome.errors.extend(failed);
     outcome.errors.extend(plan_errors);
@@ -989,7 +998,9 @@ mod tests {
         assert!(outcome.stopped.is_empty());
         assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
         assert!(
-            outcome.errors[0].starts_with(&format!("pod web/pg stays on {n}: ")),
+            outcome.errors[0]
+                .to_string()
+                .starts_with(&format!("pod web/pg stays on {n}: ")),
             "{:?}",
             outcome.errors
         );

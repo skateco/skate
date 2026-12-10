@@ -435,7 +435,7 @@ async fn run_over_ssh<D: UiDeps>(
                 .await
                 .map_err(one)?;
             if !outcome.errors.is_empty() {
-                return Err(outcome.errors);
+                return Err(outcome.errors.iter().map(|e| e.to_string()).collect());
             }
             Ok((!outcome.stopped.is_empty()).then(|| outcome.stopped.join(", ")))
         }
