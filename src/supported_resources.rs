@@ -158,6 +158,23 @@ impl SupportedResources {
         }
     }
 
+    pub fn metadata_mut(&mut self) -> &mut ObjectMeta {
+        match self {
+            SupportedResources::Pod(x) => &mut x.metadata,
+            SupportedResources::Deployment(x) => &mut x.metadata,
+            SupportedResources::DaemonSet(x) => &mut x.metadata,
+            SupportedResources::Ingress(x) => &mut x.metadata,
+            SupportedResources::CronJob(x) => &mut x.metadata,
+            SupportedResources::Secret(x) => &mut x.metadata,
+            SupportedResources::ConfigMap(x) => &mut x.metadata,
+            SupportedResources::Service(x) => &mut x.metadata,
+            SupportedResources::ClusterIssuer(x) => &mut x.metadata,
+            SupportedResources::Namespace(x) => &mut x.metadata,
+            SupportedResources::PersistentVolumeClaim(x) => &mut x.metadata,
+            SupportedResources::StorageClass(x) => &mut x.metadata,
+        }
+    }
+
     pub async fn pre_remove_hook(
         &self,
         _node: &NodeState,
@@ -1012,23 +1029,6 @@ volumes:
         SupportedResources::try_from(&v).unwrap()
     }
 
-    fn meta_mut(r: &mut SupportedResources) -> &mut ObjectMeta {
-        match r {
-            SupportedResources::Pod(x) => &mut x.metadata,
-            SupportedResources::Deployment(x) => &mut x.metadata,
-            SupportedResources::DaemonSet(x) => &mut x.metadata,
-            SupportedResources::Ingress(x) => &mut x.metadata,
-            SupportedResources::CronJob(x) => &mut x.metadata,
-            SupportedResources::Secret(x) => &mut x.metadata,
-            SupportedResources::ConfigMap(x) => &mut x.metadata,
-            SupportedResources::Service(x) => &mut x.metadata,
-            SupportedResources::ClusterIssuer(x) => &mut x.metadata,
-            SupportedResources::Namespace(x) => &mut x.metadata,
-            SupportedResources::PersistentVolumeClaim(x) => &mut x.metadata,
-            SupportedResources::StorageClass(x) => &mut x.metadata,
-        }
-    }
-
     fn hash(r: &SupportedResources) -> String {
         use crate::util::calc_k8s_resource_hash as h;
         match r.clone() {
@@ -1049,7 +1049,7 @@ volumes:
 
     /// What the scheduler adds to a fixed-up resource before storing it.
     fn scheduled(mut r: SupportedResources) -> SupportedResources {
-        let meta = meta_mut(&mut r);
+        let meta = SupportedResources::metadata_mut(&mut r);
         meta.generation = Some(3);
         meta.labels
             .get_or_insert_default()
@@ -1235,7 +1235,9 @@ volumes:
         // base). Those are skate's bookkeeping, not the user's, so unfixup drops them and
         // re-applying hashes equal only once the scheduler has added them back.
         let placement = |mut r: SupportedResources| {
-            let a = meta_mut(&mut r).annotations.get_or_insert_default();
+            let a = SupportedResources::metadata_mut(&mut r)
+                .annotations
+                .get_or_insert_default();
             a.insert("skate.io/home-node".into(), "node-1".into());
             a.insert("skate.io/uid-base".into(), "100000".into());
             r

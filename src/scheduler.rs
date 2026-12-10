@@ -323,6 +323,24 @@ impl DefaultScheduler {
         1
     }
 
+    /// The generation for a record hashed as `new_hash`: the latest copy's when its content
+    /// is the same, one past it when it changed. Without a copy, `carried` (the generation
+    /// the record came with, eg when copied to a new node) or 1. Records are written only to
+    /// nodes whose copy differs, so bumping on every apply would leave identical copies on
+    /// the other nodes looking a generation behind.
+    fn generation_for(
+        existing: Option<&CatalogueItem>,
+        new_hash: &str,
+        carried: Option<i64>,
+    ) -> i64 {
+        match existing.map(|e| (e.object.generation, &e.object.manifest_hash)) {
+            Some((generation, hash)) if generation > 0 && hash == new_hash => generation,
+            Some((generation, _)) if generation > 0 => generation + 1,
+            Some(_) => 1,
+            None => carried.filter(|g| *g > 0).unwrap_or(1),
+        }
+    }
+
     /// Hashes a workload's Pod template once and stores it as the workload's
     /// `skate.io/template-hash` annotation; generated Pods carry it as a label.
     fn stamp_template_hash(meta: &mut ObjectMeta, template: Option<&PodTemplateSpec>) -> String {
@@ -980,7 +998,6 @@ impl DefaultScheduler {
             Some(&name.name),
         );
         let existing_cron = existing_cron.first();
-        new_cron.metadata.generation = Some(Self::next_generation(existing_cron));
         // the job's pods are played from the stored template, so the label goes into it
         let template_hash = Self::stamp_template_hash(
             &mut new_cron.metadata,
@@ -1008,6 +1025,11 @@ impl DefaultScheduler {
         }
 
         let new_hash = hash_k8s_resource(&mut new_cron);
+        new_cron.metadata.generation = Some(Self::generation_for(
+            existing_cron,
+            &new_hash,
+            cron.metadata.generation,
+        ));
         let existing_node = existing_cron
             .and_then(|c| c.nodes.first())
             .map(|n| (*n).clone());
@@ -1153,7 +1175,8 @@ impl DefaultScheduler {
         }
         let mut new_secret = secret.clone();
         let ns_name = metadata_name(&new_secret);
-        new_secret.metadata.generation = Some(Self::next_generation(
+        let new_hash = hash_k8s_resource(&mut new_secret);
+        new_secret.metadata.generation = Some(Self::generation_for(
             state
                 .catalogue(
                     None,
@@ -1162,8 +1185,9 @@ impl DefaultScheduler {
                     Some(&ns_name.name),
                 )
                 .first(),
+            &new_hash,
+            secret.metadata.generation,
         ));
-        let new_hash = hash_k8s_resource(&mut new_secret);
         Ok(Self::plan_on_every_node(
             state,
             ResourceType::Secret,
@@ -1177,7 +1201,8 @@ impl DefaultScheduler {
     fn plan_configmap(state: &ClusterState, configmap: &ConfigMap) -> ApplyPlan {
         let mut new_configmap = configmap.clone();
         let ns_name = metadata_name(&new_configmap);
-        new_configmap.metadata.generation = Some(Self::next_generation(
+        let new_hash = hash_k8s_resource(&mut new_configmap);
+        new_configmap.metadata.generation = Some(Self::generation_for(
             state
                 .catalogue(
                     None,
@@ -1186,8 +1211,9 @@ impl DefaultScheduler {
                     Some(&ns_name.name),
                 )
                 .first(),
+            &new_hash,
+            configmap.metadata.generation,
         ));
-        let new_hash = hash_k8s_resource(&mut new_configmap);
         Self::plan_on_every_node(
             state,
             ResourceType::ConfigMap,
@@ -1249,9 +1275,12 @@ impl DefaultScheduler {
             Some(&name.namespace),
             Some(&name.name),
         );
-        new_service.metadata.generation = Some(Self::next_generation(existing_service.first()));
-
         let new_hash = hash_k8s_resource(&mut new_service);
+        new_service.metadata.generation = Some(Self::generation_for(
+            existing_service.first(),
+            &new_hash,
+            service.metadata.generation,
+        ));
 
         for node in state.nodes.iter() {
             let existing_service = state.catalogue(
@@ -1314,7 +1343,11 @@ impl DefaultScheduler {
             Some(&name.name),
         );
 
-        new_ingress.metadata.generation = Some(Self::next_generation(existing_ingress.first()));
+        new_ingress.metadata.generation = Some(Self::generation_for(
+            existing_ingress.first(),
+            &new_hash,
+            ingress.metadata.generation,
+        ));
 
         for node in state.nodes.iter() {
             let existing_ingress = state.catalogue(
@@ -1376,10 +1409,12 @@ impl DefaultScheduler {
             Some(&ns_name.name),
         );
 
-        new_cluster_issuer.metadata.generation =
-            Some(Self::next_generation(existing_cluster_issuer.first()));
-
         let new_hash = hash_k8s_resource(&mut new_cluster_issuer);
+        new_cluster_issuer.metadata.generation = Some(Self::generation_for(
+            existing_cluster_issuer.first(),
+            &new_hash,
+            cluster_issuer.metadata.generation,
+        ));
 
         for node in state.nodes.iter() {
             let existing = state.catalogue(
@@ -1510,8 +1545,9 @@ impl DefaultScheduler {
             Some(&ns_name.namespace),
             Some(&ns_name.name),
         );
-        class.metadata.generation = Some(Self::next_generation(existing.first()));
+        let carried = class.metadata.generation;
         let hash = hash_k8s_resource(&mut class);
+        class.metadata.generation = Some(Self::generation_for(existing.first(), &hash, carried));
         Ok(Self::plan_record(
             state,
             ResourceType::StorageClass,
@@ -1618,8 +1654,12 @@ impl DefaultScheduler {
             set_annotation(&mut new_pvc, HOME_NODE_ANNOTATION, home.to_string());
         }
 
-        new_pvc.metadata.generation = Some(Self::next_generation(existing_items.first()));
         let hash = hash_k8s_resource(&mut new_pvc);
+        new_pvc.metadata.generation = Some(Self::generation_for(
+            existing_items.first(),
+            &hash,
+            pvc.metadata.generation,
+        ));
         Ok(Self::plan_record(
             state,
             ResourceType::PersistentVolumeClaim,
@@ -6710,11 +6750,20 @@ volumes:
 
     /// `name` holding `configmap` as the scheduler stored it (hashed).
     fn node_with_configmap(name: &str, configmap: &SupportedResources) -> NodeState {
+        node_with_configmap_at(name, configmap, 1)
+    }
+
+    /// `name` holding `configmap` at `generation`, as the scheduler stored it (hashed).
+    fn node_with_configmap_at(
+        name: &str,
+        configmap: &SupportedResources,
+        generation: i64,
+    ) -> NodeState {
         let SupportedResources::ConfigMap(c) = configmap else {
             panic!("expected a configmap")
         };
         let mut c = c.clone();
-        c.metadata.generation = Some(1);
+        c.metadata.generation = Some(generation);
         let hash = hash_k8s_resource(&mut c);
         let mut node = test_helpers::objects::node_state(name);
         let si = node
@@ -6729,9 +6778,78 @@ volumes:
             name: "conf.ns".into(),
             manifest_hash: hash,
             manifest: Some(serde_yaml::to_value(&c).unwrap()),
+            generation,
             ..Default::default()
         }];
         node
+    }
+
+    /// The generation of `configmap` as planned onto `nodes`, and the operation on each node.
+    fn planned_configmap(
+        nodes: Vec<NodeState>,
+        configmap: &SupportedResources,
+    ) -> (i64, BTreeMap<String, OpType>) {
+        let SupportedResources::ConfigMap(c) = configmap else {
+            panic!("expected a configmap")
+        };
+        let plan = DefaultScheduler::plan_configmap(&cluster_of(nodes), c);
+        let ops: Vec<_> = plan.actions.into_values().flatten().collect();
+        let SupportedResources::ConfigMap(planned) = &ops[0].resource else {
+            panic!("expected a configmap")
+        };
+        let generation = planned.metadata.generation.unwrap();
+        let ops = ops
+            .into_iter()
+            .map(|a| (a.node.unwrap().node_name, a.operation))
+            .collect();
+        (generation, ops)
+    }
+
+    /// A node catching up on a copy the others hold unchanged gets their generation, not a
+    /// newer one that would leave them looking a generation behind.
+    #[test]
+    fn unchanged_configmap_keeps_its_generation_on_a_node_catching_up() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let (generation, ops) = planned_configmap(
+            vec![
+                node_with_configmap_at("node-1", &cm, 3),
+                test_helpers::objects::node_state("node-2"),
+            ],
+            &cm,
+        );
+        assert_eq!(generation, 3);
+        assert_eq!(
+            ops,
+            BTreeMap::from([
+                ("node-1".to_string(), OpType::Unchanged),
+                ("node-2".to_string(), OpType::Create),
+            ])
+        );
+    }
+
+    #[test]
+    fn changed_configmap_gets_the_next_generation() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let changed = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        let (generation, _) = planned_configmap(
+            vec![
+                node_with_configmap_at("node-1", &cm, 3),
+                node_with_configmap_at("node-2", &cm, 2),
+            ],
+            &changed,
+        );
+        assert_eq!(generation, 4);
+    }
+
+    /// A record copied to a new node (planned against that node alone) keeps the
+    /// generation it came with.
+    #[test]
+    fn configmap_new_to_the_cluster_keeps_a_carried_generation() {
+        let mut cm = fixed_up(CONFIGMAP).remove(0);
+        let node = || vec![test_helpers::objects::node_state("node-1")];
+        assert_eq!(planned_configmap(node(), &cm).0, 1);
+        cm.metadata_mut().generation = Some(5);
+        assert_eq!(planned_configmap(node(), &cm).0, 5);
     }
 
     #[test]
