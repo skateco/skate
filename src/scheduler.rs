@@ -324,20 +324,20 @@ impl DefaultScheduler {
     }
 
     /// The generation for a record hashed as `new_hash`: the latest copy's when its content
-    /// is the same, one past it when it changed. Without a copy, `carried` (the generation
-    /// the record came with, eg when copied to a new node) or 1. Records are written only to
+    /// is the same, one past it when it changed. Without a copy, `incoming` (the generation
+    /// the manifest already has, eg one copied to a new node) or 1. Records are written only to
     /// nodes whose copy differs, so bumping on every apply would leave identical copies on
     /// the other nodes looking a generation behind.
     fn generation_for(
         existing: Option<&CatalogueItem>,
         new_hash: &str,
-        carried: Option<i64>,
+        incoming: Option<i64>,
     ) -> i64 {
         match existing.map(|e| (e.object.generation, &e.object.manifest_hash)) {
             Some((generation, hash)) if generation > 0 && hash == new_hash => generation,
             Some((generation, _)) if generation > 0 => generation + 1,
             Some(_) => 1,
-            None => carried.filter(|g| *g > 0).unwrap_or(1),
+            None => incoming.filter(|g| *g > 0).unwrap_or(1),
         }
     }
 
@@ -1545,9 +1545,9 @@ impl DefaultScheduler {
             Some(&ns_name.namespace),
             Some(&ns_name.name),
         );
-        let carried = class.metadata.generation;
+        let incoming = class.metadata.generation;
         let hash = hash_k8s_resource(&mut class);
-        class.metadata.generation = Some(Self::generation_for(existing.first(), &hash, carried));
+        class.metadata.generation = Some(Self::generation_for(existing.first(), &hash, incoming));
         Ok(Self::plan_record(
             state,
             ResourceType::StorageClass,
@@ -6844,7 +6844,7 @@ volumes:
     /// A record copied to a new node (planned against that node alone) keeps the
     /// generation it came with.
     #[test]
-    fn configmap_new_to_the_cluster_keeps_a_carried_generation() {
+    fn configmap_new_to_the_cluster_keeps_its_incoming_generation() {
         let mut cm = fixed_up(CONFIGMAP).remove(0);
         let node = || vec![test_helpers::objects::node_state("node-1")];
         assert_eq!(planned_configmap(node(), &cm).0, 1);
