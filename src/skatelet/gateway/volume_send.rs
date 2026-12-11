@@ -726,14 +726,54 @@ mod host_key_tests {
     use super::*;
     use russh::keys::PrivateKey;
 
-    struct Server;
+    /// Accepts any public key login, counting every login attempt.
+    #[derive(Clone, Default)]
+    struct Server {
+        logins: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Server {
+        fn attempted(&self) {
+            self.logins
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     impl russh::server::Handler for Server {
         type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::reject())
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _: &str,
+            _: &russh::keys::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: &russh::keys::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::Accept)
+        }
     }
 
     /// An SSH server on localhost presenting the host key made from `seed`. Returns its
     /// port.
     async fn ssh_server(seed: u8) -> u16 {
+        ssh_server_counting(seed).await.0
+    }
+
+    /// [`ssh_server`], also returning the count of login attempts it has seen.
+    async fn ssh_server_counting(seed: u8) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let handler = Server::default();
+        let logins = handler.logins.clone();
         let key: PrivateKey =
             russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into();
         let config = Arc::new(russh::server::Config {
@@ -745,14 +785,15 @@ mod host_key_tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let config = config.clone();
+                let handler = handler.clone();
                 tokio::spawn(async move {
-                    if let Ok(session) = russh::server::run_stream(config, stream, Server).await {
+                    if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
                         let _ = session.await;
                     }
                 });
             }
         });
-        port
+        (port, logins)
     }
 
     fn target(port: u16, pinned: Option<u8>) -> SendTarget {
@@ -801,30 +842,63 @@ mod host_key_tests {
         );
     }
 
-    /// The CLI's own connections: a pinned key that differs is refused, naming both keys.
+    /// The CLI's own connections: a matching pinned key logs in; a pinned key that differs
+    /// is refused before any login attempt, naming both keys.
     #[tokio::test]
     async fn the_cli_refuses_a_node_presenting_another_key() {
         use crate::node_client::NodeClient;
-        let port = ssh_server(7).await;
+        use std::sync::atomic::Ordering;
+        let (port, logins) = ssh_server_counting(7).await;
+        // A login key the server accepts, so only the host key check can refuse.
+        let client: PrivateKey =
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[42; 32]).into();
+        let key_file = std::env::temp_dir().join(format!(
+            "skate-test-login-key-{}-{}",
+            std::process::id(),
+            port
+        ));
+        std::fs::write(
+            &key_file,
+            client
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
         let node = |pinned: u8| crate::config::Node {
             name: "slim".into(),
             host: "127.0.0.1".into(),
             port: Some(port),
             user: Some("skate-deploy".into()),
-            key: Some("/nonexistent/skate-test-key".into()),
+            key: Some(key_file.to_string_lossy().into_owned()),
             host_key: Some(crate::host_key::encode(&crate::host_key::test_key(pinned))),
             ..Default::default()
         };
+
+        let connected = crate::node_client::RealSsh::connect(&node(7)).await;
+        assert!(connected.is_ok(), "{:?}", connected.err().map(|e| e.error));
+        assert!(
+            logins.load(Ordering::SeqCst) > 0,
+            "the pinned key should log in"
+        );
+
+        logins.store(0, Ordering::SeqCst);
         let err = crate::node_client::RealSsh::connect(&node(8))
             .await
             .err()
             .unwrap();
+        let _ = std::fs::remove_file(&key_file);
         assert!(err.error.contains("has changed"), "{}", err.error);
-        // The right key gets past the host check; only the (missing) login key fails.
-        let err = crate::node_client::RealSsh::connect(&node(7))
-            .await
-            .err()
-            .unwrap();
-        assert!(!err.error.contains("has changed"), "{}", err.error);
+        assert!(
+            err.error
+                .contains(&crate::host_key::fingerprint(&crate::host_key::test_key(7))),
+            "{}",
+            err.error
+        );
+        assert_eq!(
+            logins.load(Ordering::SeqCst),
+            0,
+            "no login may be attempted against a node presenting another key"
+        );
     }
 }

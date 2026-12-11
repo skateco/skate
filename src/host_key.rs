@@ -161,14 +161,16 @@ pub fn decide(
             }
         }
         Trust::Ask(confirm) => match known_hosts {
-            KnownHosts::Match => Ok(encode(presented)),
+            // A pin being replaced is always shown next to the new key and asked about,
+            // even when known_hosts already lists the new key.
+            KnownHosts::Match if pinned.is_none() => Ok(encode(presented)),
             KnownHosts::Changed => Err(format!(
                 "node {} presented host key {}, but ~/.ssh/known_hosts lists a different key for it. \
                  Check the node's key (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the node), \
                  or pass --host-key-fingerprint",
                 node, presented_fp
             )),
-            KnownHosts::Absent => {
+            KnownHosts::Match | KnownHosts::Absent => {
                 let prompt = match pinned {
                     Some(old) => format!(
                         "Node {} now presents host key {} (pinned: {}). Pin the new key?",
@@ -199,8 +201,33 @@ pub fn decide_for(
     presented: &PublicKey,
     trust: Trust<'_>,
 ) -> Result<String, String> {
-    let known = check_known_hosts(&node.host, node.port.unwrap_or(22), presented);
+    let port = node.port.unwrap_or(22);
+    let known = known_hosts_for_replace(
+        check_known_hosts(&node.host, port, presented),
+        pinned,
+        replace,
+        |k| check_known_hosts(&node.host, port, k),
+    );
     decide(&node.name, pinned, replace, presented, known, trust)
+}
+
+/// After a reinstall known_hosts usually still lists the old key. When `replace` is set and
+/// the key known_hosts lists is the pinned one being replaced, known_hosts says nothing about
+/// the presented key, so it's treated as not listing the host. `lookup` checks a key against
+/// known_hosts.
+fn known_hosts_for_replace(
+    known: KnownHosts,
+    pinned: Option<&str>,
+    replace: bool,
+    lookup: impl Fn(&PublicKey) -> KnownHosts,
+) -> KnownHosts {
+    if known != KnownHosts::Changed || !replace {
+        return known;
+    }
+    match pinned.map(parse) {
+        Some(Ok(pinned_key)) if lookup(&pinned_key) == KnownHosts::Match => KnownHosts::Absent,
+        _ => known,
+    }
 }
 
 /// Asks on a terminal. Without one (scripts, CI) accepts, as `ssh -o
@@ -336,6 +363,79 @@ mod tests {
             Trust::Ask(&yes),
         );
         assert_eq!(got, Ok(encode(&new)));
+    }
+
+    #[test]
+    fn replacing_a_pin_asks_even_when_known_hosts_lists_the_new_key() {
+        let old = encode(&key());
+        let new = key();
+        let asked = std::cell::RefCell::new(String::new());
+        let confirm = |p: &str| -> bool {
+            *asked.borrow_mut() = p.to_string();
+            true
+        };
+        let got = decide(
+            "n1",
+            Some(&old),
+            true,
+            &new,
+            KnownHosts::Match,
+            Trust::Ask(&confirm),
+        );
+        assert_eq!(got, Ok(encode(&new)));
+        let prompt = asked.borrow();
+        assert!(
+            prompt.contains(&fingerprint(&new)) && prompt.contains(&fingerprint_of(&old)),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn replace_is_not_blocked_by_known_hosts_listing_the_old_pinned_key() {
+        let old = key();
+        let new = key();
+        let known_hosts = std::env::temp_dir().join(format!(
+            "skate-known-hosts-{}-{}",
+            std::process::id(),
+            fingerprint(&new).replace(['/', '+', ':'], "_")
+        ));
+        std::fs::write(&known_hosts, format!("10.9.8.7 {}\n", encode(&old))).unwrap();
+        // The same lookup decide_for makes, pointed at a file instead of ~/.ssh.
+        let lookup = |k: &PublicKey| match russh::keys::check_known_hosts_path(
+            "10.9.8.7",
+            22,
+            k,
+            &known_hosts,
+        ) {
+            Ok(true) => KnownHosts::Match,
+            Ok(false) => KnownHosts::Absent,
+            Err(russh::keys::Error::KeyChanged { .. }) => KnownHosts::Changed,
+            Err(_) => KnownHosts::Absent,
+        };
+        assert_eq!(lookup(&new), KnownHosts::Changed);
+        assert_eq!(
+            known_hosts_for_replace(lookup(&new), Some(&encode(&old)), true, lookup),
+            KnownHosts::Absent
+        );
+        // A third key in known_hosts still refuses.
+        let other = key();
+        let lookup_other = |k: &PublicKey| {
+            if matches(k, &other) {
+                KnownHosts::Match
+            } else {
+                KnownHosts::Changed
+            }
+        };
+        assert_eq!(
+            known_hosts_for_replace(KnownHosts::Changed, Some(&encode(&old)), true, lookup_other),
+            KnownHosts::Changed
+        );
+        // Without --replace nothing changes.
+        assert_eq!(
+            known_hosts_for_replace(lookup(&new), Some(&encode(&old)), false, lookup),
+            KnownHosts::Changed
+        );
+        let _ = std::fs::remove_file(&known_hosts);
     }
 
     #[test]
