@@ -152,6 +152,7 @@ impl<D: DeleteDeps> Delete<D> {
         args: DeleteResourceArgs,
     ) -> Result<(), SkateError> {
         let (conns, unreachable) = self.connect(&args.config).await?;
+        let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete").await?;
         let outcome = crate::api::delete(&conns, &r_type, &args.namespace, &args.name).await?;
         self.report(&r_type, &args, outcome, unreachable)
     }
@@ -216,6 +217,7 @@ impl<D: DeleteDeps> Delete<D> {
         let unreachable = unreachable(errors);
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
         let scope = InfoScope::removing(&[ResourceType::PersistentVolumeClaim]);
+        let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete pvc").await?;
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
         let outcome = crate::api::delete_pvc(&conns, &state, &args.namespace, &args.name).await?;
         self.report(
@@ -235,6 +237,8 @@ impl<D: DeleteDeps> Delete<D> {
             eprintln!("{}", errors)
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
+        let _lease =
+            crate::write_lease::WriteLease::acquire(&conns, "skate delete stale-copy").await?;
         // a move's stale copy involves volumes, pods and node rates: everything
         let mut state =
             Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
@@ -509,10 +513,13 @@ mod tests {
             assert!(err.contains("podman exploded"), "{err}");
             assert_eq!(
                 nodes.current[1].calls(),
-                vec![(
-                    "remove_resource".to_string(),
-                    "deployment web shop".to_string()
-                )]
+                vec![
+                    ("take_write_lease".to_string(), "skate delete".to_string()),
+                    (
+                        "remove_resource".to_string(),
+                        "deployment web shop".to_string()
+                    )
+                ]
             );
         }
 
@@ -532,10 +539,13 @@ mod tests {
             assert!(err.contains("node n1 unreachable"), "{err}");
             assert_eq!(
                 nodes.current[0].calls(),
-                vec![(
-                    "remove_resource".to_string(),
-                    "deployment web shop".to_string()
-                )]
+                vec![
+                    ("take_write_lease".to_string(), "skate delete".to_string()),
+                    (
+                        "remove_resource".to_string(),
+                        "deployment web shop".to_string()
+                    )
+                ]
             );
         }
 

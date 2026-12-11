@@ -430,6 +430,7 @@ pub(crate) async fn drain(
                     seq: ops.len(),
                     group: None,
                     home_records: vec![],
+                    expect: None,
                     op,
                 });
                 outcome.stopped.push(p.what);

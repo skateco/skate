@@ -327,7 +327,7 @@ fn list_pods(execer: &dyn ShellExec) -> Result<Vec<PodmanPodInfo>, Box<dyn Error
 
 /// The node's Secrets from podman, with their values redacted unless
 /// `include_secret_values`.
-fn list_secrets(
+pub(crate) fn list_secrets(
     execer: &dyn ShellExec,
     include_secret_values: bool,
 ) -> Result<Vec<ObjectListItem>, Box<dyn Error>> {

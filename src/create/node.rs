@@ -239,6 +239,7 @@ async fn propagate_to_new_node<D: RefreshDeps>(
     }
     let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
 
+    let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate create node").await?;
     let state = Refresh::<D>::refreshed_state_with_secret_values(
         &cluster.name,
         &conns,
@@ -496,6 +497,7 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
     }
     let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
 
+    let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate create node").await?;
     let mut state =
         Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
             .await?;
@@ -663,8 +665,10 @@ mod propagation_tests {
             .unwrap();
 
         let calls = client.calls();
-        assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
-        assert!(calls[0].1.starts_with("Include"), "{calls:?}");
+        // the write lease comes before the state is read
+        assert_eq!(calls[0].0, "take_write_lease", "{calls:?}");
+        assert_eq!(calls[1].0, "get_node_system_info", "{calls:?}");
+        assert!(calls[1].1.starts_with("Include"), "{calls:?}");
     }
 
     #[tokio::test]

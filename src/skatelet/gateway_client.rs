@@ -173,6 +173,7 @@ mod tests {
         let request = frames(&[Request::Apply {
             manifest: "kind: Pod\n".into(),
             prune: false,
+            expect: None,
         }]);
         // trailing bytes that aren't a valid frame are still relayed untouched
         let raw_tail = b"\x00\x01not-a-frame\xff".to_vec();

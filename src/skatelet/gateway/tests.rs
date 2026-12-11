@@ -176,6 +176,7 @@ fn apply(manifest: String) -> Request {
     Request::Apply {
         manifest,
         prune: false,
+        expect: None,
     }
 }
 
@@ -1778,17 +1779,248 @@ async fn a_logs_request_ends_the_session() {
 }
 
 #[tokio::test]
-async fn a_version_1_client_is_told_both_versions() {
+async fn a_version_2_client_is_told_both_versions() {
     let h = Harness::new().await;
     let mut bytes = vec![];
     protocol::write_frame(
         &mut bytes,
         &Hello {
-            version: 1,
+            version: 2,
             id: "ci".into(),
         },
     )
     .unwrap();
     let s = run_with(&h.deps, &h.config, &bytes).await;
-    s.assert_rejected("protocol version mismatch: client 1, gateway 2");
+    s.assert_rejected("protocol version mismatch: client 2, gateway 3");
+}
+
+// ---- cluster-write-lease ----
+
+/// A ConfigMap as the scheduler sends it: hashed, at `generation`. Returns it with its hash.
+fn configmap_doc(value: &str, generation: i64) -> (String, String) {
+    let mut cm = match fixed_up(&format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: conf\n  namespace: web\ndata: {{A: {}}}\n",
+        value
+    )) {
+        SupportedResources::ConfigMap(c) => c,
+        _ => unreachable!(),
+    };
+    cm.metadata.generation = Some(generation);
+    let hash = crate::util::hash_k8s_resource(&mut cm);
+    (
+        serde_yaml::to_string(&SupportedResources::ConfigMap(cm)).unwrap(),
+        hash,
+    )
+}
+
+fn apply_expecting(manifest: String, expect: protocol::Expected) -> Request {
+    Request::Apply {
+        manifest,
+        prune: false,
+        expect: Some(expect),
+    }
+}
+
+fn lease_answer(s: &Session) -> protocol::LeaseAnswer {
+    s.frames
+        .iter()
+        .find_map(|f| match f {
+            Response::Event { data } => data
+                .get(protocol::LEASE_EVENT)
+                .map(|a| serde_json::from_value(a.clone()).unwrap()),
+            _ => None,
+        })
+        .expect("no lease event")
+}
+
+#[tokio::test]
+async fn apply_expecting_no_copy_creates_it() {
+    let h = Harness::new().await;
+    let (doc, _) = configmap_doc("b", 1);
+    let s = h
+        .run(&apply_expecting(doc, protocol::Expected::Absent {}))
+        .await;
+    s.assert_ok();
+}
+
+#[tokio::test]
+async fn apply_expecting_the_current_copy_updates_it() {
+    let h = Harness::new().await;
+    let (doc, hash) = configmap_doc("b", 1);
+    h.run(&apply(doc)).await.assert_ok();
+    let (changed, _) = configmap_doc("c", 2);
+    let s = h
+        .run(&apply_expecting(
+            changed,
+            protocol::Expected::Copy {
+                generation: 1,
+                hash,
+            },
+        ))
+        .await;
+    s.assert_ok();
+}
+
+/// Another client wrote generation 2 after this one planned against generation 1.
+#[tokio::test]
+async fn apply_expecting_a_copy_that_changed_is_refused() {
+    let h = Harness::new().await;
+    let (first, first_hash) = configmap_doc("b", 1);
+    h.run(&apply(first)).await.assert_ok();
+    let (theirs, theirs_hash) = configmap_doc("c", 2);
+    h.run(&apply(theirs)).await.assert_ok();
+
+    let (mine, _) = configmap_doc("d", 2);
+    let s = h
+        .run(&apply_expecting(
+            mine,
+            protocol::Expected::Copy {
+                generation: 1,
+                hash: first_hash,
+            },
+        ))
+        .await;
+    assert!(!s.success);
+    let error = s.status_error();
+    assert!(
+        error.contains("changed on this node since it was planned"),
+        "{}",
+        error
+    );
+    assert!(
+        error.contains("expected generation 1, found generation 2"),
+        "{}",
+        error
+    );
+    // theirs is still there
+    let stored = get_resource(&h.deps.db, &ResourceType::ConfigMap, "conf", "web")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.hash, theirs_hash);
+}
+
+#[tokio::test]
+async fn apply_expecting_no_copy_is_refused_when_one_appeared() {
+    let h = Harness::new().await;
+    let (theirs, _) = configmap_doc("c", 1);
+    h.run(&apply(theirs)).await.assert_ok();
+    let (mine, _) = configmap_doc("d", 1);
+    let s = h
+        .run(&apply_expecting(mine, protocol::Expected::Absent {}))
+        .await;
+    assert!(!s.success);
+    assert!(
+        s.status_error()
+            .contains("expected no copy, found generation 1")
+    );
+}
+
+#[tokio::test]
+async fn apply_expecting_a_copy_needs_exactly_one_resource() {
+    let h = Harness::new().await;
+    let manifest = format!(
+        "{}---\n{}",
+        client_doc(&pod("a", "web")),
+        client_doc(&pod("b", "web"))
+    );
+    let s = h
+        .run(&apply_expecting(manifest, protocol::Expected::Absent {}))
+        .await;
+    s.assert_rejected("exactly one resource");
+    assert!(h.deps.exec.podman_calls().is_empty());
+}
+
+#[tokio::test]
+async fn lease_is_granted_held_until_input_ends_and_released() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&Request::Lease {
+            command: "skate apply".into(),
+        })
+        .await;
+    s.assert_ok();
+    assert_eq!(
+        lease_answer(&s),
+        protocol::LeaseAnswer {
+            granted: true,
+            holder: None
+        }
+    );
+    assert_eq!(s.audit().operation, "lease");
+    // released: the lock is free and the holder cleared
+    let path = h.config.var_path.join(lease::LEASE_FILE);
+    let file = std::fs::File::open(&path).unwrap();
+    fs2::FileExt::try_lock_exclusive(&file).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+}
+
+/// While another session holds the lease, a second one is told who holds it.
+#[tokio::test]
+async fn busy_lease_names_its_holder() {
+    let h = Harness::new().await;
+    let path = h.config.var_path.join(lease::LEASE_FILE);
+    let holder = protocol::LeaseHolder {
+        deployer: "dev".into(),
+        command: "skate apply".into(),
+        since: "2026-12-11T21:00:00+01:00".into(),
+    };
+    std::fs::write(&path, serde_json::to_vec(&holder).unwrap()).unwrap();
+    let held = std::fs::File::open(&path).unwrap();
+    fs2::FileExt::lock_exclusive(&held).unwrap();
+
+    let s = h
+        .run(&Request::Lease {
+            command: "skate delete".into(),
+        })
+        .await;
+    assert!(!s.success);
+    assert_eq!(
+        lease_answer(&s),
+        protocol::LeaseAnswer {
+            granted: false,
+            holder: Some(holder)
+        }
+    );
+    assert!(
+        s.status_error()
+            .contains("held by dev (skate apply) since 2026-12-11T21:00:00+01:00"),
+        "{}",
+        s.status_error()
+    );
+
+    // once released, the lease is granted
+    fs2::FileExt::unlock(&held).unwrap();
+    h.run(&Request::Lease {
+        command: "skate delete".into(),
+    })
+    .await
+    .assert_ok();
+}
+
+#[tokio::test]
+async fn lease_ends_its_session() {
+    let h = Harness::new().await;
+    let mut bytes = session_bytes(
+        "ci",
+        &Request::Lease {
+            command: "skate apply".into(),
+        },
+    );
+    // a request after the lease is a heartbeat, not a request
+    protocol::write_frame(&mut bytes, &Request::Cordon {}).unwrap();
+    let s = h.run_raw(&bytes).await;
+    s.assert_ok();
+    assert!(!h.config.var_path.join("CORDON").exists());
+}
+
+#[tokio::test]
+async fn lease_rejects_a_bad_command() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&Request::Lease {
+            command: "x\n".into(),
+        })
+        .await;
+    s.assert_rejected("invalid lease command");
 }

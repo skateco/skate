@@ -48,7 +48,7 @@ use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -2663,6 +2663,9 @@ pub(crate) struct PlannedOp {
     /// PVC records a pod create makes its node the home of, written to every node once
     /// the create succeeds (`record_home_node`).
     pub home_records: Vec<SupportedResources>,
+    /// The node's copy this apply was planned against, which the node checks before
+    /// writing (openspec change `cluster-write-lease`, design D5). See `expected_copy`.
+    pub expect: Option<crate::skatelet::protocol::Expected>,
 }
 
 /// What a planned operation does to its object, for ordering operations on one object
@@ -2725,6 +2728,10 @@ impl DefaultScheduler {
         objects: Vec<SupportedResources>,
     ) -> (Vec<PlannedOp>, Vec<ScheduledOperation>) {
         let siblings = Self::claim_siblings(&objects);
+        // the refresh fetched these kinds, so their absence from a node is real
+        let fetched: Vec<ResourceType> = objects.iter().map(Into::into).collect();
+        // (kind, namespace, name, node) already written by an earlier op of this plan
+        let mut touched: HashSet<(String, String, String, String)> = HashSet::new();
         let mut planned = vec![];
         let mut failed = vec![];
         for object in apply_order(objects) {
@@ -2738,12 +2745,16 @@ impl DefaultScheduler {
                 Ok(ops) => {
                     for mut op in ops {
                         let name = op.resource.name();
+                        let key = (op.resource.to_string(), name.namespace, name.name);
+                        let expect =
+                            Self::expected_copy(&before, &op, &fetched, &key, &mut touched);
                         planned.push(PlannedOp {
                             stage: op.resource.apply_rank(),
-                            key: (op.resource.to_string(), name.namespace, name.name),
+                            key,
                             seq: planned.len(),
                             group: group.clone(),
                             home_records: std::mem::take(&mut op.home_records),
+                            expect,
                             op,
                         });
                     }
@@ -2763,6 +2774,35 @@ impl DefaultScheduler {
             }
         }
         (planned, failed)
+    }
+
+    /// What `op` expects its node to hold, from `before` (the state before its object was
+    /// planned): set only on a create or update, of a kind the refresh fetched, that is
+    /// the plan's first operation on that object and node. A later one (a pod's create
+    /// after its delete) depends on what the earlier one did, so it carries none.
+    fn expected_copy(
+        before: &ClusterState,
+        op: &ScheduledOperation,
+        fetched: &[ResourceType],
+        key: &(String, String, String),
+        touched: &mut HashSet<(String, String, String, String)>,
+    ) -> Option<crate::skatelet::protocol::Expected> {
+        use crate::skatelet::protocol::Expected;
+        let node = op.node.as_ref()?.node_name.clone();
+        let first = touched.insert((key.0.clone(), key.1.clone(), key.2.clone(), node.clone()));
+        let kind: ResourceType = (&op.resource).into();
+        let writes = matches!(op.operation, OpType::Create | OpType::Clobber);
+        if !first || !writes || !fetched.contains(&kind) || needs_admin_path(&op.resource) {
+            return None;
+        }
+        let copy = before
+            .catalogue(Some(&node), &[kind], Some(&key.1), Some(&key.2))
+            .first()
+            .map(|c| Expected::Copy {
+                generation: c.object.generation,
+                hash: c.object.manifest_hash.clone(),
+            });
+        Some(copy.unwrap_or(Expected::Absent {}))
     }
 
     /// The ordering group of a Recreate Deployment's or a DaemonSet's operations: its key.
@@ -2965,7 +3005,10 @@ impl DefaultScheduler {
                 .ok_or_else(|| anyhow!("no client for node {}", node_name))?;
             let serialized =
                 serde_yaml::to_string(&op.resource).context("failed to serialize object")?;
-            apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await
+            match planned.expect.clone() {
+                Some(expect) => client.apply_resource_expecting(&serialized, expect).await,
+                None => apply_on_node(client.as_ref(), admin, &op.resource, &serialized).await,
+            }
         }
         .await;
         match applied {
@@ -4408,8 +4451,139 @@ volumes:
         assert!(result.placements.iter().all(|p| p.error.is_none()));
         assert_eq!(overlap.max_in_flight(), 3);
         for c in &clients {
-            assert_eq!(c.calls().len(), 1, "{}", c.name);
+            // planned against no copy, so the node is told to expect none
+            assert_eq!(
+                c.calls().into_iter().map(|(op, _)| op).collect::<Vec<_>>(),
+                vec!["expect", "apply_resource"],
+                "{}",
+                c.name
+            );
+            assert_eq!(c.calls()[0].1, "Absent", "{}", c.name);
         }
+    }
+
+    /// A ConfigMap update tells each node the copy it was planned against.
+    #[tokio::test]
+    async fn an_update_expects_the_copy_it_was_planned_against() {
+        let (conns, mut state, clients, _) = overlapping_nodes(None);
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let changed = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        state.nodes = ["node-1", "node-2", "node-3"]
+            .iter()
+            .map(|n| node_with_configmap_at(n, &cm, 3))
+            .collect();
+        let hash = state.nodes[0]
+            .host_info
+            .as_ref()
+            .unwrap()
+            .system_info
+            .as_ref()
+            .unwrap()
+            .resources[0]
+            .manifest_hash
+            .clone();
+        dry_run_scheduler()
+            .schedule(&conns, &mut state, vec![changed], false)
+            .await
+            .unwrap();
+        for c in &clients {
+            let expect: Vec<_> = c
+                .calls()
+                .into_iter()
+                .filter(|(op, _)| op == "expect")
+                .map(|(_, e)| e)
+                .collect();
+            assert_eq!(
+                expect,
+                vec![format!("Copy {{ generation: 3, hash: {:?} }}", hash)],
+                "{}",
+                c.name
+            );
+        }
+    }
+
+    fn op_on(op: OpType, resource: &SupportedResources, node: &str) -> ScheduledOperation {
+        ScheduledOperation::new(op, resource.clone()).node(test_helpers::objects::node_state(node))
+    }
+
+    fn key_of(resource: &SupportedResources) -> (String, String, String) {
+        let name = resource.name();
+        (resource.to_string(), name.namespace, name.name)
+    }
+
+    /// A pod deleted and created again on one node: the create depends on the delete, so
+    /// only the first operation on that object and node carries an expectation.
+    #[test]
+    fn only_the_first_write_to_an_object_on_a_node_expects_a_copy() {
+        use crate::skatelet::protocol::Expected;
+        let state = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let mut touched = HashSet::new();
+        let fetched = [ResourceType::ConfigMap];
+        let first = DefaultScheduler::expected_copy(
+            &state,
+            &op_on(OpType::Create, &cm, "node-1"),
+            &fetched,
+            &key_of(&cm),
+            &mut touched,
+        );
+        assert_eq!(first, Some(Expected::Absent {}));
+        let again = DefaultScheduler::expected_copy(
+            &state,
+            &op_on(OpType::Clobber, &cm, "node-1"),
+            &fetched,
+            &key_of(&cm),
+            &mut touched,
+        );
+        assert_eq!(again, None);
+        // another node is a separate copy
+        let other = DefaultScheduler::expected_copy(
+            &state,
+            &op_on(OpType::Create, &cm, "node-2"),
+            &fetched,
+            &key_of(&cm),
+            &mut touched,
+        );
+        assert_eq!(other, Some(Expected::Absent {}));
+    }
+
+    /// A delete carries no expectation, and neither does the create after it.
+    #[test]
+    fn a_create_after_a_delete_expects_nothing() {
+        let state = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let mut touched = HashSet::new();
+        let fetched = [ResourceType::ConfigMap];
+        for op in [OpType::Delete, OpType::Create] {
+            assert_eq!(
+                DefaultScheduler::expected_copy(
+                    &state,
+                    &op_on(op, &cm, "node-1"),
+                    &fetched,
+                    &key_of(&cm),
+                    &mut touched,
+                ),
+                None
+            );
+        }
+    }
+
+    /// A kind the refresh didn't fetch (a Deployment's pods) looks absent whether or not
+    /// it is, so it carries no expectation.
+    #[test]
+    fn a_kind_that_was_not_fetched_expects_nothing() {
+        let state = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        assert_eq!(
+            DefaultScheduler::expected_copy(
+                &state,
+                &op_on(OpType::Create, &cm, "node-1"),
+                &[ResourceType::Deployment],
+                &key_of(&cm),
+                &mut HashSet::new(),
+            ),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4534,6 +4708,7 @@ volumes:
             seq,
             group: None,
             home_records: vec![],
+            expect: None,
         };
         let plan = vec![
             planned(0, OpType::Delete, "node-1"),

@@ -103,6 +103,9 @@ impl<D: ApplyDeps> Apply<D> {
         let conns = conns.ok_or("no clients".to_string())?;
 
         let kinds: Vec<ResourceType> = objects.iter().map(Into::into).collect();
+        // held until the plan has run, so nobody else plans from this state meanwhile
+        let _lease =
+            crate::write_lease::WriteLease::unless_dry_run(&conns, "skate apply", dry_run).await?;
         let mut state = Refresh::<D>::refreshed_state(
             &cluster.name,
             &conns,
@@ -266,6 +269,49 @@ mod tests {
         .await
     }
 
+    /// The lease is taken before the state is read and held while it applies; a dry run
+    /// takes none.
+    #[tokio::test]
+    async fn apply_takes_the_write_lease_before_reading_the_cluster() {
+        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let host = || node_state("n").host_info.unwrap();
+        let manifest = dir.path().join("pod.yaml");
+        fs::write(
+            &manifest,
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: busybox\n",
+        )
+        .unwrap();
+        for dry_run in [false, true] {
+            let nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host())]);
+            Apply::apply(
+                &nodes,
+                ApplyArgs {
+                    filename: vec![manifest.to_string_lossy().to_string()],
+                    grace_period: -1,
+                    config: config_args(&dir, None),
+                    dry_run,
+                },
+            )
+            .await
+            .unwrap();
+            let ops: Vec<_> = nodes.current[0]
+                .calls()
+                .into_iter()
+                .map(|(op, _)| op)
+                .collect();
+            match dry_run {
+                false => {
+                    assert_eq!(ops[0], "take_write_lease", "{ops:?}");
+                    assert_eq!(ops[1], "get_node_system_info", "{ops:?}");
+                    assert!(ops.contains(&"apply_resource".to_string()), "{ops:?}");
+                }
+                true => assert!(!ops.contains(&"take_write_lease".to_string()), "{ops:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn apply_honours_context() {
         use crate::test_helpers::cli_cluster::{Nodes, OTHER, config_args};
@@ -367,7 +413,12 @@ mod tests {
         schedule_on(client.clone(), vec![pod("a"), pod("b")])
             .await
             .unwrap();
-        assert_eq!(client.calls().len(), 2);
+        let applied = client
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "apply_resource")
+            .count();
+        assert_eq!(applied, 2);
     }
 
     #[tokio::test]

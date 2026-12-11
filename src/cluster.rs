@@ -133,6 +133,12 @@ impl<D: ClusterDeps> Cluster<D> {
         }
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
+        let _lease = crate::write_lease::WriteLease::unless_dry_run(
+            &conns,
+            "skate cluster reschedule",
+            dry_run,
+        )
+        .await?;
         let state = Refresh::<D>::refreshed_state_with_secret_values(
             &cluster.name,
             &conns,
@@ -274,6 +280,7 @@ mod tests {
             .await
             .unwrap();
         let calls = client.calls();
+        // a dry run takes no write lease
         assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
         assert!(calls[0].1.starts_with("Include"), "{calls:?}");
     }

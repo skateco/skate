@@ -173,6 +173,11 @@ mod mock_transport {
         reject_apply: Option<String>,
         /// `remove_resource_by_manifest` fails for manifests containing this text.
         reject_remove: Option<String>,
+        /// Answers to `take_write_lease`, in order: a holder means busy. Granted once
+        /// they run out.
+        lease_answers: Arc<Mutex<std::collections::VecDeque<Option<protocol::LeaseHolder>>>>,
+        /// `take_write_lease` fails with this error.
+        lease_error: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
         /// `get_node_details` fails with this error, as an older gateway would.
@@ -383,6 +388,21 @@ mod mock_transport {
             self
         }
 
+        /// `take_write_lease` answers busy, held by `holder`, `times` times, then grants.
+        pub fn with_lease_busy(self, holder: protocol::LeaseHolder, times: usize) -> Self {
+            self.lease_answers
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_n(Some(holder), times));
+            self
+        }
+
+        /// `take_write_lease` fails with `error`, as a node with an older gateway would.
+        pub fn with_lease_error(mut self, error: &str) -> Self {
+            self.lease_error = Some(error.to_string());
+            self
+        }
+
         /// Fails `remove_resource_by_manifest` for manifests containing `needle`.
         pub fn rejecting_remove(mut self, needle: &str) -> Self {
             self.reject_remove = Some(needle.to_string());
@@ -531,6 +551,31 @@ mod mock_transport {
                 .into());
             }
             Ok(Default::default())
+        }
+        async fn apply_resource_expecting(
+            &self,
+            manifest: &str,
+            expect: protocol::Expected,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record("expect", &format!("{:?}", expect));
+            self.apply_resource(manifest).await
+        }
+        async fn take_write_lease(
+            &self,
+            command: &str,
+        ) -> Result<crate::gateway_session::LeaseOutcome, Box<dyn Error>> {
+            self.record("take_write_lease", command);
+            if let Some(e) = &self.lease_error {
+                return Err(anyhow::anyhow!("{e}").into());
+            }
+            Ok(
+                match self.lease_answers.lock().unwrap().pop_front().flatten() {
+                    Some(holder) => crate::gateway_session::LeaseOutcome::Busy(Some(holder)),
+                    None => crate::gateway_session::LeaseOutcome::Held(
+                        crate::gateway_session::HeldLease::none(),
+                    ),
+                },
+            )
         }
         async fn apply_resource_admin(
             &self,

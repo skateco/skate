@@ -1,7 +1,7 @@
 use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
-    ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession,
+    ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession, LeaseOutcome,
     NODE_CONCURRENCY, SignAnswer,
 };
 use crate::github;
@@ -63,6 +63,16 @@ pub trait NodeClient: Send + Sync {
         spec_json: &[u8],
     ) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
+    /// Deploy path: applies a manifest of one resource, refused by the node if its copy
+    /// isn't `expect` (openspec change `cluster-write-lease`, design D5).
+    async fn apply_resource_expecting(
+        &self,
+        manifest: &str,
+        expect: crate::skatelet::protocol::Expected,
+    ) -> Result<(String, String), Box<dyn Error>>;
+    /// Deploy path: takes the node's write lease, held until the returned
+    /// [`LeaseOutcome::Held`] is dropped (openspec change `cluster-write-lease`).
+    async fn take_write_lease(&self, command: &str) -> Result<LeaseOutcome, Box<dyn Error>>;
     /// Admin path: `skatelet apply -` as root, for the admin-only `skate` namespace.
     async fn apply_resource_admin(
         &self,
@@ -302,6 +312,7 @@ pub(crate) async fn gateway_apply(
     transport: &dyn ExecTransport,
     conn: &GatewayPool,
     manifest: &str,
+    expect: Option<crate::skatelet::protocol::Expected>,
 ) -> Result<(String, String), Box<dyn Error>> {
     let out = conn
         .collect(
@@ -309,6 +320,7 @@ pub(crate) async fn gateway_apply(
             Request::Apply {
                 manifest: manifest.to_string(),
                 prune: false,
+                expect,
             },
         )
         .await
@@ -896,7 +908,19 @@ impl NodeClient for RealSsh {
     }
 
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
-        gateway_apply(self, &self.gateway, manifest).await
+        gateway_apply(self, &self.gateway, manifest, None).await
+    }
+    async fn apply_resource_expecting(
+        &self,
+        manifest: &str,
+        expect: crate::skatelet::protocol::Expected,
+    ) -> Result<(String, String), Box<dyn Error>> {
+        gateway_apply(self, &self.gateway, manifest, Some(expect)).await
+    }
+    async fn take_write_lease(&self, command: &str) -> Result<LeaseOutcome, Box<dyn Error>> {
+        Ok(GatewaySession::new(self, &self.user)
+            .take_lease(command)
+            .await?)
     }
     async fn apply_resource_admin(
         &self,
@@ -1335,7 +1359,7 @@ mod tests {
             },
             ok(),
         ]);
-        let out = gateway_apply(&t, &GatewayPool::new("deploy", 1), MANIFEST)
+        let out = gateway_apply(&t, &GatewayPool::new("deploy", 1), MANIFEST, None)
             .await
             .unwrap();
         assert_eq!(out, ("applied".into(), "warn".into()));
@@ -1343,7 +1367,8 @@ mod tests {
             sent_request(&t),
             Request::Apply {
                 manifest: MANIFEST.into(),
-                prune: false
+                prune: false,
+                expect: None,
             }
         );
     }
@@ -1430,7 +1455,7 @@ mod tests {
     #[tokio::test]
     async fn apply_failed_status_is_an_error() {
         let t = MockTransport::with_responses(&[failed("admission denied")]);
-        let err = gateway_apply(&t, &GatewayPool::new("deploy", 1), MANIFEST)
+        let err = gateway_apply(&t, &GatewayPool::new("deploy", 1), MANIFEST, None)
             .await
             .unwrap_err();
         assert!(
@@ -1700,8 +1725,8 @@ mod tests {
             ChannelEvent::Stdout(crate::test_helpers::ssh_mocks::response_bytes(&[ok])),
         ]);
         let conn = GatewayPool::new("deploy", 1);
-        gateway_apply(&t, &conn, MANIFEST).await.unwrap();
-        gateway_apply(&t, &conn, MANIFEST).await.unwrap();
+        gateway_apply(&t, &conn, MANIFEST, None).await.unwrap();
+        gateway_apply(&t, &conn, MANIFEST, None).await.unwrap();
         gateway_remove_by_manifest(&t, &conn, MANIFEST)
             .await
             .unwrap();

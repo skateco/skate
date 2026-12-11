@@ -347,11 +347,128 @@ impl<'a> GatewaySession<'a> {
         Err(GatewayError::Transport(message))
     }
 
+    /// Asks for the node's write lease (openspec change `cluster-write-lease`, design D1).
+    /// Granted, the session is kept open with a heartbeat until the [`HeldLease`] is
+    /// dropped; busy, the holder the gateway reported.
+    pub async fn take_lease(&self, command: &str) -> Result<LeaseOutcome, GatewayError> {
+        if !valid_deployer_id(&self.deployer_id) {
+            return Err(GatewayError::Transport(format!(
+                "invalid deployer id {:?} (the ssh user)",
+                self.deployer_id
+            )));
+        }
+        let transport = |e: anyhow::Error| GatewayError::Transport(e.to_string());
+        let request = Request::Lease {
+            command: command.to_string(),
+        };
+        let frames = session_frames(&self.deployer_id, &request).map_err(transport)?;
+        let mut ch = self
+            .transport
+            .open_exec(&gateway_command(&self.deployer_id))
+            .await
+            .map_err(transport)?;
+        ch.write_stdin(&frames).await.map_err(transport)?;
+
+        let mut buf = vec![];
+        let mut diagnostics = vec![];
+        let mut answer: Option<protocol::LeaseAnswer> = None;
+        while let Some(event) = ch.next_event().await {
+            match event {
+                ChannelEvent::Stdout(data) => {
+                    buf.extend(data);
+                    while let Some(frame) = take_frame(&mut buf).map_err(GatewayError::Transport)? {
+                        match frame {
+                            Response::Event { data } => {
+                                if let Some(a) = data.get(protocol::LEASE_EVENT) {
+                                    let a: protocol::LeaseAnswer =
+                                        serde_json::from_value(a.clone())
+                                            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+                                    if a.granted {
+                                        return Ok(LeaseOutcome::Held(HeldLease::keep(ch)));
+                                    }
+                                    answer = Some(a);
+                                }
+                            }
+                            Response::Status {
+                                success: false,
+                                error,
+                            } => {
+                                return match answer {
+                                    Some(a) => Ok(LeaseOutcome::Busy(a.holder)),
+                                    None => Err(GatewayError::Failed(
+                                        error.unwrap_or_else(|| "lease refused".to_string()),
+                                    )),
+                                };
+                            }
+                            Response::Status { success: true, .. } => {
+                                return Err(GatewayError::Transport(
+                                    "the gateway ended the lease before granting it".to_string(),
+                                ));
+                            }
+                            Response::Stdout { .. } | Response::Stderr { .. } => {}
+                        }
+                    }
+                }
+                ChannelEvent::Stderr(data) => diagnostics.extend(data),
+                ChannelEvent::Exit(_) => {}
+            }
+        }
+        let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
+        Err(GatewayError::Transport(match diagnostics.is_empty() {
+            true => "channel closed before the gateway answered the lease".to_string(),
+            false => format!(
+                "channel closed before the gateway answered the lease: {}",
+                diagnostics
+            ),
+        }))
+    }
+
     /// Runs `request` and returns all of its output.
     pub async fn collect(&self, request: Request) -> Result<Collected, GatewayError> {
         let mut collected = Collected::default();
         self.run(request, &mut |out| collected.push(out)).await?;
         Ok(collected)
+    }
+}
+
+/// The answer to [`GatewaySession::take_lease`].
+pub enum LeaseOutcome {
+    Held(HeldLease),
+    /// Someone else holds it; who, if the gateway could tell.
+    Busy(Option<protocol::LeaseHolder>),
+}
+
+/// A node's write lease, held by an open gateway session that sends a heartbeat every
+/// [`protocol::LEASE_HEARTBEAT`]. Dropping it ends the session, which releases the lease.
+pub struct HeldLease {
+    _stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl HeldLease {
+    fn keep(mut ch: Box<dyn ExecChannel>) -> Self {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(protocol::LEASE_HEARTBEAT) => {
+                        if ch.write_stdin(&[0]).await.is_err() {
+                            break;
+                        }
+                    }
+                    // sent or dropped: either way the holder is done
+                    _ = &mut stopped => {
+                        let _ = ch.close_stdin().await;
+                        break;
+                    }
+                }
+            }
+        });
+        HeldLease { _stop: Some(stop) }
+    }
+
+    /// A lease that holds nothing, for clients with no gateway to lock (tests).
+    pub fn none() -> Self {
+        HeldLease { _stop: None }
     }
 }
 
@@ -609,6 +726,97 @@ mod tests {
             }
         );
         assert_eq!(request, Request::Cordon {});
+    }
+
+    fn lease_event(granted: bool, holder: Option<protocol::LeaseHolder>) -> Response {
+        Response::Event {
+            data: serde_json::json!({ protocol::LEASE_EVENT: protocol::LeaseAnswer { granted, holder } }),
+        }
+    }
+
+    /// Granted, the session stays open, heartbeats while held and ends when dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_granted_lease_heartbeats_and_ends_when_dropped() {
+        let t =
+            MockTransport::with_events(vec![ChannelEvent::Stdout(response_bytes(&[lease_event(
+                true, None,
+            )]))]);
+        let outcome = GatewaySession::new(&t, "deploy")
+            .take_lease("skate apply")
+            .await
+            .unwrap();
+        let LeaseOutcome::Held(held) = outcome else {
+            panic!("not granted")
+        };
+        let (hello, request) = t.calls()[0].frames();
+        assert_eq!(hello.id, "deploy");
+        assert_eq!(
+            request,
+            Request::Lease {
+                command: "skate apply".into()
+            }
+        );
+        assert!(!t.calls()[0].stdin_closed);
+
+        tokio::time::sleep(protocol::LEASE_HEARTBEAT * 2 + std::time::Duration::from_millis(1))
+            .await;
+        let sent = t.calls()[0].stdin.len();
+        let mut frames = vec![];
+        protocol::write_frame(
+            &mut frames,
+            &Hello {
+                version: protocol::VERSION,
+                id: "deploy".into(),
+            },
+        )
+        .unwrap();
+        protocol::write_frame(&mut frames, &request).unwrap();
+        assert_eq!(sent, frames.len() + 2, "two heartbeats");
+
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(t.calls()[0].stdin_closed);
+    }
+
+    #[tokio::test]
+    async fn a_busy_lease_reports_its_holder() {
+        let holder = protocol::LeaseHolder {
+            deployer: "ci".into(),
+            command: "skate apply".into(),
+            since: "2026-12-11T21:00:00+01:00".into(),
+        };
+        let t = MockTransport::with_responses(&[
+            lease_event(false, Some(holder.clone())),
+            Response::Status {
+                success: false,
+                error: Some("the cluster write lease is held by ci".into()),
+            },
+        ]);
+        match GatewaySession::new(&t, "deploy")
+            .take_lease("skate delete")
+            .await
+            .unwrap()
+        {
+            LeaseOutcome::Busy(h) => assert_eq!(h, Some(holder)),
+            LeaseOutcome::Held(_) => panic!("granted"),
+        }
+    }
+
+    /// An older gateway refuses the hello: that's an error, not a busy lease.
+    #[tokio::test]
+    async fn a_refused_lease_is_an_error() {
+        let t = MockTransport::with_responses(&[Response::Status {
+            success: false,
+            error: Some("protocol version mismatch: client 3, gateway 2".into()),
+        }]);
+        let err = match GatewaySession::new(&t, "deploy")
+            .take_lease("skate apply")
+            .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("not an error"),
+        };
+        assert!(err.contains("protocol version mismatch"), "{}", err);
     }
 
     #[tokio::test]

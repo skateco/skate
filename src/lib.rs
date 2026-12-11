@@ -48,6 +48,7 @@ mod ui;
 mod upgrade;
 mod validation;
 mod volume_move;
+mod write_lease;
 
 pub use skate::AllDeps;
 pub use skate::skate;

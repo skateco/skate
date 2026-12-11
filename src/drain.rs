@@ -52,6 +52,9 @@ impl<D: DrainDeps + RefreshDeps> Drain<D> {
         let mgr = self.deps.get();
         let (conns, _) = mgr.cluster_connect(cluster).await;
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
+        let _lease =
+            crate::write_lease::WriteLease::unless_dry_run(&conns, "skate drain", args.dry_run)
+                .await?;
         let state =
             Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &drain_scope()).await?;
 
