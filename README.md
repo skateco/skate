@@ -679,6 +679,36 @@ Secrets read over the deploy path show every value as `<redacted>`. To read the 
 `skate get secret <name> -n <namespace> --show-values` goes over the admin credential
 instead and needs the sudo password.
 
+## Node host keys
+
+skate pins each node's SSH host key in the cluster config (`host_key` on the node), and
+every connection to the node has to present that key: the CLI's own connections, and a
+node's connection to another node when it sends a volume. A node presenting any other key
+is refused, naming both fingerprints, because someone may be intercepting the connection.
+Without that check, anyone who could redirect a node's address would receive the sudo
+password and every Secret applied.
+
+`skate create node` reads the key before it logs in and pins it:
+
+- with `--host-key-fingerprint SHA256:...`, only a key with that fingerprint (print it on
+  the node with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`);
+- else, if `~/.ssh/known_hosts` lists the key for the host, that key, without asking (a
+  different key listed there is refused);
+- else, it shows the fingerprint and asks. Without a terminal (scripts, CI) it pins the
+  key and says so, as `ssh -o StrictHostKeyChecking=accept-new` would.
+
+Nodes added before pinning existed still work, with a warning on each command, until
+you pin them with `skate cluster pin-host-keys` (same rules; `--node NAME` for one node,
+`-y` to pin without asking). After reinstalling a node, re-pin it with
+`skate cluster pin-host-keys --node NAME --replace`, which shows the pinned and the new
+fingerprint and asks before replacing it.
+
+Share the cluster config with the keys already pinned rather than having each developer
+pin on first use: that way nobody's first connection is the one that decides.
+
+A volume move to a pinned node needs the sending node's skatelet to be from this version
+or later; an older one rejects the request.
+
 ## The sudo password
 
 Admin operations (`create node`, `upgrade node`, `apply`/`delete` in the `skate`

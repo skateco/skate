@@ -71,6 +71,12 @@ pub struct Node {
     /// How fast this node sends to other nodes, from `skate cluster probe-transfer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_rate: Option<TransferRate>,
+    /// The node's pinned SSH host key, as an OpenSSH public key line (`ssh-ed25519
+    /// AAAA...`). Every connection to the node, from the CLI and from other nodes during
+    /// volume moves, must present it. Set by `skate create node` and `skate cluster
+    /// pin-host-keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
 }
 
 /// A node's probed transfer rate (openspec change `add-movable-storage-class`, design D1).

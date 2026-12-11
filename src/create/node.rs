@@ -71,6 +71,11 @@ pub struct CreateNodeArgs {
         long_help = "Don't probe the node's transfer rate. Volume moves are then estimated at the default rate until 'skate cluster probe-transfer' measures it."
     )]
     skip_transfer_probe: bool,
+    #[arg(
+        long,
+        long_help = "The SHA256 fingerprint the node's SSH host key must have, as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it on the node (SHA256:...). Without it, a key listed in ~/.ssh/known_hosts is pinned, or else you're asked to confirm the key (accepted without asking when there's no terminal)."
+    )]
+    host_key_fingerprint: Option<String>,
 
     #[command(flatten)]
     config: ConfigFileArgs,
@@ -90,6 +95,7 @@ fn node_from_args(args: &CreateNodeArgs) -> Node {
         admin_key: None,
         subnet_cidr: args.subnet_cidr.clone(),
         transfer_rate: None,
+        host_key: None,
     }
 }
 
@@ -113,7 +119,36 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     // will clobber
     // TODO - ask
 
-    let node = node_from_args(&args);
+    let mut node = node_from_args(&args);
+
+    // Pin the node's host key before the first login (openspec change
+    // `pin-node-host-keys`). Re-creating a node at the same address keeps its pinned key,
+    // so a changed key is refused here as on any other connection.
+    let previous_key = existing_index
+        .map(|i| &cluster.nodes[i])
+        .filter(|n| n.host == node.host && n.port.unwrap_or(22) == node.port.unwrap_or(22))
+        .and_then(|n| n.host_key.clone());
+    if let Some(presented) = deps
+        .get()
+        .fetch_host_key(&node)
+        .await
+        .map_err(|e| anyhow!("node {}: {}", node.name, e))?
+    {
+        let ask = crate::host_key::ask_or_accept;
+        let trust = match args.host_key_fingerprint.as_deref() {
+            Some(fp) => crate::host_key::Trust::Fingerprint(fp),
+            None => crate::host_key::Trust::Ask(&ask),
+        };
+        let line =
+            crate::host_key::decide_for(&node, previous_key.as_deref(), false, &presented, trust)
+                .map_err(|e| anyhow!(e))?;
+        println!(
+            "node {} host key {}",
+            node.name,
+            crate::host_key::fingerprint(&presented)
+        );
+        node.host_key = Some(line);
+    }
 
     match existing_index {
         Some(idx) => {

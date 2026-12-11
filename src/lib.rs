@@ -36,6 +36,7 @@ pub mod errors;
 mod exec;
 mod gateway_session;
 mod github;
+mod host_key;
 mod move_signer;
 mod node_shell;
 mod rollout;
