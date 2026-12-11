@@ -393,6 +393,8 @@ impl<'a> GatewaySession<'a> {
                                 success: false,
                                 error,
                             } => {
+                                // the gateway is done: close our side so the session ends
+                                close_and_drain(&mut ch).await;
                                 return match answer {
                                     Some(a) => Ok(LeaseOutcome::Busy(a.holder)),
                                     None => Err(GatewayError::Failed(
@@ -439,15 +441,31 @@ pub enum LeaseOutcome {
 }
 
 /// A node's write lease, held by an open gateway session that sends a heartbeat every
-/// [`protocol::LEASE_HEARTBEAT`]. Dropping it ends the session, which releases the lease.
+/// [`protocol::LEASE_HEARTBEAT`]. [`HeldLease::release`] ends the session and waits for
+/// it to close, so the lease is free when it returns; dropping it ends the session
+/// without waiting.
 pub struct HeldLease {
-    _stop: Option<tokio::sync::oneshot::Sender<()>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// How long releasing a lease waits for the gateway to close its session.
+const LEASE_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Ends `ch`'s input and waits (up to [`LEASE_CLOSE_WAIT`]) for the remote side to close,
+/// so the session's process, and any lock it holds, is gone and the channel is freed.
+async fn close_and_drain(ch: &mut Box<dyn ExecChannel>) {
+    let _ = ch.close_stdin().await;
+    let _ = tokio::time::timeout(LEASE_CLOSE_WAIT, async {
+        while ch.next_event().await.is_some() {}
+    })
+    .await;
 }
 
 impl HeldLease {
     fn keep(mut ch: Box<dyn ExecChannel>) -> Self {
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(protocol::LEASE_HEARTBEAT) => {
@@ -457,18 +475,32 @@ impl HeldLease {
                     }
                     // sent or dropped: either way the holder is done
                     _ = &mut stopped => {
-                        let _ = ch.close_stdin().await;
+                        close_and_drain(&mut ch).await;
                         break;
                     }
                 }
             }
         });
-        HeldLease { _stop: Some(stop) }
+        HeldLease {
+            stop: Some(stop),
+            task: Some(task),
+        }
     }
 
     /// A lease that holds nothing, for clients with no gateway to lock (tests).
     pub fn none() -> Self {
-        HeldLease { _stop: None }
+        HeldLease {
+            stop: None,
+            task: None,
+        }
+    }
+
+    /// Ends the session and waits until the gateway has closed it.
+    pub async fn release(mut self) {
+        drop(self.stop.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -773,8 +805,7 @@ mod tests {
         protocol::write_frame(&mut frames, &request).unwrap();
         assert_eq!(sent, frames.len() + 2, "two heartbeats");
 
-        drop(held);
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        held.release().await;
         assert!(t.calls()[0].stdin_closed);
     }
 
@@ -800,6 +831,8 @@ mod tests {
             LeaseOutcome::Busy(h) => assert_eq!(h, Some(holder)),
             LeaseOutcome::Held(_) => panic!("granted"),
         }
+        // the session is closed rather than left open on the node
+        assert!(t.calls()[0].stdin_closed);
     }
 
     /// An older gateway refuses the hello: that's an error, not a busy lease.

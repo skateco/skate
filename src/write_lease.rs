@@ -14,9 +14,11 @@ pub(crate) const LEASE_WAIT: Duration = Duration::from_secs(120);
 /// How long it waits between attempts.
 const LEASE_RETRY: Duration = Duration::from_secs(2);
 
-/// The lease on every node of a command. Dropping it releases them all.
+/// The lease on every node of a command. Dropping it releases them all without waiting;
+/// [`WriteLease::release`] waits until they're free, for a command that takes the lease
+/// again.
 pub struct WriteLease {
-    _held: Vec<HeldLease>,
+    held: Vec<HeldLease>,
 }
 
 impl WriteLease {
@@ -24,6 +26,11 @@ impl WriteLease {
     /// [`LEASE_WAIT`] for another holder to finish.
     pub async fn acquire(conns: &NodeClients, command: &str) -> Result<WriteLease, Box<dyn Error>> {
         Self::acquire_within(conns, command, LEASE_WAIT, LEASE_RETRY).await
+    }
+
+    /// Gives the lease back on every node and waits until each is free.
+    pub async fn release(self) {
+        futures::future::join_all(self.held.into_iter().map(HeldLease::release)).await;
     }
 
     /// The lease, or none for a dry run, which changes nothing and so needn't wait or
@@ -75,9 +82,9 @@ impl WriteLease {
                 }
             }
             let Some((node, holder)) = busy else {
-                return Ok(WriteLease { _held: held });
+                return Ok(WriteLease { held });
             };
-            drop(held);
+            futures::future::join_all(held.into_iter().map(HeldLease::release)).await;
             let who = holder
                 .map(|h| h.to_string())
                 .unwrap_or_else(|| "another command".to_string());
