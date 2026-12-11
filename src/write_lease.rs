@@ -18,7 +18,42 @@ const LEASE_RETRY: Duration = Duration::from_secs(2);
 /// [`WriteLease::release`] waits until they're free, for a command that takes the lease
 /// again.
 pub struct WriteLease {
-    held: Vec<HeldLease>,
+    held: Vec<(String, HeldLease)>,
+}
+
+/// Tells whether a [`WriteLease`] still holds every node: a command checks it before each
+/// step, so it stops rather than carry on unprotected after losing a node's session.
+#[derive(Clone, Default)]
+pub struct LeaseWatch {
+    lost: Vec<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+impl LeaseWatch {
+    /// A watch whose lease on `node` is already lost.
+    #[cfg(test)]
+    pub(crate) fn lost_on(node: &str) -> Self {
+        LeaseWatch {
+            lost: vec![(
+                node.to_string(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )],
+        }
+    }
+
+    /// An error naming the first node whose lease was lost, if any.
+    pub fn check(&self) -> Result<(), String> {
+        match self
+            .lost
+            .iter()
+            .find(|(_, l)| l.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            Some((node, _)) => Err(format!(
+                "lost the cluster write lease on {} (its session ended), so the rest wasn't run; run the command again",
+                node
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 impl WriteLease {
@@ -30,7 +65,18 @@ impl WriteLease {
 
     /// Gives the lease back on every node and waits until each is free.
     pub async fn release(self) {
-        futures::future::join_all(self.held.into_iter().map(HeldLease::release)).await;
+        futures::future::join_all(self.held.into_iter().map(|(_, h)| h.release())).await;
+    }
+
+    /// A watch on this lease, for the steps that run under it.
+    pub fn watch(&self) -> LeaseWatch {
+        LeaseWatch {
+            lost: self
+                .held
+                .iter()
+                .map(|(node, h)| (node.clone(), h.lost_flag()))
+                .collect(),
+        }
     }
 
     /// The lease, or none for a dry run, which changes nothing and so needn't wait or
@@ -74,7 +120,7 @@ impl WriteLease {
                     )
                 })?;
                 match outcome {
-                    LeaseOutcome::Held(h) => held.push(h),
+                    LeaseOutcome::Held(h) => held.push((client.node_name(), h)),
                     LeaseOutcome::Busy(holder) => {
                         busy = Some((client.node_name(), holder));
                         break;
@@ -84,7 +130,7 @@ impl WriteLease {
             let Some((node, holder)) = busy else {
                 return Ok(WriteLease { held });
             };
-            futures::future::join_all(held.into_iter().map(HeldLease::release)).await;
+            futures::future::join_all(held.into_iter().map(|(_, h)| h.release())).await;
             let who = holder
                 .map(|h| h.to_string())
                 .unwrap_or_else(|| "another command".to_string());

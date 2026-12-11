@@ -19,6 +19,10 @@ Each node's objects are stored in its SQLite `resources` table (Secrets in podma
 
 Because the lock belongs to the session's process, the kernel releases it whenever that process exits: no expiry times, no clock skew, no "break lock" command. The heartbeat catches a half-open connection within 30 s.
 
+The relay (`skatelet gateway-client`) shuts down the gateway socket's write side when the client's input ends, so the gateway sees the end at once; it holds the socket twice (reading and writing), so dropping the writer alone would leave the lease held until the read timeout. Releasing waits for the session to close, so a command that takes the lease again (`create node`) finds it free.
+
+The client watches each held session: if it ends (the gateway exited, the connection dropped) or a heartbeat can't be sent, the lease is lost. The scheduler checks before each stage and each volume move and reports everything left as failed rather than run it unprotected (`apply`, `drain`, `cluster reschedule`).
+
 Alternatives: a lease row with a TTL in SQLite (needs renewals and an expiry policy); a single "leader" node holding the lock (a single point of failure, and an offline leader blocks everyone).
 
 ### D2: Every connected node, in name order, before refresh

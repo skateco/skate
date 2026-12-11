@@ -52,13 +52,13 @@ impl<D: DrainDeps + RefreshDeps> Drain<D> {
         let mgr = self.deps.get();
         let (conns, _) = mgr.cluster_connect(cluster).await;
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
-        let _lease =
+        let lease =
             crate::write_lease::WriteLease::unless_dry_run(&conns, "skate drain", args.dry_run)
                 .await?;
         let state =
             Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &drain_scope()).await?;
 
-        let scheduler = DefaultScheduler::new();
+        let scheduler = DefaultScheduler::new().watching(lease.as_ref().map(|l| l.watch()));
         let plan = plan_drain(&scheduler, &conns, &state, &args.node).await?;
         println!("{}", plan_text(&plan, args.force));
         if args.dry_run {

@@ -111,6 +111,9 @@ pub struct DefaultScheduler {
     /// Moves up-to-date Deployment replicas to spread them evenly over the nodes
     /// (`cluster reschedule --rebalance`); see `rebalance_replicas`.
     rebalance: bool,
+    /// The command's write lease, checked before each stage and move: once it's lost,
+    /// nothing more is run (openspec change `cluster-write-lease`).
+    lease: crate::write_lease::LeaseWatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,7 +300,14 @@ impl DefaultScheduler {
             admin,
             transfer: Arc::new(NodeTransfer),
             rebalance: false,
+            lease: Default::default(),
         }
+    }
+
+    /// Stops running the plan if `lease` (the command's write lease) is lost.
+    pub fn watching(mut self, lease: Option<crate::write_lease::LeaseWatch>) -> Self {
+        self.lease = lease.unwrap_or_default();
+        self
     }
 
     /// Spreads each Deployment's replicas evenly over the nodes as it plans them.
@@ -2849,6 +2859,12 @@ impl DefaultScheduler {
         }
 
         for (_, mut pending) in stages {
+            if let Err(lost) = self.lease.check() {
+                for p in pending {
+                    outcomes.insert(p.seq, Self::report_unrun(p.op.error(lost.clone())));
+                }
+                continue;
+            }
             let mut running = FuturesUnordered::new();
             let mut on_node: HashMap<String, usize> = HashMap::new();
             let mut busy: Vec<ObjectStep> = vec![];
@@ -3150,6 +3166,10 @@ impl DefaultScheduler {
         let cluster_name = state.cluster_name.clone();
         let admin = self.admin.cluster(&cluster_name);
         for op in moves {
+            if let Err(lost) = self.lease.check() {
+                rest.extend(Self::report_unrun(op.error(lost)));
+                continue;
+            }
             rest.push(run_move(self.transfer.as_ref(), conns, admin, state, op).await);
         }
         results.placements = rest;
@@ -4584,6 +4604,29 @@ volumes:
             ),
             None
         );
+    }
+
+    /// Once the write lease is lost nothing more is sent: each operation is reported
+    /// failed with the reason.
+    #[tokio::test]
+    async fn nothing_runs_after_the_lease_is_lost() {
+        let (conns, mut state, clients, _) = overlapping_nodes(None);
+        let result = dry_run_scheduler()
+            .watching(Some(crate::write_lease::LeaseWatch::lost_on("node-2")))
+            .schedule(&conns, &mut state, fixed_up(SERVICE), false)
+            .await
+            .unwrap();
+        assert_eq!(result.placements.len(), 3);
+        for p in &result.placements {
+            let err = p.error.as_deref().unwrap_or_default();
+            assert!(
+                err.contains("lost the cluster write lease on node-2"),
+                "{err}"
+            );
+        }
+        for c in &clients {
+            assert!(c.calls().is_empty(), "{}: {:?}", c.name, c.calls());
+        }
     }
 
     #[tokio::test]

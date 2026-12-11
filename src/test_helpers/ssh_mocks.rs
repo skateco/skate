@@ -76,6 +76,8 @@ mod mock_transport {
         scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
         /// Each channel waits this long before delivering an event.
         event_delay: Option<std::time::Duration>,
+        /// Channels stay open once their events run out, as a held lease's does.
+        stay_open: bool,
     }
 
     impl MockTransport {
@@ -99,6 +101,12 @@ mod mock_transport {
             self
         }
 
+        /// Channels stay open, delivering nothing more, once their events run out.
+        pub fn staying_open(mut self) -> Self {
+            self.stay_open = true;
+            self
+        }
+
         pub fn push_events(&self, events: Vec<ChannelEvent>) {
             self.scripts.lock().unwrap().push_back(events);
         }
@@ -113,6 +121,7 @@ mod mock_transport {
         calls: Arc<Mutex<Vec<MockCall>>>,
         events: VecDeque<ChannelEvent>,
         delay: Option<std::time::Duration>,
+        stay_open: bool,
     }
 
     #[async_trait]
@@ -134,7 +143,12 @@ mod mock_transport {
             if let Some(d) = self.delay {
                 tokio::time::sleep(d).await;
             }
-            self.events.pop_front()
+            match self.events.pop_front() {
+                None if self.stay_open && !self.calls.lock().unwrap()[self.index].stdin_closed => {
+                    std::future::pending().await
+                }
+                event => event,
+            }
         }
     }
 
@@ -157,6 +171,7 @@ mod mock_transport {
                 calls: self.calls.clone(),
                 events: events.into(),
                 delay: self.event_delay,
+                stay_open: self.stay_open,
             }))
         }
     }

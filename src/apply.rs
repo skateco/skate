@@ -104,7 +104,7 @@ impl<D: ApplyDeps> Apply<D> {
 
         let kinds: Vec<ResourceType> = objects.iter().map(Into::into).collect();
         // held until the plan has run, so nobody else plans from this state meanwhile
-        let _lease =
+        let lease =
             crate::write_lease::WriteLease::unless_dry_run(&conns, "skate apply", dry_run).await?;
         let mut state = Refresh::<D>::refreshed_state(
             &cluster.name,
@@ -114,7 +114,7 @@ impl<D: ApplyDeps> Apply<D> {
         )
         .await?;
 
-        let scheduler = DefaultScheduler::new();
+        let scheduler = DefaultScheduler::new().watching(lease.as_ref().map(|l| l.watch()));
         schedule_resources(&scheduler, &conns, &mut state, objects, dry_run).await
     }
 }
