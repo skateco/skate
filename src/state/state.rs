@@ -626,7 +626,14 @@ impl ClusterState {
                 let key = format!("{}-{}", object.resource_type, object.name);
 
                 if let Some(existing) = map.get_mut(&key) {
-                    if object.generation == existing.object.generation {
+                    if object.generation == existing.object.generation
+                        && diverged(object, existing.object)
+                    {
+                        // same generation, different content: two clients planned the
+                        // same next generation at once (openspec detect-diverged-copies)
+                        Self::add_diverged(existing, object, node);
+                        continue;
+                    } else if object.generation == existing.object.generation {
                         // not a conflict
                         // push onto nodes if not alerady there
                         if !existing.nodes.contains(&&node) {
@@ -705,6 +712,59 @@ impl ClusterState {
 
         map.into_iter().map(|(_, item)| item).collect()
     }
+
+    /// Adds `object` on `node`, which has `existing`'s generation but other content, to
+    /// `existing` as a diverged copy, and warns. The most recently written copy is kept
+    /// as the latest, so listings show what the last apply wrote.
+    fn add_diverged<'o, 'n>(
+        existing: &mut CatalogueItem<'o, 'o, 'n, 'n>,
+        object: &'o ObjectListItem,
+        node: &'n NodeState,
+    ) {
+        eprintln!(
+            "WARNING: {}: {} on {} and {} differ at generation {}; it was probably applied from two places at once. Apply it again to make the nodes agree",
+            object.name,
+            object.resource_type,
+            node.node_name,
+            existing
+                .nodes
+                .iter()
+                .map(|i| i.node_name.to_string())
+                .join(", "),
+            object.generation,
+        );
+
+        let same_copy = |c: &ConflictingResource| {
+            c.reason == ConflictReason::Diverged
+                && c.object.generation == object.generation
+                && c.object.manifest_hash == object.manifest_hash
+        };
+
+        if object.updated_at > existing.object.updated_at {
+            let previous = ConflictingResource {
+                object: existing.object,
+                nodes: std::mem::take(&mut existing.nodes),
+                reason: ConflictReason::Diverged,
+            };
+            existing.object = object;
+            existing.nodes = vec![node];
+            if let Some(i) = existing.conflict.iter().position(same_copy) {
+                let earlier = existing.conflict.remove(i);
+                existing.nodes.extend(earlier.nodes);
+            }
+            existing.conflict.push(previous);
+        } else if let Some(c) = existing.conflict.iter_mut().find(|c| same_copy(c)) {
+            if !c.nodes.contains(&node) {
+                c.nodes.push(node);
+            }
+        } else {
+            existing.conflict.push(ConflictingResource {
+                object,
+                nodes: vec![node],
+                reason: ConflictReason::Diverged,
+            });
+        }
+    }
 }
 
 fn extract_mut_catalog<'a>(
@@ -746,9 +806,18 @@ pub struct MutCatalogueItem<'a> {
     pub node: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictReason {
     LesserVersion,
-    // HashMismatch, TODO
+    /// The same generation as the latest copy, with different content: two clients
+    /// applied the object at once and each wrote it to some of the nodes.
+    Diverged,
+}
+
+/// Whether `a` and `b` are different content under one generation. Copies without a hash
+/// (written before records were hashed) can't be told apart, so they never diverge.
+fn diverged(a: &ObjectListItem, b: &ObjectListItem) -> bool {
+    !a.manifest_hash.is_empty() && !b.manifest_hash.is_empty() && a.manifest_hash != b.manifest_hash
 }
 
 pub struct ConflictingResource<'a, 'b> {
@@ -770,7 +839,10 @@ impl Display for ConflictingResource<'_, '_> {
             match self.reason {
                 ConflictReason::LesserVersion =>
                     format!("lower generation ({}) than latest", self.object.generation),
-                // ConflictReason::HashMismatch => "Hash Mismatch",
+                ConflictReason::Diverged => format!(
+                    "different content at the latest generation ({})",
+                    self.object.generation
+                ),
             }
         )
     }
@@ -787,7 +859,8 @@ mod tests {
     use crate::object_list_item::ObjectListItem;
     use crate::skatelet::SystemInfo;
     use crate::skatelet::database::resource::ResourceType;
-    use crate::state::state::{ClusterState, NodeState, NodeStatus};
+    use crate::state::state::{ClusterState, ConflictReason, NodeState, NodeStatus};
+    use itertools::Itertools;
 
     #[test]
     fn should_detect_conflicts() {
@@ -919,5 +992,111 @@ mod tests {
             "node1".to_string()
         );
         assert_eq!(greater_version[0].conflict[0].object.generation, 1);
+    }
+
+    fn node_with(name: &str, resources: Vec<ObjectListItem>) -> NodeState {
+        NodeState {
+            node_name: name.to_string(),
+            status: NodeStatus::Healthy,
+            message: None,
+            host_info: Some(HostInfo {
+                node_name: name.to_string(),
+                system_info: Some(SystemInfo {
+                    resources,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn configmap(generation: i64, hash: &str, minutes_ago: i64) -> ObjectListItem {
+        ObjectListItem {
+            name: "app.ns".into(),
+            resource_type: ResourceType::ConfigMap,
+            generation,
+            manifest_hash: hash.to_string(),
+            updated_at: chrono::Local::now() - chrono::Duration::minutes(minutes_ago),
+            ..Default::default()
+        }
+    }
+
+    fn cluster(nodes: Vec<NodeState>) -> ClusterState {
+        ClusterState {
+            cluster_name: "test".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes,
+        }
+    }
+
+    fn node_names(nodes: &[&NodeState]) -> Vec<String> {
+        nodes.iter().map(|n| n.node_name.clone()).sorted().collect()
+    }
+
+    /// Two clients wrote generation 4 with different content to different nodes: the
+    /// catalogue reports it rather than treating the copies as the same.
+    #[test]
+    fn same_generation_with_other_content_is_a_conflict() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "aaa", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 1)]),
+            node_with("node3", vec![configmap(4, "aaa", 5)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items.len(), 1);
+        // the most recent write is the latest
+        assert_eq!(items[0].object.manifest_hash, "bbb");
+        assert_eq!(node_names(&items[0].nodes), vec!["node2"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        let c = &items[0].conflict[0];
+        assert_eq!(c.reason, ConflictReason::Diverged);
+        assert_eq!(c.object.manifest_hash, "aaa");
+        assert_eq!(node_names(&c.nodes), vec!["node1", "node3"]);
+    }
+
+    /// The latest copy is the most recent write whichever node is read first.
+    #[test]
+    fn diverged_latest_does_not_depend_on_node_order() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "new", 1)]),
+            node_with("node2", vec![configmap(4, "old", 5)]),
+            node_with("node3", vec![configmap(4, "new", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items[0].object.manifest_hash, "new");
+        assert_eq!(node_names(&items[0].nodes), vec!["node1", "node3"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        assert_eq!(node_names(&items[0].conflict[0].nodes), vec!["node2"]);
+    }
+
+    /// A newer generation still wins over diverged copies of an older one.
+    #[test]
+    fn newer_generation_wins_over_diverged_copies() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "aaa", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 4)]),
+            node_with("node3", vec![configmap(5, "ccc", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items[0].object.generation, 5);
+        assert!(
+            items[0]
+                .conflict
+                .iter()
+                .all(|c| c.reason == ConflictReason::LesserVersion)
+        );
+    }
+
+    /// Copies without a hash can't be compared, so they're taken as the same.
+    #[test]
+    fn copies_without_a_hash_do_not_diverge() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert!(items[0].conflict.is_empty());
+        assert_eq!(items[0].nodes.len(), 2);
     }
 }
