@@ -6863,6 +6863,36 @@ volumes:
         }
     }
 
+    /// A copy without a hash read first doesn't stop diverged copies converging at their
+    /// generation.
+    #[test]
+    fn diverged_configmap_converges_past_a_copy_without_a_hash() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let other = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        let mut unhashed = node_with_configmap_at("node-0", &cm, 3);
+        unhashed
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources[0]
+            .manifest_hash = String::new();
+        for (applied, unchanged) in [(&cm, "node-1"), (&other, "node-2")] {
+            let (generation, ops) = planned_configmap(
+                vec![
+                    unhashed.clone(),
+                    node_with_configmap_at("node-1", &cm, 3),
+                    node_with_configmap_at("node-2", &other, 3),
+                ],
+                applied,
+            );
+            assert_eq!(generation, 3);
+            assert_eq!(ops[unchanged], OpType::Unchanged, "{ops:?}");
+        }
+    }
+
     /// New content over diverged copies goes past their generation on every node.
     #[test]
     fn new_content_over_diverged_configmap_gets_the_next_generation() {
