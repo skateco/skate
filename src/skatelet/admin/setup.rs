@@ -337,9 +337,12 @@ fn containers(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
 
     let registries = c.unqualified_search_registries.clone();
     let short_name_mode = c.short_name_mode.clone();
+    // Podman reads /usr/share/containers/registries.conf only when the /etc file is
+    // missing (Fedora 45 ships no /etc file), so start a new /etc file from it.
+    let vendor = std::fs::read_to_string(h.path("/usr/share/containers/registries.conf")).ok();
     h.ensure_edit("registries", "/etc/containers/registries.conf", |current| {
         Some(edit_registries(
-            current.unwrap_or_default(),
+            current.or(vendor.as_deref()).unwrap_or_default(),
             &registries,
             short_name_mode.as_deref(),
         ))
@@ -348,7 +351,7 @@ fn containers(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
 }
 
 /// Adds `unqualified-search-registries` if no such setting exists, and replaces an
-/// existing (possibly commented) `short-name-mode` setting.
+/// existing (possibly commented) `short-name-mode` setting or adds one if there is none.
 fn edit_registries(current: &str, registries: &[String], short_name_mode: Option<&str>) -> String {
     let mut out = current.to_string();
     if !registries.is_empty()
@@ -365,10 +368,14 @@ fn edit_registries(current: &str, registries: &[String], short_name_mode: Option
         out = format!("unqualified-search-registries = [{list}]\n{out}");
     }
     if let Some(mode) = short_name_mode {
+        let line = format!("short-name-mode=\"{mode}\"");
         let re = Regex::new(r"(?m)^#?short-name-mode\s?=.*$").unwrap();
-        out = re
-            .replace_all(&out, format!("short-name-mode=\"{mode}\"").as_str())
-            .into_owned();
+        if re.is_match(&out) {
+            out = re.replace_all(&out, line.as_str()).into_owned();
+        } else {
+            // keys must come before any table, so prepend
+            out = format!("{line}\n{out}");
+        }
     }
     out
 }
@@ -868,6 +875,23 @@ mod tests {
         assert_eq!(
             edit_registries(current, &["docker.io".into()], None),
             current
+        );
+    }
+
+    #[test]
+    fn registries_edit_adds_a_missing_short_name_mode() {
+        let current = "[[registry]]\nlocation = \"x\"\n";
+        let out = edit_registries(current, &[], Some("permissive"));
+        assert_eq!(
+            out,
+            "short-name-mode=\"permissive\"\n[[registry]]\nlocation = \"x\"\n"
+        );
+        assert_eq!(edit_registries(&out, &[], Some("permissive")), out);
+        // a file setup made before with only the search setting
+        let current = "unqualified-search-registries = [\"docker.io\"]\n";
+        assert_eq!(
+            edit_registries(current, &["docker.io".into()], Some("permissive")),
+            "short-name-mode=\"permissive\"\nunqualified-search-registries = [\"docker.io\"]\n"
         );
     }
 }
