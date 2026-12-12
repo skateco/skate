@@ -607,6 +607,26 @@ impl ClusterState {
         namespace: Option<&str>,
         name: Option<&str>,
     ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
+        self.catalogue_warning(filter_node, filter_types, namespace, name, true)
+    }
+
+    pub fn quiet_catalogue(
+        &self,
+        filter_types: &[ResourceType],
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
+        self.catalogue_warning(None, filter_types, namespace, name, false)
+    }
+
+    fn catalogue_warning(
+        &self,
+        filter_node: Option<&str>,
+        filter_types: &[ResourceType],
+        namespace: Option<&str>,
+        name: Option<&str>,
+        warn: bool,
+    ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
         let mut copies: HashMap<String, Vec<(&ObjectListItem, &NodeState)>> = HashMap::new();
 
         for node in &self.nodes {
@@ -628,12 +648,13 @@ impl ClusterState {
 
         copies
             .into_values()
-            .filter_map(Self::catalogue_item)
+            .filter_map(|c| Self::catalogue_item(c, warn))
             .collect()
     }
 
     fn catalogue_item<'o, 'n>(
         copies: Vec<(&'o ObjectListItem, &'n NodeState)>,
+        warn: bool,
     ) -> Option<CatalogueItem<'o, 'o, 'n, 'n>> {
         let top = copies.iter().map(|(o, _)| o.generation).max()?;
         let name = copies[0].0.name.to_string();
@@ -677,7 +698,7 @@ impl ClusterState {
             push_unique(&mut nodes, node);
         }
 
-        if !groups.is_empty() {
+        if warn && !groups.is_empty() {
             let sides = std::iter::once(&nodes)
                 .chain(groups.iter().map(|(_, n)| n))
                 .map(|n| n.iter().map(|n| n.node_name.to_string()).join(", "))
@@ -711,7 +732,7 @@ impl ClusterState {
                 }),
             }
         }
-        for c in &lesser {
+        for c in lesser.iter().filter(|_| warn) {
             eprintln!(
                 "WARNING: {}: resource on {} has generation {} when latest is {}",
                 name,
