@@ -103,7 +103,6 @@ impl<D: ApplyDeps> Apply<D> {
         let conns = conns.ok_or("no clients".to_string())?;
 
         let kinds: Vec<ResourceType> = objects.iter().map(Into::into).collect();
-        // held until the plan has run, so nobody else plans from this state meanwhile
         let lease =
             crate::write_lease::WriteLease::unless_dry_run(&conns, "skate apply", dry_run).await?;
         let mut state = Refresh::<D>::refreshed_state(
@@ -269,8 +268,6 @@ mod tests {
         .await
     }
 
-    /// The lease is taken before the state is read and held while it applies; a dry run
-    /// takes none.
     #[tokio::test]
     async fn apply_takes_the_write_lease_before_reading_the_cluster() {
         use crate::test_helpers::cli_cluster::{Nodes, config_args};

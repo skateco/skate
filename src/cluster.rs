@@ -284,7 +284,6 @@ mod tests {
             .await
             .unwrap();
         let calls = client.calls();
-        // a dry run takes no write lease
         assert_eq!(calls[0].0, "get_node_system_info", "{calls:?}");
         assert!(calls[0].1.starts_with("Include"), "{calls:?}");
     }

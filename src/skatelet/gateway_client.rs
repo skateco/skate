@@ -78,7 +78,6 @@ where
     let upstream = std::thread::spawn(move || {
         let copied = io::copy(&mut client_in, &mut gateway_in);
         let _ = gateway_in.flush();
-        // dropping gateway_in closes the gateway's input (see `GatewayInput`)
         copied
     });
 
@@ -111,10 +110,6 @@ fn copy_flushing<R: Read + ?Sized, W: Write + ?Sized>(from: &mut R, to: &mut W) 
 
 pub(crate) const GATEWAY_SOCKET: &str = "/run/skate/gateway.sock";
 
-/// The gateway socket's write side. The relay also holds a clone of the socket for
-/// reading, so dropping this alone wouldn't close the gateway's input; it shuts down
-/// writing instead, so the gateway sees the client's end of input at once (a `lease`
-/// holds until then).
 struct GatewayInput(UnixStream);
 
 impl Write for GatewayInput {
@@ -497,8 +492,6 @@ mod socket_tests {
         );
     }
 
-    /// The relay reads the gateway through a clone of the socket, so the gateway only sees
-    /// the client's end of input because dropping its input shuts down writing.
     #[test]
     fn dropping_the_gateway_input_ends_the_gateway_s_input() {
         let (relay_side, mut gateway_side) = UnixStream::pair().unwrap();

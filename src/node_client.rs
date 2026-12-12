@@ -63,15 +63,11 @@ pub trait NodeClient: Send + Sync {
         spec_json: &[u8],
     ) -> Result<(), Box<dyn Error>>;
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>>;
-    /// Deploy path: applies a manifest of one resource, refused by the node if its copy
-    /// isn't `expect` (openspec change `cluster-write-lease`, design D5).
     async fn apply_resource_expecting(
         &self,
         manifest: &str,
         expect: crate::skatelet::protocol::Expected,
     ) -> Result<(String, String), Box<dyn Error>>;
-    /// Deploy path: takes the node's write lease, held until the returned
-    /// [`LeaseOutcome::Held`] is dropped (openspec change `cluster-write-lease`).
     async fn take_write_lease(&self, command: &str) -> Result<LeaseOutcome, Box<dyn Error>>;
     /// Admin path: `skatelet apply -` as root, for the admin-only `skate` namespace.
     async fn apply_resource_admin(

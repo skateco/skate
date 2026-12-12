@@ -1794,9 +1794,6 @@ async fn a_version_2_client_is_told_both_versions() {
     s.assert_rejected("protocol version mismatch: client 2, gateway 3");
 }
 
-// ---- cluster-write-lease ----
-
-/// A ConfigMap as the scheduler sends it: hashed, at `generation`. Returns it with its hash.
 fn configmap_doc(value: &str, generation: i64) -> (String, String) {
     let mut cm = match fixed_up(&format!(
         "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: conf\n  namespace: web\ndata: {{A: {}}}\n",
@@ -1861,7 +1858,6 @@ async fn apply_expecting_the_current_copy_updates_it() {
     s.assert_ok();
 }
 
-/// Another client wrote generation 2 after this one planned against generation 1.
 #[tokio::test]
 async fn apply_expecting_a_copy_that_changed_is_refused() {
     let h = Harness::new().await;
@@ -1892,7 +1888,6 @@ async fn apply_expecting_a_copy_that_changed_is_refused() {
         "{}",
         error
     );
-    // theirs is still there
     let stored = get_resource(&h.deps.db, &ResourceType::ConfigMap, "conf", "web")
         .await
         .unwrap()
@@ -1948,14 +1943,12 @@ async fn lease_is_granted_held_until_input_ends_and_released() {
         }
     );
     assert_eq!(s.audit().operation, "lease");
-    // released: the lock is free and the holder cleared
     let path = h.config.var_path.join(lease::LEASE_FILE);
     let file = std::fs::File::open(&path).unwrap();
     fs2::FileExt::try_lock_exclusive(&file).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
 }
 
-/// While another session holds the lease, a second one is told who holds it.
 #[tokio::test]
 async fn busy_lease_names_its_holder() {
     let h = Harness::new().await;
@@ -1989,7 +1982,6 @@ async fn busy_lease_names_its_holder() {
         s.status_error()
     );
 
-    // once released, the lease is granted
     fs2::FileExt::unlock(&held).unwrap();
     h.run(&Request::Lease {
         command: "skate delete".into(),
@@ -2007,7 +1999,6 @@ async fn lease_ends_its_session() {
             command: "skate apply".into(),
         },
     );
-    // a request after the lease is a heartbeat, not a request
     protocol::write_frame(&mut bytes, &Request::Cordon {}).unwrap();
     let s = h.run_raw(&bytes).await;
     s.assert_ok();

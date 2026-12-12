@@ -49,8 +49,6 @@ pub enum Request {
     Apply {
         manifest: String,
         prune: bool,
-        /// The node's copy the client planned against: the gateway refuses the write if
-        /// it has changed since (openspec change `cluster-write-lease`, design D5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<Expected>,
     },
@@ -124,23 +122,15 @@ pub enum Request {
     /// Reads a `TransferProbe`'s data, in [`write_chunk`] chunks ending with an empty one,
     /// and discards it.
     ProbeSink {},
-    /// Takes the cluster write lease on this node and holds it until the session's input
-    /// ends or is idle for the read timeout; the client sends a byte every
-    /// [`LEASE_HEARTBEAT`]. Answered with a [`LEASE_EVENT`] (openspec change
-    /// `cluster-write-lease`, design D1).
     Lease {
-        /// What the client is running, shown to anyone who finds the lease held.
         command: String,
     },
 }
 
-/// The copy of an object a client expects a node to hold when it applies it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Expected {
-    /// No copy.
     Absent {},
-    /// A copy at `generation` hashed as `hash`.
     Copy { generation: i64, hash: String },
 }
 
@@ -153,20 +143,14 @@ impl std::fmt::Display for Expected {
     }
 }
 
-/// Key of the `Event` frame answering a `Lease`, as [`LeaseAnswer`].
 pub const LEASE_EVENT: &str = "lease";
-/// How often a client holding a lease sends a heartbeat byte. Well inside the gateway's
-/// read timeout, so a live client never loses its lease.
 pub const LEASE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Who holds a node's write lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseHolder {
-    /// The holder's deploy key id.
     pub deployer: String,
     pub command: String,
-    /// When it was taken, RFC 3339.
     pub since: String,
 }
 
@@ -180,7 +164,6 @@ impl std::fmt::Display for LeaseHolder {
     }
 }
 
-/// A gateway's answer to a `Lease`: granted, or the current holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseAnswer {

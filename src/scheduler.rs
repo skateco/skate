@@ -111,8 +111,6 @@ pub struct DefaultScheduler {
     /// Moves up-to-date Deployment replicas to spread them evenly over the nodes
     /// (`cluster reschedule --rebalance`); see `rebalance_replicas`.
     rebalance: bool,
-    /// The command's write lease, checked before each stage and move: once it's lost,
-    /// nothing more is run (openspec change `cluster-write-lease`).
     lease: crate::write_lease::LeaseWatch,
 }
 
@@ -304,7 +302,6 @@ impl DefaultScheduler {
         }
     }
 
-    /// Stops running the plan if `lease` (the command's write lease) is lost.
     pub fn watching(mut self, lease: Option<crate::write_lease::LeaseWatch>) -> Self {
         self.lease = lease.unwrap_or_default();
         self
@@ -2673,8 +2670,6 @@ pub(crate) struct PlannedOp {
     /// PVC records a pod create makes its node the home of, written to every node once
     /// the create succeeds (`record_home_node`).
     pub home_records: Vec<SupportedResources>,
-    /// The node's copy this apply was planned against, which the node checks before
-    /// writing (openspec change `cluster-write-lease`, design D5). See `expected_copy`.
     pub expect: Option<crate::skatelet::protocol::Expected>,
 }
 
@@ -2738,9 +2733,7 @@ impl DefaultScheduler {
         objects: Vec<SupportedResources>,
     ) -> (Vec<PlannedOp>, Vec<ScheduledOperation>) {
         let siblings = Self::claim_siblings(&objects);
-        // the refresh fetched these kinds, so their absence from a node is real
         let fetched: Vec<ResourceType> = objects.iter().map(Into::into).collect();
-        // (kind, namespace, name, node) already written by an earlier op of this plan
         let mut touched: HashSet<(String, String, String, String)> = HashSet::new();
         let mut planned = vec![];
         let mut failed = vec![];
@@ -2786,10 +2779,6 @@ impl DefaultScheduler {
         (planned, failed)
     }
 
-    /// What `op` expects its node to hold, from `before` (the state before its object was
-    /// planned): set only on a create or update, of a kind the refresh fetched, that is
-    /// the plan's first operation on that object and node. A later one (a pod's create
-    /// after its delete) depends on what the earlier one did, so it carries none.
     fn expected_copy(
         before: &ClusterState,
         op: &ScheduledOperation,
@@ -4471,7 +4460,6 @@ volumes:
         assert!(result.placements.iter().all(|p| p.error.is_none()));
         assert_eq!(overlap.max_in_flight(), 3);
         for c in &clients {
-            // planned against no copy, so the node is told to expect none
             assert_eq!(
                 c.calls().into_iter().map(|(op, _)| op).collect::<Vec<_>>(),
                 vec!["expect", "apply_resource"],
@@ -4482,7 +4470,6 @@ volumes:
         }
     }
 
-    /// A ConfigMap update tells each node the copy it was planned against.
     #[tokio::test]
     async fn an_update_expects_the_copy_it_was_planned_against() {
         let (conns, mut state, clients, _) = overlapping_nodes(None);
@@ -4531,8 +4518,6 @@ volumes:
         (resource.to_string(), name.namespace, name.name)
     }
 
-    /// A pod deleted and created again on one node: the create depends on the delete, so
-    /// only the first operation on that object and node carries an expectation.
     #[test]
     fn only_the_first_write_to_an_object_on_a_node_expects_a_copy() {
         use crate::skatelet::protocol::Expected;
@@ -4556,7 +4541,6 @@ volumes:
             &mut touched,
         );
         assert_eq!(again, None);
-        // another node is a separate copy
         let other = DefaultScheduler::expected_copy(
             &state,
             &op_on(OpType::Create, &cm, "node-2"),
@@ -4567,7 +4551,6 @@ volumes:
         assert_eq!(other, Some(Expected::Absent {}));
     }
 
-    /// A delete carries no expectation, and neither does the create after it.
     #[test]
     fn a_create_after_a_delete_expects_nothing() {
         let state = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
@@ -4588,8 +4571,6 @@ volumes:
         }
     }
 
-    /// A kind the refresh didn't fetch (a Deployment's pods) looks absent whether or not
-    /// it is, so it carries no expectation.
     #[test]
     fn a_kind_that_was_not_fetched_expects_nothing() {
         let state = cluster_of(vec![test_helpers::objects::node_state("node-1")]);
@@ -4606,8 +4587,6 @@ volumes:
         );
     }
 
-    /// Once the write lease is lost nothing more is sent: each operation is reported
-    /// failed with the reason.
     #[tokio::test]
     async fn nothing_runs_after_the_lease_is_lost() {
         let (conns, mut state, clients, _) = overlapping_nodes(None);

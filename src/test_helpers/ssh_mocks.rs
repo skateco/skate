@@ -76,7 +76,6 @@ mod mock_transport {
         scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
         /// Each channel waits this long before delivering an event.
         event_delay: Option<std::time::Duration>,
-        /// Channels stay open once their events run out, as a held lease's does.
         stay_open: bool,
     }
 
@@ -101,7 +100,6 @@ mod mock_transport {
             self
         }
 
-        /// Channels stay open, delivering nothing more, once their events run out.
         pub fn staying_open(mut self) -> Self {
             self.stay_open = true;
             self
@@ -188,10 +186,7 @@ mod mock_transport {
         reject_apply: Option<String>,
         /// `remove_resource_by_manifest` fails for manifests containing this text.
         reject_remove: Option<String>,
-        /// Answers to `take_write_lease`, in order: a holder means busy. Granted once
-        /// they run out.
         lease_answers: Arc<Mutex<std::collections::VecDeque<Option<protocol::LeaseHolder>>>>,
-        /// `take_write_lease` fails with this error.
         lease_error: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
@@ -403,7 +398,6 @@ mod mock_transport {
             self
         }
 
-        /// `take_write_lease` answers busy, held by `holder`, `times` times, then grants.
         pub fn with_lease_busy(self, holder: protocol::LeaseHolder, times: usize) -> Self {
             self.lease_answers
                 .lock()
@@ -412,7 +406,6 @@ mod mock_transport {
             self
         }
 
-        /// `take_write_lease` fails with `error`, as a node with an older gateway would.
         pub fn with_lease_error(mut self, error: &str) -> Self {
             self.lease_error = Some(error.to_string());
             self

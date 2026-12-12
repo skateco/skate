@@ -506,7 +506,6 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
         .schedule(&conns, &mut state, resources, false)
         .await?
         .check()?;
-    // `create node` takes the lease again straight after, to propagate to the new node
     lease.release().await;
     Ok(())
 }
@@ -668,7 +667,6 @@ mod propagation_tests {
             .unwrap();
 
         let calls = client.calls();
-        // the write lease comes before the state is read
         assert_eq!(calls[0].0, "take_write_lease", "{calls:?}");
         assert_eq!(calls[1].0, "get_node_system_info", "{calls:?}");
         assert!(calls[1].1.starts_with("Include"), "{calls:?}");

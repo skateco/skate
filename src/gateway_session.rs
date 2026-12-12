@@ -347,9 +347,6 @@ impl<'a> GatewaySession<'a> {
         Err(GatewayError::Transport(message))
     }
 
-    /// Asks for the node's write lease (openspec change `cluster-write-lease`, design D1).
-    /// Granted, the session is kept open with a heartbeat until the [`HeldLease`] is
-    /// dropped; busy, the holder the gateway reported.
     pub async fn take_lease(&self, command: &str) -> Result<LeaseOutcome, GatewayError> {
         if !valid_deployer_id(&self.deployer_id) {
             return Err(GatewayError::Transport(format!(
@@ -393,7 +390,6 @@ impl<'a> GatewaySession<'a> {
                                 success: false,
                                 error,
                             } => {
-                                // the gateway is done: close our side so the session ends
                                 close_and_drain(&mut ch).await;
                                 return match answer {
                                     Some(a) => Ok(LeaseOutcome::Busy(a.holder)),
@@ -433,29 +429,19 @@ impl<'a> GatewaySession<'a> {
     }
 }
 
-/// The answer to [`GatewaySession::take_lease`].
 pub enum LeaseOutcome {
     Held(HeldLease),
-    /// Someone else holds it; who, if the gateway could tell.
     Busy(Option<protocol::LeaseHolder>),
 }
 
-/// A node's write lease, held by an open gateway session that sends a heartbeat every
-/// [`protocol::LEASE_HEARTBEAT`]. [`HeldLease::release`] ends the session and waits for
-/// it to close, so the lease is free when it returns; dropping it ends the session
-/// without waiting.
 pub struct HeldLease {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// Set once the session ends while held: the node no longer holds the lease for us.
     lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// How long releasing a lease waits for the gateway to close its session.
 const LEASE_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Ends `ch`'s input and waits (up to [`LEASE_CLOSE_WAIT`]) for the remote side to close,
-/// so the session's process, and any lock it holds, is gone and the channel is freed.
 async fn close_and_drain(ch: &mut Box<dyn ExecChannel>) {
     let _ = ch.close_stdin().await;
     let _ = tokio::time::timeout(LEASE_CLOSE_WAIT, async {
@@ -479,8 +465,6 @@ impl HeldLease {
                             break;
                         }
                     }
-                    // the gateway writes nothing while the lease is held: any end of the
-                    // session (its process gone, the connection dropped) loses it
                     event = ch.next_event() => match event {
                         None | Some(ChannelEvent::Exit(_)) => {
                             lose();
@@ -488,7 +472,6 @@ impl HeldLease {
                         }
                         Some(_) => {}
                     },
-                    // sent or dropped: either way the holder is done
                     _ = &mut stopped => {
                         close_and_drain(&mut ch).await;
                         break;
@@ -503,7 +486,6 @@ impl HeldLease {
         }
     }
 
-    /// A lease that holds nothing, for clients with no gateway to lock (tests).
     pub fn none() -> Self {
         HeldLease {
             stop: None,
@@ -512,12 +494,10 @@ impl HeldLease {
         }
     }
 
-    /// A flag that is set if the lease is lost while held.
     pub fn lost_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.lost.clone()
     }
 
-    /// Ends the session and waits until the gateway has closed it.
     pub async fn release(mut self) {
         drop(self.stop.take());
         if let Some(task) = self.task.take() {
@@ -788,7 +768,6 @@ mod tests {
         }
     }
 
-    /// Granted, the session stays open, heartbeats while held and ends when dropped.
     #[tokio::test(start_paused = true)]
     async fn a_granted_lease_heartbeats_and_ends_when_dropped() {
         let t =
@@ -833,8 +812,6 @@ mod tests {
         assert!(t.calls()[0].stdin_closed);
     }
 
-    /// The node's session ends while the lease is held (the gateway restarted, the
-    /// connection dropped): the lease is flagged lost.
     #[tokio::test]
     async fn a_lease_whose_session_ends_is_lost() {
         let t = MockTransport::with_events(vec![
@@ -880,11 +857,9 @@ mod tests {
             LeaseOutcome::Busy(h) => assert_eq!(h, Some(holder)),
             LeaseOutcome::Held(_) => panic!("granted"),
         }
-        // the session is closed rather than left open on the node
         assert!(t.calls()[0].stdin_closed);
     }
 
-    /// An older gateway refuses the hello: that's an error, not a busy lease.
     #[tokio::test]
     async fn a_refused_lease_is_an_error() {
         let t = MockTransport::with_responses(&[Response::Status {

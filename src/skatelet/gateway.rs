@@ -160,7 +160,6 @@ enum LogSource {
 }
 
 enum Action {
-    /// The resources, and the copy the client expects the node to hold (one resource).
     Apply(Vec<SupportedResources>, Option<protocol::Expected>),
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed(DeleteArgs),
@@ -742,8 +741,6 @@ async fn dispatch<D: GatewayDeps>(
     }
 }
 
-/// This node's copy of `resource`, as `GetInfo` reports it: from the resources table, or
-/// from podman for a Secret.
 async fn node_copy<D: GatewayDeps>(
     deps: &D,
     resource: &SupportedResources,
