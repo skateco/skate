@@ -176,7 +176,9 @@ pub struct Containers {
     pub network_backend: String,
     /// Ensured in `/etc/containers/registries.conf` if no such setting exists.
     pub unqualified_search_registries: Vec<String>,
-    /// Replaces an existing `short-name-mode` setting in `registries.conf`.
+    /// Replaces an existing `short-name-mode` setting in `registries.conf`, or adds one.
+    /// A missing `/etc/containers/registries.conf` starts from
+    /// `/usr/share/containers/registries.conf`.
     pub short_name_mode: Option<String>,
 }
 

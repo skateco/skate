@@ -487,6 +487,35 @@ async fn setup_fedora_converges_then_second_run_changes_nothing() {
 }
 
 #[tokio::test]
+async fn setup_fedora_without_etc_registries_starts_from_the_vendor_file() {
+    // Fedora 45 ships only /usr/share/containers/registries.conf
+    let root = fresh_root(&Distribution::Fedora);
+    let r = root.path();
+    fs::remove_file(r.join("etc/containers/registries.conf")).unwrap();
+    fs::create_dir_all(r.join("usr/share/containers")).unwrap();
+    fs::write(
+        r.join("usr/share/containers/registries.conf"),
+        "# vendor\n[[registry]]\nlocation = \"x\"\n",
+    )
+    .unwrap();
+    let node = FakeNode::new(r, fresh_state(&Distribution::Fedora));
+    let spec = spec(Distribution::Fedora);
+
+    run(r, &node, &spec, false).await.unwrap();
+    let registries = fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap();
+    assert_eq!(
+        registries,
+        "unqualified-search-registries = [\"docker.io\"]\nshort-name-mode=\"permissive\"\n# vendor\n[[registry]]\nlocation = \"x\"\n"
+    );
+
+    let second = run(r, &node, &spec, false).await.unwrap();
+    assert!(
+        second.iter().all(|s| s.outcome == Outcome::Unchanged),
+        "{second:?}"
+    );
+}
+
+#[tokio::test]
 async fn setup_peers_are_stored_once() {
     let (root, _node) = converge_twice(Distribution::Ubuntu).await;
     let db = sqlx::SqlitePool::connect_with(
