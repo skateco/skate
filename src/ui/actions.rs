@@ -842,6 +842,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_lease_stops_an_action_before_it_changes_anything() {
+        let (ns, name) = ("web".to_string(), "api".to_string());
+        for action in [
+            Action::Delete {
+                kind: ResourceType::Service,
+                namespace: ns.clone(),
+                name: name.clone(),
+            },
+            Action::Delete {
+                kind: ResourceType::PersistentVolumeClaim,
+                namespace: ns.clone(),
+                name: name.clone(),
+            },
+            Action::RunNow {
+                namespace: ns.clone(),
+                name: name.clone(),
+                job: "api-now".to_string(),
+            },
+        ] {
+            let client = MockNodeClient::new("node-1").with_lease_lost();
+            let errors = run_over_ssh(
+                &Recording(client.clone()),
+                &config(),
+                "test",
+                action.clone(),
+            )
+            .await
+            .expect_err("a lost lease must fail the action");
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("lost the cluster write lease")),
+                "{action:?}: {errors:?}"
+            );
+            let writes: Vec<String> = client
+                .calls()
+                .into_iter()
+                .map(|(op, _)| op)
+                .filter(|op| {
+                    !matches!(
+                        op.as_str(),
+                        "take_write_lease" | "get_node_system_info" | "get_node_details"
+                    )
+                })
+                .collect();
+            assert!(writes.is_empty(), "{action:?} wrote {writes:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn each_action_asks_only_for_what_it_uses() {
         let (ns, name) = ("web".to_string(), "api".to_string());
         assert_eq!(

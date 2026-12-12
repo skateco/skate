@@ -188,6 +188,7 @@ mod mock_transport {
         reject_remove: Option<String>,
         lease_answers: Arc<Mutex<std::collections::VecDeque<Option<protocol::LeaseHolder>>>>,
         lease_error: Option<String>,
+        lease_lost: bool,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
         /// `get_node_details` fails with this error, as an older gateway would.
@@ -406,6 +407,11 @@ mod mock_transport {
             self
         }
 
+        pub fn with_lease_lost(mut self) -> Self {
+            self.lease_lost = true;
+            self
+        }
+
         pub fn with_lease_error(mut self, error: &str) -> Self {
             self.lease_error = Some(error.to_string());
             self
@@ -579,6 +585,9 @@ mod mock_transport {
             Ok(
                 match self.lease_answers.lock().unwrap().pop_front().flatten() {
                     Some(holder) => crate::gateway_session::LeaseOutcome::Busy(Some(holder)),
+                    None if self.lease_lost => crate::gateway_session::LeaseOutcome::Held(
+                        crate::gateway_session::HeldLease::lost(),
+                    ),
                     None => crate::gateway_session::LeaseOutcome::Held(
                         crate::gateway_session::HeldLease::none(),
                     ),

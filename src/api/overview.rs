@@ -231,6 +231,17 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
 
 /// Whether a pod is in trouble: failed or degraded, or stopped without being a CronJob's,
 /// whose pods normally end that way.
+fn needs_attention(pod: &PodmanPodInfo) -> bool {
+    match pod.status {
+        PodmanPodStatus::Error | PodmanPodStatus::Dead | PodmanPodStatus::Degraded => true,
+        PodmanPodStatus::Exited | PodmanPodStatus::Stopped => pod
+            .labels
+            .get(&SkateLabels::Cronjob.to_string())
+            .is_none_or(|c| c.is_empty()),
+        PodmanPodStatus::Created | PodmanPodStatus::Running => false,
+    }
+}
+
 fn diverged_copies(state: &ClusterState, filter: &Filter) -> Vec<Attention> {
     state
         .quiet_catalogue(&[], None, None)
@@ -256,17 +267,6 @@ fn diverged_copies(state: &ClusterState, filter: &Filter) -> Vec<Attention> {
             message,
         })
         .collect()
-}
-
-fn needs_attention(pod: &PodmanPodInfo) -> bool {
-    match pod.status {
-        PodmanPodStatus::Error | PodmanPodStatus::Dead | PodmanPodStatus::Degraded => true,
-        PodmanPodStatus::Exited | PodmanPodStatus::Stopped => pod
-            .labels
-            .get(&SkateLabels::Cronjob.to_string())
-            .is_none_or(|c| c.is_empty()),
-        PodmanPodStatus::Created | PodmanPodStatus::Running => false,
-    }
 }
 
 #[cfg(test)]
@@ -621,23 +621,44 @@ mod tests {
     }
 
     #[test]
-    fn unpinned_nodes_need_attention_after_nodes_and_before_pods() {
-        let s = state(vec![with_pods(
-            node_state("n1"),
-            vec![pod("bad", "web", PodmanPodStatus::Error, &[])],
-        )]);
-        let unpinned = vec!["n1".to_string(), "n2".to_string()];
+    fn attention_lists_refresh_nodes_copies_unpinned_then_pods() {
+        let mut sick = with_configmap(node_state("n2"), "web", 4, "bbb");
+        sick.status = NodeStatus::Unhealthy;
+        let s = state(vec![
+            with_pods(
+                with_configmap(node_state("n1"), "web", 4, "aaa"),
+                vec![pod("bad", "web", PodmanPodStatus::Error, &[])],
+            ),
+            sick,
+        ]);
+        let unpinned = vec!["n1".to_string()];
         let refresh = RefreshOutcome {
+            error: Some("timed out"),
+            connect_errors: Some("n3: refused"),
             unpinned: &unpinned,
-            ..Default::default()
         };
-        let o = overview(&s, &all(), refresh);
+        let kinds: Vec<&str> = overview(&s, &all(), refresh)
+            .attention
+            .iter()
+            .map(|a| match a {
+                Attention::RefreshError { .. } => "refresh",
+                Attention::NotConnected { .. } => "not connected",
+                Attention::Node { .. } => "node",
+                Attention::Copies { .. } => "copies",
+                Attention::Unpinned { .. } => "unpinned",
+                Attention::Pod { .. } => "pod",
+            })
+            .collect();
         assert_eq!(
-            o.attention[0],
-            Attention::Unpinned {
-                nodes: vec!["n1".to_string(), "n2".to_string()]
-            }
+            kinds,
+            [
+                "refresh",
+                "not connected",
+                "node",
+                "copies",
+                "unpinned",
+                "pod"
+            ]
         );
-        assert!(matches!(&o.attention[1], Attention::Pod { name, .. } if name == "bad"));
     }
 }
