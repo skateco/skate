@@ -404,9 +404,11 @@ async fn run_over_ssh<D: UiDeps>(
         .map(|e| e.errors.into_iter().map(|e| e.node_name).collect())
         .unwrap_or_default();
     let conns = conns.ok_or_else(|| one("no node connected"))?;
-    let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate ui")
+    let lease = crate::write_lease::WriteLease::acquire(&conns, "skate ui")
         .await
         .map_err(one)?;
+    let watch = lease.watch();
+    let held = || watch.check().map_err(one);
     let conns = &conns;
     let state = |scope: InfoScope| async move {
         Refresh::<D>::refreshed_state(&cluster.name, conns, config, &scope).await
@@ -423,17 +425,26 @@ async fn run_over_ssh<D: UiDeps>(
                 .map_err(one)?;
             let targets =
                 api::restart_targets(&state, &kind, &namespace, Some(&name)).map_err(one)?;
-            api::restart(&conns, &mut state, &kind, &targets, false)
-                .await
-                .map_err(one)?;
+            held()?;
+            api::restart(
+                &conns,
+                &mut state,
+                &kind,
+                &targets,
+                false,
+                Some(watch.clone()),
+            )
+            .await
+            .map_err(one)?;
             Ok(None)
         }
         Action::Drain { node, force } => {
             let state = state(api::drain::drain_scope()).await.map_err(one)?;
-            let scheduler = DefaultScheduler::new();
+            let scheduler = DefaultScheduler::new().watching(Some(watch.clone()));
             let plan = api::drain::plan_drain(&scheduler, conns, &state, &node)
                 .await
                 .map_err(one)?;
+            held()?;
             let outcome = api::drain::drain(&scheduler, conns, plan, force)
                 .await
                 .map_err(one)?;
@@ -450,6 +461,7 @@ async fn run_over_ssh<D: UiDeps>(
             let state = state(InfoScope::of(&[ResourceType::CronJob]))
                 .await
                 .map_err(one)?;
+            held()?;
             let node = api::run_cronjob(&conns, &state, &namespace, &name, &job, false)
                 .await
                 .map_err(one)?;
@@ -465,9 +477,13 @@ async fn run_over_ssh<D: UiDeps>(
                     let state = state(InfoScope::removing(&[ResourceType::PersistentVolumeClaim]))
                         .await
                         .map_err(one)?;
+                    held()?;
                     api::delete_pvc(&conns, &state, &namespace, &name).await
                 }
-                _ => api::delete(&conns, &kind, &namespace, &name).await,
+                _ => {
+                    held()?;
+                    api::delete(&conns, &kind, &namespace, &name).await
+                }
             }
             .map_err(one)?;
             let mut errors: Vec<String> = outcome
@@ -823,6 +839,56 @@ mod tests {
 
     fn scope(kinds: &str, pods: bool, host: bool) -> String {
         format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+    }
+
+    #[tokio::test]
+    async fn a_lost_lease_stops_an_action_before_it_changes_anything() {
+        let (ns, name) = ("web".to_string(), "api".to_string());
+        for action in [
+            Action::Delete {
+                kind: ResourceType::Service,
+                namespace: ns.clone(),
+                name: name.clone(),
+            },
+            Action::Delete {
+                kind: ResourceType::PersistentVolumeClaim,
+                namespace: ns.clone(),
+                name: name.clone(),
+            },
+            Action::RunNow {
+                namespace: ns.clone(),
+                name: name.clone(),
+                job: "api-now".to_string(),
+            },
+        ] {
+            let client = MockNodeClient::new("node-1").with_lease_lost();
+            let errors = run_over_ssh(
+                &Recording(client.clone()),
+                &config(),
+                "test",
+                action.clone(),
+            )
+            .await
+            .expect_err("a lost lease must fail the action");
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("lost the cluster write lease")),
+                "{action:?}: {errors:?}"
+            );
+            let writes: Vec<String> = client
+                .calls()
+                .into_iter()
+                .map(|(op, _)| op)
+                .filter(|op| {
+                    !matches!(
+                        op.as_str(),
+                        "take_write_lease" | "get_node_system_info" | "get_node_details"
+                    )
+                })
+                .collect();
+            assert!(writes.is_empty(), "{action:?} wrote {writes:?}");
+        }
     }
 
     #[tokio::test]

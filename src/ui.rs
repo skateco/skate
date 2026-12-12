@@ -151,6 +151,7 @@ pub(crate) struct Snapshot {
     /// Each node's figures that only the UI shows, from the same refresh as `state`
     /// (openspec change `web-ui-node-detail`, design D1).
     pub node_details: Arc<HashMap<String, NodeDetails>>,
+    pub unpinned: Vec<String>,
 }
 
 /// The current snapshot, and a counter of refreshes that event streams watch (design D3).
@@ -247,6 +248,7 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
         if snap.cluster != cluster {
             return;
         }
+        snap.unpinned = unpinned_nodes(config, cluster);
         match result {
             Ok(api::Refreshed {
                 state: Some(state),
@@ -273,6 +275,21 @@ pub(crate) async fn poll_once<D: RefreshDeps>(
         }
     }
     snapshot.notify();
+}
+
+fn unpinned_nodes(config: &Config, cluster: &str) -> Vec<String> {
+    config
+        .clusters
+        .iter()
+        .find(|c| c.name == cluster)
+        .map(|c| {
+            c.nodes
+                .iter()
+                .filter(|n| n.host_key.is_none())
+                .map(|n| n.name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -767,6 +784,7 @@ fn overview_of(snap: &Snapshot, filter: &Filter) -> Option<api::Overview> {
     let refresh = api::RefreshOutcome {
         error: snap.error.as_deref(),
         connect_errors: snap.connect_errors.as_deref(),
+        unpinned: &snap.unpinned,
     };
     Some(api::overview(state, filter, refresh))
 }
@@ -3173,6 +3191,17 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
             // a failed refresh too, so pages show its error
             poll_once(&Deps::connecting(false), &config(), CLUSTER, &snap).await;
             assert!(events.has_changed().unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_refresh_lists_the_nodes_without_a_pinned_host_key() {
+            let mut config = config();
+            config.clusters[0].nodes[1].host_key = Some("ssh-ed25519 AAAA".to_string());
+            let snap: SharedSnapshot = Arc::new(Snapshots::new(CLUSTER));
+            poll_once(&Deps::connecting(true), &config, CLUSTER, &snap).await;
+            assert_eq!(snap.read().unwrap().unpinned, vec!["node-1".to_string()]);
+            poll_once(&Deps::connecting(false), &config, CLUSTER, &snap).await;
+            assert_eq!(snap.read().unwrap().unpinned, vec!["node-1".to_string()]);
         }
 
         #[tokio::test]

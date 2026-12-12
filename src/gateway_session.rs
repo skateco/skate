@@ -494,6 +494,15 @@ impl HeldLease {
         }
     }
 
+    #[cfg(test)]
+    pub fn lost() -> Self {
+        HeldLease {
+            stop: None,
+            task: None,
+            lost: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+    }
+
     pub fn lost_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.lost.clone()
     }

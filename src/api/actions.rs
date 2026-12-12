@@ -78,6 +78,7 @@ pub(crate) async fn restart(
     kind: &ResourceType,
     targets: &[NamespacedName],
     dry_run: bool,
+    lease: Option<crate::write_lease::LeaseWatch>,
 ) -> Result<(), SkateError> {
     restartable(kind)?;
     let mut catalogue = state.catalogue_mut(None, &[]);
@@ -113,7 +114,7 @@ pub(crate) async fn restart(
         },
         names,
     );
-    let scheduler = DefaultScheduler::new();
+    let scheduler = DefaultScheduler::new().watching(lease);
     crate::apply::schedule_resources(&scheduler, conns, state, resources, dry_run).await
 }
 
