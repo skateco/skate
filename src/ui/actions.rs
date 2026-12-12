@@ -404,6 +404,9 @@ async fn run_over_ssh<D: UiDeps>(
         .map(|e| e.errors.into_iter().map(|e| e.node_name).collect())
         .unwrap_or_default();
     let conns = conns.ok_or_else(|| one("no node connected"))?;
+    let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate ui")
+        .await
+        .map_err(one)?;
     let conns = &conns;
     let state = |scope: InfoScope| async move {
         Refresh::<D>::refreshed_state(&cluster.name, conns, config, &scope).await

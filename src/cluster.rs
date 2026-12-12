@@ -236,6 +236,12 @@ impl<D: ClusterDeps> Cluster<D> {
         }
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
+        let lease = crate::write_lease::WriteLease::unless_dry_run(
+            &conns,
+            "skate cluster reschedule",
+            dry_run,
+        )
+        .await?;
         let state = Refresh::<D>::refreshed_state_with_secret_values(
             &cluster.name,
             &conns,
@@ -244,7 +250,8 @@ impl<D: ClusterDeps> Cluster<D> {
         )
         .await?;
 
-        self.propagate_existing_resources(&conns, None, &state, dry_run, rebalance, session)
+        let watch = lease.as_ref().map(|l| l.watch());
+        self.propagate_existing_resources(&conns, None, &state, dry_run, rebalance, session, watch)
             .await?;
 
         Ok(())
@@ -258,6 +265,7 @@ impl<D: ClusterDeps> Cluster<D> {
         dry_run: bool,
         rebalance: bool,
         session: Arc<AdminSession>,
+        lease: Option<crate::write_lease::LeaseWatch>,
     ) -> Result<(), Box<dyn Error>> {
         let catalogue = state.catalogue(None, &[], None, None);
 
@@ -278,7 +286,9 @@ impl<D: ClusterDeps> Cluster<D> {
             filtered_state.nodes.len()
         );
 
-        let scheduler = DefaultScheduler::with_admin_session(session).rebalancing(rebalance);
+        let scheduler = DefaultScheduler::with_admin_session(session)
+            .rebalancing(rebalance)
+            .watching(lease);
 
         scheduler
             .schedule(all_conns, &mut filtered_state, all_manifests, dry_run)
@@ -439,6 +449,7 @@ mod tests {
                 false,
                 false,
                 Arc::new(AdminSession::with_password(None)),
+                None,
             )
             .await
             .unwrap();

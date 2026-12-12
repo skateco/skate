@@ -9,7 +9,17 @@ fn text() -> impl Strategy<Value = String> {
 fn request() -> impl Strategy<Value = Request> {
     let optional = prop_oneof![Just(None), text().prop_map(Some)];
     prop_oneof![
-        (text(), any::<bool>()).prop_map(|(manifest, prune)| Request::Apply { manifest, prune }),
+        (text(), any::<bool>(), any::<Option<(i64, bool)>>(), text()).prop_map(
+            |(manifest, prune, expect, hash)| Request::Apply {
+                manifest,
+                prune,
+                expect: expect.map(|(generation, present)| match present {
+                    true => protocol::Expected::Copy { generation, hash },
+                    false => protocol::Expected::Absent {},
+                }),
+            }
+        ),
+        text().prop_map(|command| Request::Lease { command }),
         (
             optional.clone(),
             optional.clone(),

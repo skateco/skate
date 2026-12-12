@@ -3,7 +3,7 @@ use crate::skatelet::database::resource::ResourceType;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_TOTAL: usize = 8 * 1024 * 1024;
 
@@ -49,6 +49,8 @@ pub enum Request {
     Apply {
         manifest: String,
         prune: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<Expected>,
     },
     Delete {
         manifest: Option<String>,
@@ -120,6 +122,53 @@ pub enum Request {
     /// Reads a `TransferProbe`'s data, in [`write_chunk`] chunks ending with an empty one,
     /// and discards it.
     ProbeSink {},
+    Lease {
+        command: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Expected {
+    Absent {},
+    Copy { generation: i64, hash: String },
+}
+
+impl std::fmt::Display for Expected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expected::Absent {} => write!(f, "no copy"),
+            Expected::Copy { generation, .. } => write!(f, "generation {}", generation),
+        }
+    }
+}
+
+pub const LEASE_EVENT: &str = "lease";
+pub const LEASE_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseHolder {
+    pub deployer: String,
+    pub command: String,
+    pub since: String,
+}
+
+impl std::fmt::Display for LeaseHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}) since {}",
+            self.deployer, self.command, self.since
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseAnswer {
+    pub granted: bool,
+    pub holder: Option<LeaseHolder>,
 }
 
 /// One volume of a `VolumeSend`.
@@ -327,6 +376,9 @@ mod tests {
     fn every_request_variant_rejects_extra_fields() {
         for json in [
             r#"{"operation":"apply","manifest":"x","prune":false,"extra":1}"#,
+            r#"{"operation":"apply","manifest":"x","prune":false,"expect":{"state":"absent","extra":1}}"#,
+            r#"{"operation":"apply","manifest":"x","prune":false,"expect":{"state":"copy","generation":1,"hash":"h","extra":1}}"#,
+            r#"{"operation":"lease","command":"apply","extra":1}"#,
             r#"{"operation":"delete","manifest":null,"kind":null,"name":null,"namespace":null,"extra":1}"#,
             r#"{"operation":"get-info","scope":{"kinds":null,"pods":true,"host":true},"extra":1}"#,
             r#"{"operation":"get-info","scope":{"kinds":null,"pods":true,"host":true,"extra":1}}"#,
@@ -351,6 +403,8 @@ mod tests {
         for json in [
             r#"{"operation":"get-info","scope":{"kinds":["Pod","Secret"],"pods":false,"host":false}}"#,
             r#"{"operation":"get-node-details"}"#,
+            r#"{"operation":"apply","manifest":"x","prune":false,"expect":{"state":"absent"}}"#,
+            r#"{"operation":"lease","command":"skate apply"}"#,
             r#"{"operation":"cordon"}"#,
             r#"{"operation":"uncordon"}"#,
         ] {
@@ -390,6 +444,7 @@ mod tests {
         let req = Request::Apply {
             manifest: "apiVersion: v1".into(),
             prune: false,
+            expect: None,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &req).unwrap();

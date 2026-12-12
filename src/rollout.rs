@@ -69,6 +69,12 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
         let scope = InfoScope::placing(std::slice::from_ref(&resource_type));
+        let _lease = crate::write_lease::WriteLease::unless_dry_run(
+            &conns,
+            "skate rollout restart",
+            args.dry_run,
+        )
+        .await?;
         let state =
             &mut Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
 

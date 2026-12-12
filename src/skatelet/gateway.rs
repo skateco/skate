@@ -10,10 +10,11 @@ use crate::skatelet::VAR_PATH;
 use crate::skatelet::apply::{ApplyDeps, apply_supported_resource, parse_resources};
 use crate::skatelet::cordon::{cordon_at, uncordon_at};
 use crate::skatelet::create::{CreateArgs, CreateDeps, JobArgs, create};
+use crate::skatelet::database::resource::{ResourceType, get_resource};
 use crate::skatelet::delete::{DeleteArgs, DeleteDeps, Deleter};
 use crate::skatelet::gateway_io::{Capture, FrameSink, Stream, dup, dup2, spawn_pump};
 use crate::skatelet::protocol::{self, Hello, HostFacts, Request, Response};
-use crate::skatelet::system::{SystemDeps, info_json, node_details};
+use crate::skatelet::system::{SystemDeps, info_json, list_secrets, node_details};
 use crate::supported_resources::SupportedResources;
 use crate::util::{SkateLabels, get_skate_label_value};
 use crate::validation::{dns1123_label, dns1123_subdomain, validate_resource_names};
@@ -159,7 +160,7 @@ enum LogSource {
 }
 
 enum Action {
-    Apply(Vec<SupportedResources>),
+    Apply(Vec<SupportedResources>, Option<protocol::Expected>),
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed(DeleteArgs),
     GetInfo(protocol::InfoScope),
@@ -179,6 +180,7 @@ enum Action {
     VolumeSend(volume_send::VolumeSend),
     TransferProbe(transfer_probe::TransferProbe),
     ProbeSink,
+    Lease(lease::Lease),
 }
 
 struct Prepared {
@@ -291,11 +293,21 @@ fn prepare_manifest(manifest: &str) -> Result<ManifestPlan, String> {
 fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
     let no_targets = |e: String| (vec![], e);
     match req {
-        Request::Apply { manifest, prune: _ } => {
+        Request::Apply {
+            manifest,
+            prune: _,
+            expect,
+        } => {
             let (resources, targets, namespaces) =
                 prepare_manifest(&manifest).map_err(no_targets)?;
+            if expect.is_some() && resources.len() != 1 {
+                return Err((
+                    targets,
+                    "an apply with an expected copy must hold exactly one resource".to_string(),
+                ));
+            }
             Ok(Prepared {
-                action: Action::Apply(resources),
+                action: Action::Apply(resources, expect),
                 targets,
                 namespaces,
             })
@@ -431,6 +443,11 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
             })
         }
         Request::ProbeSink {} => Ok(node_action(Action::ProbeSink)),
+        Request::Lease { command } => Ok(Prepared {
+            action: Action::Lease(lease::Lease::prepare(command).map_err(no_targets)?),
+            targets: vec!["lease".to_string()],
+            namespaces: BTreeSet::new(),
+        }),
         Request::CreateJob {
             namespace,
             from,
@@ -641,7 +658,24 @@ async fn dispatch<D: GatewayDeps>(
     sink: &FrameSink,
 ) -> Result<(), String> {
     match action {
-        Action::Apply(resources) => {
+        Action::Apply(resources, expect) => {
+            let _locked = match &expect {
+                Some(expected) => {
+                    let r = &resources[0];
+                    let locked = lease::lock_object(&config.var_path, r)?;
+                    let found = node_copy(deps, r).await?;
+                    if found != *expected {
+                        return Err(format!(
+                            "{}: changed on this node since it was planned (expected {}, found {}); another command may be changing it, so run yours again to plan from the current state",
+                            describe(r),
+                            expected,
+                            found
+                        ));
+                    }
+                    Some(locked)
+                }
+                None => None,
+            };
             for r in &resources {
                 apply_supported_resource(deps.clone(), r)
                     .await
@@ -703,7 +737,32 @@ async fn dispatch<D: GatewayDeps>(
         Action::VolumeSend(send) => send.run(deps, config, input, sink).await,
         Action::TransferProbe(probe) => probe.run(config, input, sink).await,
         Action::ProbeSink => transfer_probe::probe_sink(input),
+        Action::Lease(lease) => lease.run(&config.var_path, input, sink),
     }
+}
+
+async fn node_copy<D: GatewayDeps>(
+    deps: &D,
+    resource: &SupportedResources,
+) -> Result<protocol::Expected, String> {
+    let kind: ResourceType = resource.into();
+    let name = resource.name();
+    let copy = if kind == ResourceType::Secret {
+        list_secrets(With::<dyn ShellExec>::get(deps).as_ref(), false)
+            .map_err(|e| format!("failed to list secrets: {}", e))?
+            .into_iter()
+            .find(|s| s.name == name)
+            .map(|s| (s.generation, s.manifest_hash))
+    } else {
+        get_resource(&deps.get_db(), &kind, &name.name, &name.namespace)
+            .await
+            .map_err(|e| format!("failed to read the stored copy: {}", e))?
+            .map(|r| (r.generation, r.hash))
+    };
+    Ok(match copy {
+        Some((generation, hash)) => protocol::Expected::Copy { generation, hash },
+        None => protocol::Expected::Absent {},
+    })
 }
 
 /// Serves one session: a hello, then requests one after another, each answered with
@@ -855,9 +914,10 @@ async fn serve_request<D: GatewayDeps, R: Read>(
             | Request::VolumeSend { .. }
             | Request::TransferProbe { .. }
             | Request::ProbeSink {}
+            | Request::Lease { .. }
     );
 
-    let prepared = match prepare(req) {
+    let mut prepared = match prepare(req) {
         Ok(p) => p,
         Err((targets, e)) => return (reject(operation, targets, e), ends_session),
     };
@@ -868,6 +928,10 @@ async fn serve_request<D: GatewayDeps, R: Read>(
     {
         let error = format!("namespace {:?} is reserved for admin operations", ns);
         return (reject(operation, prepared.targets, error), ends_session);
+    }
+
+    if let Action::Lease(lease) = &mut prepared.action {
+        lease.deployer = deployer.to_string();
     }
 
     let result = match config.capture.start(sink) {
@@ -1020,6 +1084,7 @@ fn peer_is_allowed(uid: u32, groups: &[u32]) -> bool {
     !entry.is_null() && groups.contains(&(unsafe { (*entry).gr_gid } as u32))
 }
 
+mod lease;
 mod transfer_probe;
 mod volume_import;
 mod volume_send;

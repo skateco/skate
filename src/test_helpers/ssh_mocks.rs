@@ -76,6 +76,7 @@ mod mock_transport {
         scripts: Arc<Mutex<VecDeque<Vec<ChannelEvent>>>>,
         /// Each channel waits this long before delivering an event.
         event_delay: Option<std::time::Duration>,
+        stay_open: bool,
     }
 
     impl MockTransport {
@@ -99,6 +100,11 @@ mod mock_transport {
             self
         }
 
+        pub fn staying_open(mut self) -> Self {
+            self.stay_open = true;
+            self
+        }
+
         pub fn push_events(&self, events: Vec<ChannelEvent>) {
             self.scripts.lock().unwrap().push_back(events);
         }
@@ -113,6 +119,7 @@ mod mock_transport {
         calls: Arc<Mutex<Vec<MockCall>>>,
         events: VecDeque<ChannelEvent>,
         delay: Option<std::time::Duration>,
+        stay_open: bool,
     }
 
     #[async_trait]
@@ -134,7 +141,12 @@ mod mock_transport {
             if let Some(d) = self.delay {
                 tokio::time::sleep(d).await;
             }
-            self.events.pop_front()
+            match self.events.pop_front() {
+                None if self.stay_open && !self.calls.lock().unwrap()[self.index].stdin_closed => {
+                    std::future::pending().await
+                }
+                event => event,
+            }
         }
     }
 
@@ -157,6 +169,7 @@ mod mock_transport {
                 calls: self.calls.clone(),
                 events: events.into(),
                 delay: self.event_delay,
+                stay_open: self.stay_open,
             }))
         }
     }
@@ -173,6 +186,8 @@ mod mock_transport {
         reject_apply: Option<String>,
         /// `remove_resource_by_manifest` fails for manifests containing this text.
         reject_remove: Option<String>,
+        lease_answers: Arc<Mutex<std::collections::VecDeque<Option<protocol::LeaseHolder>>>>,
+        lease_error: Option<String>,
         /// `get_node_system_info` fails with this error.
         system_info_error: Option<String>,
         /// `get_node_details` fails with this error, as an older gateway would.
@@ -383,6 +398,19 @@ mod mock_transport {
             self
         }
 
+        pub fn with_lease_busy(self, holder: protocol::LeaseHolder, times: usize) -> Self {
+            self.lease_answers
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_n(Some(holder), times));
+            self
+        }
+
+        pub fn with_lease_error(mut self, error: &str) -> Self {
+            self.lease_error = Some(error.to_string());
+            self
+        }
+
         /// Fails `remove_resource_by_manifest` for manifests containing `needle`.
         pub fn rejecting_remove(mut self, needle: &str) -> Self {
             self.reject_remove = Some(needle.to_string());
@@ -531,6 +559,31 @@ mod mock_transport {
                 .into());
             }
             Ok(Default::default())
+        }
+        async fn apply_resource_expecting(
+            &self,
+            manifest: &str,
+            expect: protocol::Expected,
+        ) -> Result<(String, String), Box<dyn Error>> {
+            self.record("expect", &format!("{:?}", expect));
+            self.apply_resource(manifest).await
+        }
+        async fn take_write_lease(
+            &self,
+            command: &str,
+        ) -> Result<crate::gateway_session::LeaseOutcome, Box<dyn Error>> {
+            self.record("take_write_lease", command);
+            if let Some(e) = &self.lease_error {
+                return Err(anyhow::anyhow!("{e}").into());
+            }
+            Ok(
+                match self.lease_answers.lock().unwrap().pop_front().flatten() {
+                    Some(holder) => crate::gateway_session::LeaseOutcome::Busy(Some(holder)),
+                    None => crate::gateway_session::LeaseOutcome::Held(
+                        crate::gateway_session::HeldLease::none(),
+                    ),
+                },
+            )
         }
         async fn apply_resource_admin(
             &self,

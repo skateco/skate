@@ -347,11 +347,162 @@ impl<'a> GatewaySession<'a> {
         Err(GatewayError::Transport(message))
     }
 
+    pub async fn take_lease(&self, command: &str) -> Result<LeaseOutcome, GatewayError> {
+        if !valid_deployer_id(&self.deployer_id) {
+            return Err(GatewayError::Transport(format!(
+                "invalid deployer id {:?} (the ssh user)",
+                self.deployer_id
+            )));
+        }
+        let transport = |e: anyhow::Error| GatewayError::Transport(e.to_string());
+        let request = Request::Lease {
+            command: command.to_string(),
+        };
+        let frames = session_frames(&self.deployer_id, &request).map_err(transport)?;
+        let mut ch = self
+            .transport
+            .open_exec(&gateway_command(&self.deployer_id))
+            .await
+            .map_err(transport)?;
+        ch.write_stdin(&frames).await.map_err(transport)?;
+
+        let mut buf = vec![];
+        let mut diagnostics = vec![];
+        let mut answer: Option<protocol::LeaseAnswer> = None;
+        while let Some(event) = ch.next_event().await {
+            match event {
+                ChannelEvent::Stdout(data) => {
+                    buf.extend(data);
+                    while let Some(frame) = take_frame(&mut buf).map_err(GatewayError::Transport)? {
+                        match frame {
+                            Response::Event { data } => {
+                                if let Some(a) = data.get(protocol::LEASE_EVENT) {
+                                    let a: protocol::LeaseAnswer =
+                                        serde_json::from_value(a.clone())
+                                            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+                                    if a.granted {
+                                        return Ok(LeaseOutcome::Held(HeldLease::keep(ch)));
+                                    }
+                                    answer = Some(a);
+                                }
+                            }
+                            Response::Status {
+                                success: false,
+                                error,
+                            } => {
+                                close_and_drain(&mut ch).await;
+                                return match answer {
+                                    Some(a) => Ok(LeaseOutcome::Busy(a.holder)),
+                                    None => Err(GatewayError::Failed(
+                                        error.unwrap_or_else(|| "lease refused".to_string()),
+                                    )),
+                                };
+                            }
+                            Response::Status { success: true, .. } => {
+                                return Err(GatewayError::Transport(
+                                    "the gateway ended the lease before granting it".to_string(),
+                                ));
+                            }
+                            Response::Stdout { .. } | Response::Stderr { .. } => {}
+                        }
+                    }
+                }
+                ChannelEvent::Stderr(data) => diagnostics.extend(data),
+                ChannelEvent::Exit(_) => {}
+            }
+        }
+        let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
+        Err(GatewayError::Transport(match diagnostics.is_empty() {
+            true => "channel closed before the gateway answered the lease".to_string(),
+            false => format!(
+                "channel closed before the gateway answered the lease: {}",
+                diagnostics
+            ),
+        }))
+    }
+
     /// Runs `request` and returns all of its output.
     pub async fn collect(&self, request: Request) -> Result<Collected, GatewayError> {
         let mut collected = Collected::default();
         self.run(request, &mut |out| collected.push(out)).await?;
         Ok(collected)
+    }
+}
+
+pub enum LeaseOutcome {
+    Held(HeldLease),
+    Busy(Option<protocol::LeaseHolder>),
+}
+
+pub struct HeldLease {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const LEASE_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn close_and_drain(ch: &mut Box<dyn ExecChannel>) {
+    let _ = ch.close_stdin().await;
+    let _ = tokio::time::timeout(LEASE_CLOSE_WAIT, async {
+        while ch.next_event().await.is_some() {}
+    })
+    .await;
+}
+
+impl HeldLease {
+    fn keep(mut ch: Box<dyn ExecChannel>) -> Self {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        let task = tokio::spawn(async move {
+            let lose = || flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(protocol::LEASE_HEARTBEAT) => {
+                        if ch.write_stdin(&[0]).await.is_err() {
+                            lose();
+                            break;
+                        }
+                    }
+                    event = ch.next_event() => match event {
+                        None | Some(ChannelEvent::Exit(_)) => {
+                            lose();
+                            break;
+                        }
+                        Some(_) => {}
+                    },
+                    _ = &mut stopped => {
+                        close_and_drain(&mut ch).await;
+                        break;
+                    }
+                }
+            }
+        });
+        HeldLease {
+            stop: Some(stop),
+            task: Some(task),
+            lost,
+        }
+    }
+
+    pub fn none() -> Self {
+        HeldLease {
+            stop: None,
+            task: None,
+            lost: Default::default(),
+        }
+    }
+
+    pub fn lost_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.lost.clone()
+    }
+
+    pub async fn release(mut self) {
+        drop(self.stop.take());
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -609,6 +760,120 @@ mod tests {
             }
         );
         assert_eq!(request, Request::Cordon {});
+    }
+
+    fn lease_event(granted: bool, holder: Option<protocol::LeaseHolder>) -> Response {
+        Response::Event {
+            data: serde_json::json!({ protocol::LEASE_EVENT: protocol::LeaseAnswer { granted, holder } }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_granted_lease_heartbeats_and_ends_when_dropped() {
+        let t =
+            MockTransport::with_events(vec![ChannelEvent::Stdout(response_bytes(&[lease_event(
+                true, None,
+            )]))])
+            .staying_open();
+        let outcome = GatewaySession::new(&t, "deploy")
+            .take_lease("skate apply")
+            .await
+            .unwrap();
+        let LeaseOutcome::Held(held) = outcome else {
+            panic!("not granted")
+        };
+        let (hello, request) = t.calls()[0].frames();
+        assert_eq!(hello.id, "deploy");
+        assert_eq!(
+            request,
+            Request::Lease {
+                command: "skate apply".into()
+            }
+        );
+        assert!(!t.calls()[0].stdin_closed);
+
+        tokio::time::sleep(protocol::LEASE_HEARTBEAT * 2 + std::time::Duration::from_millis(1))
+            .await;
+        let sent = t.calls()[0].stdin.len();
+        let mut frames = vec![];
+        protocol::write_frame(
+            &mut frames,
+            &Hello {
+                version: protocol::VERSION,
+                id: "deploy".into(),
+            },
+        )
+        .unwrap();
+        protocol::write_frame(&mut frames, &request).unwrap();
+        assert_eq!(sent, frames.len() + 2, "two heartbeats");
+
+        assert!(!held.lost_flag().load(std::sync::atomic::Ordering::SeqCst));
+        held.release().await;
+        assert!(t.calls()[0].stdin_closed);
+    }
+
+    #[tokio::test]
+    async fn a_lease_whose_session_ends_is_lost() {
+        let t = MockTransport::with_events(vec![
+            ChannelEvent::Stdout(response_bytes(&[lease_event(true, None)])),
+            ChannelEvent::Exit(0),
+        ]);
+        let LeaseOutcome::Held(held) = GatewaySession::new(&t, "deploy")
+            .take_lease("skate apply")
+            .await
+            .unwrap()
+        else {
+            panic!("not granted")
+        };
+        let lost = held.lost_flag();
+        for _ in 0..100 {
+            if lost.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(lost.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_busy_lease_reports_its_holder() {
+        let holder = protocol::LeaseHolder {
+            deployer: "ci".into(),
+            command: "skate apply".into(),
+            since: "2026-12-11T21:00:00+01:00".into(),
+        };
+        let t = MockTransport::with_responses(&[
+            lease_event(false, Some(holder.clone())),
+            Response::Status {
+                success: false,
+                error: Some("the cluster write lease is held by ci".into()),
+            },
+        ]);
+        match GatewaySession::new(&t, "deploy")
+            .take_lease("skate delete")
+            .await
+            .unwrap()
+        {
+            LeaseOutcome::Busy(h) => assert_eq!(h, Some(holder)),
+            LeaseOutcome::Held(_) => panic!("granted"),
+        }
+        assert!(t.calls()[0].stdin_closed);
+    }
+
+    #[tokio::test]
+    async fn a_refused_lease_is_an_error() {
+        let t = MockTransport::with_responses(&[Response::Status {
+            success: false,
+            error: Some("protocol version mismatch: client 3, gateway 2".into()),
+        }]);
+        let err = match GatewaySession::new(&t, "deploy")
+            .take_lease("skate apply")
+            .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("not an error"),
+        };
+        assert!(err.contains("protocol version mismatch"), "{}", err);
     }
 
     #[tokio::test]
