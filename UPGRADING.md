@@ -1,5 +1,28 @@
 # Upgrading
 
+## Write lease and gateway protocol 3
+
+Commands that change a cluster now take a write lease on every node before they read it,
+and applies are refused if a node's copy changed since they were planned. This needs
+gateway protocol 3, so a client and a node from either side of this change fail at the
+handshake. Install the new `skate`, then run `skate upgrade node <name>` on every node
+before running any other command against the cluster. Developers with deploy keys need
+the new `skate` too.
+
+## Pinned SSH host keys
+
+`skate create node` now pins each new node's SSH host key in the cluster config, and every
+connection to a pinned node refuses any other key. Nodes added before this still work, with
+a warning on each command, until you pin them:
+
+```shell
+skate cluster pin-host-keys
+```
+
+Check each fingerprint against the node (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`)
+before you accept it, then share the cluster config with the keys pinned. A volume move to
+a pinned node needs the sending node's skatelet from this release or later.
+
 ## DaemonSet pods named by machine id
 
 DaemonSet pods are now named `dms-<daemonset>-<machine id>` (the first 8 characters of
