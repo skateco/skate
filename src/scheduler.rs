@@ -17,7 +17,7 @@ use crate::scheduler::volume_locality::{DEFAULT_VOLUME_SIZE, VolumeLocality};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
 use crate::spec::cert::ClusterIssuer;
-use crate::state::state::{CatalogueItem, ClusterState, NodeState};
+use crate::state::state::{CatalogueItem, ClusterState, ConflictReason, NodeState};
 use crate::storage::{
     HOME_NODE_ANNOTATION, IMPLICIT_LABEL, MOVABLE_PROVISIONER, MoveParams, SKATE_LOCAL_CLASS,
     SKATE_MOVABLE_CLASS, UID_BASE_ANNOTATION, UID_BASE_LABEL, UID_OWNER_ANNOTATION,
@@ -333,8 +333,14 @@ impl DefaultScheduler {
         new_hash: &str,
         incoming: Option<i64>,
     ) -> i64 {
-        match existing.map(|e| (e.object.generation, &e.object.manifest_hash)) {
-            Some((generation, hash)) if generation > 0 && hash == new_hash => generation,
+        let held_at_latest = |e: &CatalogueItem| {
+            e.object.manifest_hash == new_hash
+                || e.conflict.iter().any(|c| {
+                    c.reason == ConflictReason::Diverged && c.object.manifest_hash == new_hash
+                })
+        };
+        match existing.map(|e| (e.object.generation, held_at_latest(e))) {
+            Some((generation, true)) if generation > 0 => generation,
             Some((generation, _)) if generation > 0 => generation + 1,
             Some(_) => 1,
             None => incoming.filter(|g| *g > 0).unwrap_or(1),
@@ -6825,6 +6831,75 @@ volumes:
                 ("node-2".to_string(), OpType::Create),
             ])
         );
+    }
+
+    #[test]
+    fn diverged_configmap_converges_at_its_generation() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let other = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        for (applied, unchanged, clobbered) in
+            [(&cm, "node-1", "node-2"), (&other, "node-2", "node-1")]
+        {
+            let (generation, ops) = planned_configmap(
+                vec![
+                    node_with_configmap_at("node-1", &cm, 3),
+                    node_with_configmap_at("node-2", &other, 3),
+                ],
+                applied,
+            );
+            assert_eq!(generation, 3);
+            assert_eq!(
+                ops,
+                BTreeMap::from([
+                    (unchanged.to_string(), OpType::Unchanged),
+                    (clobbered.to_string(), OpType::Clobber),
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn diverged_configmap_converges_past_a_copy_without_a_hash() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let other = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        let mut unhashed = node_with_configmap_at("node-0", &cm, 3);
+        unhashed
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources[0]
+            .manifest_hash = String::new();
+        for (applied, unchanged) in [(&cm, "node-1"), (&other, "node-2")] {
+            let (generation, ops) = planned_configmap(
+                vec![
+                    unhashed.clone(),
+                    node_with_configmap_at("node-1", &cm, 3),
+                    node_with_configmap_at("node-2", &other, 3),
+                ],
+                applied,
+            );
+            assert_eq!(generation, 3);
+            assert_eq!(ops[unchanged], OpType::Unchanged, "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn new_content_over_diverged_configmap_gets_the_next_generation() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let other = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: c}")).remove(0);
+        let third = fixed_up(&CONFIGMAP.replace("{A: b}", "{A: d}")).remove(0);
+        let (generation, ops) = planned_configmap(
+            vec![
+                node_with_configmap_at("node-1", &cm, 3),
+                node_with_configmap_at("node-2", &other, 3),
+            ],
+            &third,
+        );
+        assert_eq!(generation, 4);
+        assert!(ops.values().all(|op| *op == OpType::Clobber));
     }
 
     #[test]

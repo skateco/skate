@@ -607,7 +607,7 @@ impl ClusterState {
         namespace: Option<&str>,
         name: Option<&str>,
     ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
-        let mut map: HashMap<String, CatalogueItem> = HashMap::new();
+        let mut copies: HashMap<String, Vec<(&ObjectListItem, &NodeState)>> = HashMap::new();
 
         for node in &self.nodes {
             if filter_node.is_some() && node.node_name != filter_node.unwrap_or_default() {
@@ -620,90 +620,119 @@ impl ClusterState {
                 .and_then(|hi| hi.system_info.as_ref());
             let si = unwrap_or_continue!(si);
 
-            let objects = extract_catalog(&si, filter_types, namespace, name);
-
-            for object in objects {
+            for object in extract_catalog(si, filter_types, namespace, name) {
                 let key = format!("{}-{}", object.resource_type, object.name);
-
-                if let Some(existing) = map.get_mut(&key) {
-                    if object.generation == existing.object.generation {
-                        // not a conflict
-                        // push onto nodes if not alerady there
-                        if !existing.nodes.contains(&&node) {
-                            existing.nodes.push(&node);
-                        }
-                        continue;
-                    } else if object.generation > existing.object.generation {
-                        // object is newer
-                        // replace and push existing onto conflicts
-                        let conflict = ConflictingResource {
-                            object: existing.object,
-                            nodes: existing.nodes.clone(),
-                            reason: ConflictReason::LesserVersion,
-                        };
-
-                        eprintln!(
-                            "WARNING: {}: resource on {} has generation {} when latest is {}",
-                            object.name,
-                            existing
-                                .nodes
-                                .iter()
-                                .map(|i| i.node_name.to_string())
-                                .join(", "),
-                            existing.object.generation,
-                            object.generation
-                        );
-
-                        map.insert(
-                            key,
-                            CatalogueItem {
-                                object,
-                                conflict: vec![conflict],
-                                nodes: vec![&node],
-                            },
-                        );
-                    } else if object.generation < existing.object.generation {
-                        // object is old
-                        // put it onto conflicts
-                        if let Some(existing_conflict) = existing
-                            .conflict
-                            .iter_mut()
-                            .find(|i| i.object.generation == object.generation)
-                        {
-                            // already exists
-                            if !existing_conflict.nodes.contains(&&node) {
-                                existing_conflict.nodes.push(&node);
-                            }
-                        } else {
-                            // new conflict
-                            let conflict = ConflictingResource {
-                                object,
-                                nodes: vec![&node],
-                                reason: ConflictReason::LesserVersion,
-                            };
-                            existing.conflict.push(conflict);
-                        }
-
-                        eprintln!(
-                            "WARNING: {}: resource on {} has generation {} when latest is {}",
-                            object.name,
-                            node.node_name,
-                            object.generation,
-                            existing.object.generation
-                        );
-                    }
-                } else {
-                    let item = CatalogueItem {
-                        object,
-                        conflict: vec![],
-                        nodes: vec![&node],
-                    };
-                    map.insert(key, item);
-                }
+                copies.entry(key).or_default().push((object, node));
             }
         }
 
-        map.into_iter().map(|(_, item)| item).collect()
+        copies
+            .into_values()
+            .filter_map(Self::catalogue_item)
+            .collect()
+    }
+
+    fn catalogue_item<'o, 'n>(
+        copies: Vec<(&'o ObjectListItem, &'n NodeState)>,
+    ) -> Option<CatalogueItem<'o, 'o, 'n, 'n>> {
+        let top = copies.iter().map(|(o, _)| o.generation).max()?;
+        let name = copies[0].0.name.to_string();
+
+        let mut groups: Vec<(&'o ObjectListItem, Vec<&'n NodeState>)> = vec![];
+        let mut unhashed: Vec<(&'o ObjectListItem, &'n NodeState)> = vec![];
+        for &(object, node) in copies.iter().filter(|(o, _)| o.generation == top) {
+            if object.manifest_hash.is_empty() {
+                unhashed.push((object, node));
+                continue;
+            }
+            match groups
+                .iter_mut()
+                .find(|(o, _)| o.manifest_hash == object.manifest_hash)
+            {
+                Some((newest, nodes)) => {
+                    if object.updated_at > newest.updated_at {
+                        *newest = object;
+                    }
+                    push_unique(nodes, node);
+                }
+                None => groups.push((object, vec![node])),
+            }
+        }
+
+        let latest = groups
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                a.0.updated_at
+                    .cmp(&b.0.updated_at)
+                    .then_with(|| a.0.manifest_hash.cmp(&b.0.manifest_hash))
+            })
+            .map(|(i, _)| i);
+
+        let (object, mut nodes) = match latest {
+            Some(i) => groups.remove(i),
+            None => (unhashed[0].0, vec![]),
+        };
+        for (_, node) in &unhashed {
+            push_unique(&mut nodes, node);
+        }
+
+        if !groups.is_empty() {
+            let sides = std::iter::once(&nodes)
+                .chain(groups.iter().map(|(_, n)| n))
+                .map(|n| n.iter().map(|n| n.node_name.to_string()).join(", "))
+                .join(" and ");
+            eprintln!(
+                "WARNING: {}: {} differs between {} at generation {}; it was probably applied from two places at once. Apply it again to make the nodes agree",
+                name, object.resource_type, sides, top,
+            );
+        }
+
+        let mut conflict: Vec<ConflictingResource> = groups
+            .into_iter()
+            .map(|(object, nodes)| ConflictingResource {
+                object,
+                nodes,
+                reason: ConflictReason::Diverged,
+            })
+            .collect();
+
+        let mut lesser: Vec<ConflictingResource> = vec![];
+        for &(older, node) in copies.iter().filter(|(o, _)| o.generation < top) {
+            match lesser
+                .iter_mut()
+                .find(|c| c.object.generation == older.generation)
+            {
+                Some(c) => push_unique(&mut c.nodes, node),
+                None => lesser.push(ConflictingResource {
+                    object: older,
+                    nodes: vec![node],
+                    reason: ConflictReason::LesserVersion,
+                }),
+            }
+        }
+        for c in &lesser {
+            eprintln!(
+                "WARNING: {}: resource on {} has generation {} when latest is {}",
+                name,
+                c.nodes.iter().map(|n| n.node_name.to_string()).join(", "),
+                c.object.generation,
+                top
+            );
+        }
+        conflict.extend(lesser);
+
+        Some(CatalogueItem {
+            object,
+            conflict,
+            nodes,
+        })
+    }
+}
+
+fn push_unique<'n>(nodes: &mut Vec<&'n NodeState>, node: &'n NodeState) {
+    if !nodes.iter().any(|n| std::ptr::eq(*n, node)) {
+        nodes.push(node);
     }
 }
 
@@ -746,9 +775,10 @@ pub struct MutCatalogueItem<'a> {
     pub node: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictReason {
     LesserVersion,
-    // HashMismatch, TODO
+    Diverged,
 }
 
 pub struct ConflictingResource<'a, 'b> {
@@ -770,7 +800,10 @@ impl Display for ConflictingResource<'_, '_> {
             match self.reason {
                 ConflictReason::LesserVersion =>
                     format!("lower generation ({}) than latest", self.object.generation),
-                // ConflictReason::HashMismatch => "Hash Mismatch",
+                ConflictReason::Diverged => format!(
+                    "different content at the latest generation ({})",
+                    self.object.generation
+                ),
             }
         )
     }
@@ -787,7 +820,8 @@ mod tests {
     use crate::object_list_item::ObjectListItem;
     use crate::skatelet::SystemInfo;
     use crate::skatelet::database::resource::ResourceType;
-    use crate::state::state::{ClusterState, NodeState, NodeStatus};
+    use crate::state::state::{ClusterState, ConflictReason, NodeState, NodeStatus};
+    use itertools::Itertools;
 
     #[test]
     fn should_detect_conflicts() {
@@ -919,5 +953,176 @@ mod tests {
             "node1".to_string()
         );
         assert_eq!(greater_version[0].conflict[0].object.generation, 1);
+    }
+
+    fn node_with(name: &str, resources: Vec<ObjectListItem>) -> NodeState {
+        NodeState {
+            node_name: name.to_string(),
+            status: NodeStatus::Healthy,
+            message: None,
+            host_info: Some(HostInfo {
+                node_name: name.to_string(),
+                system_info: Some(SystemInfo {
+                    resources,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn configmap(generation: i64, hash: &str, minutes_ago: i64) -> ObjectListItem {
+        ObjectListItem {
+            name: "app.ns".into(),
+            resource_type: ResourceType::ConfigMap,
+            generation,
+            manifest_hash: hash.to_string(),
+            updated_at: chrono::Local::now() - chrono::Duration::minutes(minutes_ago),
+            ..Default::default()
+        }
+    }
+
+    fn cluster(nodes: Vec<NodeState>) -> ClusterState {
+        ClusterState {
+            cluster_name: "test".to_string(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes,
+        }
+    }
+
+    fn node_names(nodes: &[&NodeState]) -> Vec<String> {
+        nodes.iter().map(|n| n.node_name.clone()).sorted().collect()
+    }
+
+    #[test]
+    fn same_generation_with_other_content_is_a_conflict() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "aaa", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 1)]),
+            node_with("node3", vec![configmap(4, "aaa", 5)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].object.manifest_hash, "bbb");
+        assert_eq!(node_names(&items[0].nodes), vec!["node2"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        let c = &items[0].conflict[0];
+        assert_eq!(c.reason, ConflictReason::Diverged);
+        assert_eq!(c.object.manifest_hash, "aaa");
+        assert_eq!(node_names(&c.nodes), vec!["node1", "node3"]);
+    }
+
+    #[test]
+    fn diverged_latest_does_not_depend_on_node_order() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "new", 1)]),
+            node_with("node2", vec![configmap(4, "old", 5)]),
+            node_with("node3", vec![configmap(4, "new", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items[0].object.manifest_hash, "new");
+        assert_eq!(node_names(&items[0].nodes), vec!["node1", "node3"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        assert_eq!(node_names(&items[0].conflict[0].nodes), vec!["node2"]);
+    }
+
+    #[test]
+    fn newer_generation_wins_over_diverged_copies() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "aaa", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 4)]),
+            node_with("node3", vec![configmap(5, "ccc", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items[0].object.generation, 5);
+        assert_eq!(node_names(&items[0].nodes), vec!["node3"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        let c = &items[0].conflict[0];
+        assert_eq!(c.reason, ConflictReason::LesserVersion);
+        assert_eq!(c.object.generation, 4);
+        assert_eq!(node_names(&c.nodes), vec!["node1", "node2"]);
+    }
+
+    #[test]
+    fn copy_without_a_hash_read_first_does_not_hide_divergence() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "", 9)]),
+            node_with("node2", vec![configmap(4, "aaa", 5)]),
+            node_with("node3", vec![configmap(4, "bbb", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert_eq!(items[0].object.manifest_hash, "bbb");
+        assert_eq!(node_names(&items[0].nodes), vec!["node1", "node3"]);
+        assert_eq!(items[0].conflict.len(), 1);
+        let c = &items[0].conflict[0];
+        assert_eq!(c.reason, ConflictReason::Diverged);
+        assert_eq!(c.object.manifest_hash, "aaa");
+        assert_eq!(node_names(&c.nodes), vec!["node2"]);
+    }
+
+    #[test]
+    fn copy_without_a_hash_is_never_reported_as_diverged() {
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
+            let all = [
+                ("node1", configmap(4, "aaa", 5)),
+                ("node2", configmap(4, "", 9)),
+                ("node3", configmap(4, "bbb", 1)),
+            ];
+            let state = cluster(
+                order
+                    .iter()
+                    .map(|&i| node_with(all[i].0, vec![all[i].1.clone()]))
+                    .collect(),
+            );
+            let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+            assert_eq!(items[0].object.manifest_hash, "bbb", "{order:?}");
+            assert_eq!(
+                node_names(&items[0].nodes),
+                vec!["node2", "node3"],
+                "{order:?}"
+            );
+            assert_eq!(items[0].conflict.len(), 1, "{order:?}");
+            assert_eq!(
+                node_names(&items[0].conflict[0].nodes),
+                vec!["node1"],
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tied_write_times_pick_the_same_latest_in_any_order() {
+        let at = chrono::Local::now();
+        let copy = |hash: &str| ObjectListItem {
+            updated_at: at,
+            ..configmap(4, hash, 0)
+        };
+        let a = cluster(vec![
+            node_with("node1", vec![copy("aaa")]),
+            node_with("node2", vec![copy("bbb")]),
+        ]);
+        let b = cluster(vec![
+            node_with("node2", vec![copy("bbb")]),
+            node_with("node1", vec![copy("aaa")]),
+        ]);
+        let latest = |s: &ClusterState| {
+            s.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"))[0]
+                .object
+                .manifest_hash
+                .clone()
+        };
+        assert_eq!(latest(&a), latest(&b));
+    }
+
+    #[test]
+    fn copies_without_a_hash_do_not_diverge() {
+        let state = cluster(vec![
+            node_with("node1", vec![configmap(4, "", 5)]),
+            node_with("node2", vec![configmap(4, "bbb", 1)]),
+        ]);
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
+        assert!(items[0].conflict.is_empty());
+        assert_eq!(items[0].nodes.len(), 2);
     }
 }
