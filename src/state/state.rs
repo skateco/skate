@@ -607,8 +607,6 @@ impl ClusterState {
         namespace: Option<&str>,
         name: Option<&str>,
     ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
-        // Every copy of each object, in the order nodes are read. Grouping happens once all
-        // copies are known, so the result doesn't depend on that order.
         let mut copies: HashMap<String, Vec<(&ObjectListItem, &NodeState)>> = HashMap::new();
 
         for node in &self.nodes {
@@ -634,23 +632,12 @@ impl ClusterState {
             .collect()
     }
 
-    /// Groups the copies of one object found on the nodes.
-    ///
-    /// - The highest generation is the latest. Lower generations are `LesserVersion`
-    ///   conflicts, one per generation.
-    /// - At the highest generation, copies whose hashes differ diverged (openspec
-    ///   detect-diverged-copies): two clients planned the same next generation at once.
-    ///   The group holding the most recently written copy is the latest, so listings show
-    ///   what the last apply wrote; each other group is a `Diverged` conflict.
-    /// - Copies without a hash (written before records were hashed) can't be compared, so
-    ///   they're never reported as diverged and count with the latest group.
     fn catalogue_item<'o, 'n>(
         copies: Vec<(&'o ObjectListItem, &'n NodeState)>,
     ) -> Option<CatalogueItem<'o, 'o, 'n, 'n>> {
         let top = copies.iter().map(|(o, _)| o.generation).max()?;
         let name = copies[0].0.name.to_string();
 
-        // Hashed copies at the top generation, grouped by hash in the order first read.
         let mut groups: Vec<(&'o ObjectListItem, Vec<&'n NodeState>)> = vec![];
         let mut unhashed: Vec<(&'o ObjectListItem, &'n NodeState)> = vec![];
         for &(object, node) in copies.iter().filter(|(o, _)| o.generation == top) {
@@ -672,8 +659,6 @@ impl ClusterState {
             }
         }
 
-        // The latest group: the most recent write, ties broken by hash so the choice
-        // doesn't depend on which node is read first.
         let latest = groups
             .iter()
             .enumerate()
@@ -712,7 +697,6 @@ impl ClusterState {
             })
             .collect();
 
-        // Older generations, one conflict each.
         let mut lesser: Vec<ConflictingResource> = vec![];
         for &(older, node) in copies.iter().filter(|(o, _)| o.generation < top) {
             match lesser
@@ -794,8 +778,6 @@ pub struct MutCatalogueItem<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictReason {
     LesserVersion,
-    /// The same generation as the latest copy, with different content: two clients
-    /// applied the object at once and each wrote it to some of the nodes.
     Diverged,
 }
 
@@ -1013,8 +995,6 @@ mod tests {
         nodes.iter().map(|n| n.node_name.clone()).sorted().collect()
     }
 
-    /// Two clients wrote generation 4 with different content to different nodes: the
-    /// catalogue reports it rather than treating the copies as the same.
     #[test]
     fn same_generation_with_other_content_is_a_conflict() {
         let state = cluster(vec![
@@ -1024,7 +1004,6 @@ mod tests {
         ]);
         let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
         assert_eq!(items.len(), 1);
-        // the most recent write is the latest
         assert_eq!(items[0].object.manifest_hash, "bbb");
         assert_eq!(node_names(&items[0].nodes), vec!["node2"]);
         assert_eq!(items[0].conflict.len(), 1);
@@ -1034,7 +1013,6 @@ mod tests {
         assert_eq!(node_names(&c.nodes), vec!["node1", "node3"]);
     }
 
-    /// The latest copy is the most recent write whichever node is read first.
     #[test]
     fn diverged_latest_does_not_depend_on_node_order() {
         let state = cluster(vec![
@@ -1049,7 +1027,6 @@ mod tests {
         assert_eq!(node_names(&items[0].conflict[0].nodes), vec!["node2"]);
     }
 
-    /// A newer generation still wins over diverged copies of an older one.
     #[test]
     fn newer_generation_wins_over_diverged_copies() {
         let state = cluster(vec![
@@ -1060,7 +1037,6 @@ mod tests {
         let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
         assert_eq!(items[0].object.generation, 5);
         assert_eq!(node_names(&items[0].nodes), vec!["node3"]);
-        // Both older copies are kept, as one lesser-generation conflict.
         assert_eq!(items[0].conflict.len(), 1);
         let c = &items[0].conflict[0];
         assert_eq!(c.reason, ConflictReason::LesserVersion);
@@ -1068,7 +1044,6 @@ mod tests {
         assert_eq!(node_names(&c.nodes), vec!["node1", "node2"]);
     }
 
-    /// A copy without a hash read first doesn't hide that the hashed copies diverged.
     #[test]
     fn copy_without_a_hash_read_first_does_not_hide_divergence() {
         let state = cluster(vec![
@@ -1078,7 +1053,6 @@ mod tests {
         ]);
         let items = state.catalogue(None, &[ResourceType::ConfigMap], Some("ns"), Some("app"));
         assert_eq!(items[0].object.manifest_hash, "bbb");
-        // the hash-less copy isn't reported, and counts with the latest
         assert_eq!(node_names(&items[0].nodes), vec!["node1", "node3"]);
         assert_eq!(items[0].conflict.len(), 1);
         let c = &items[0].conflict[0];
@@ -1087,7 +1061,6 @@ mod tests {
         assert_eq!(node_names(&c.nodes), vec!["node2"]);
     }
 
-    /// A copy without a hash is never reported as diverged, whatever order nodes are read in.
     #[test]
     fn copy_without_a_hash_is_never_reported_as_diverged() {
         for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
@@ -1118,7 +1091,6 @@ mod tests {
         }
     }
 
-    /// With equal write times, the latest doesn't depend on which node is read first.
     #[test]
     fn tied_write_times_pick_the_same_latest_in_any_order() {
         let at = chrono::Local::now();
@@ -1143,7 +1115,6 @@ mod tests {
         assert_eq!(latest(&a), latest(&b));
     }
 
-    /// Copies without a hash can't be compared, so they're taken as the same.
     #[test]
     fn copies_without_a_hash_do_not_diverge() {
         let state = cluster(vec![

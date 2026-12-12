@@ -324,8 +324,7 @@ impl DefaultScheduler {
     }
 
     /// The generation for a record hashed as `new_hash`: the latest copy's when its content
-    /// is the same (or the same as a copy that diverged from it at that generation), one
-    /// past it when it changed. Without a copy, `incoming` (the generation
+    /// is the same, one past it when it changed. Without a copy, `incoming` (the generation
     /// the manifest already has, eg one copied to a new node) or 1. Records are written only to
     /// nodes whose copy differs, so bumping on every apply would leave identical copies on
     /// the other nodes looking a generation behind.
@@ -334,8 +333,6 @@ impl DefaultScheduler {
         new_hash: &str,
         incoming: Option<i64>,
     ) -> i64 {
-        // copies diverged by a concurrent apply share the latest generation; applying any of
-        // them again keeps it, so the nodes that hold it stay unchanged and the rest catch up
         let held_at_latest = |e: &CatalogueItem| {
             e.object.manifest_hash == new_hash
                 || e.conflict.iter().any(|c| {
@@ -6836,8 +6833,6 @@ volumes:
         );
     }
 
-    /// Two applies at once left generation 3 with different content on each node. Applying
-    /// either content again keeps generation 3, so the nodes agree on content and generation.
     #[test]
     fn diverged_configmap_converges_at_its_generation() {
         let cm = fixed_up(CONFIGMAP).remove(0);
@@ -6863,8 +6858,6 @@ volumes:
         }
     }
 
-    /// A copy without a hash read first doesn't stop diverged copies converging at their
-    /// generation.
     #[test]
     fn diverged_configmap_converges_past_a_copy_without_a_hash() {
         let cm = fixed_up(CONFIGMAP).remove(0);
@@ -6893,7 +6886,6 @@ volumes:
         }
     }
 
-    /// New content over diverged copies goes past their generation on every node.
     #[test]
     fn new_content_over_diverged_configmap_gets_the_next_generation() {
         let cm = fixed_up(CONFIGMAP).remove(0);
