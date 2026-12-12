@@ -69,7 +69,7 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
         let conns = conns.ok_or("failed to get cluster connections".to_string())?;
 
         let scope = InfoScope::placing(std::slice::from_ref(&resource_type));
-        let _lease = crate::write_lease::WriteLease::unless_dry_run(
+        let lease = crate::write_lease::WriteLease::unless_dry_run(
             &conns,
             "skate rollout restart",
             args.dry_run,
@@ -101,7 +101,15 @@ impl<D: RolloutDeps + RefreshDeps> Rollout<D> {
             }
         }
 
-        crate::api::restart(&conns, state, &resource_type, &targets, args.dry_run).await
+        crate::api::restart(
+            &conns,
+            state,
+            &resource_type,
+            &targets,
+            args.dry_run,
+            lease.as_ref().map(|l| l.watch()),
+        )
+        .await
     }
 }
 

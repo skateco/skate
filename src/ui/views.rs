@@ -777,7 +777,7 @@ fn applied_manifest(
         }
         _ => {
             let stored = state
-                .catalogue(None, &[kind.resource_type()], Some(namespace), Some(name))
+                .quiet_catalogue(&[kind.resource_type()], Some(namespace), Some(name))
                 .into_iter()
                 .find(|c| c.object.name.name == name)
                 .and_then(|c| c.object.manifest.clone())
@@ -1011,6 +1011,32 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
                 detail: message.clone(),
                 href: Some(Listing::Nodes.url(selected)),
                 tone: "bad",
+            },
+            api::Attention::Copies {
+                resource,
+                namespace,
+                name,
+                message,
+            } => AttentionItem {
+                title: format!("{resource} {namespace}/{name} differs between nodes"),
+                detail: format!("{message}. Apply it again to make the nodes agree"),
+                href: Kind::ALL
+                    .into_iter()
+                    .find(|k| k.resource_type().to_string() == *resource)
+                    .map(|k| {
+                        format!(
+                            "/view/{}{}",
+                            detail_path(k, namespace, name),
+                            namespace_query(selected)
+                        )
+                    }),
+                tone: "warn",
+            },
+            api::Attention::Unpinned { nodes } => AttentionItem {
+                title: format!("SSH host keys aren't pinned for {}", nodes.join(", ")),
+                detail: "Run skate cluster pin-host-keys, then restart skate ui".to_string(),
+                href: Some(Listing::Nodes.url(selected)),
+                tone: "warn",
             },
             api::Attention::Pod {
                 namespace,
@@ -1365,6 +1391,49 @@ mod tests {
         );
         assert_eq!(v.attention[1].tone, "warn");
         assert_eq!(v.attention_more, "And 4 more.");
+    }
+
+    #[test]
+    fn diverged_copies_and_unpinned_keys_link_to_their_pages() {
+        let o = api::Overview {
+            attention: vec![
+                api::Attention::Copies {
+                    resource: "deployment".to_string(),
+                    namespace: "web".to_string(),
+                    name: "api".to_string(),
+                    message: "api.web on n2 has different content".to_string(),
+                },
+                api::Attention::Copies {
+                    resource: "secret".to_string(),
+                    namespace: "web".to_string(),
+                    name: "creds".to_string(),
+                    message: "creds.web on n2 has different content".to_string(),
+                },
+                api::Attention::Unpinned {
+                    nodes: vec!["n1".to_string(), "n2".to_string()],
+                },
+            ],
+            ..Default::default()
+        };
+        let v = overview_view(&o, "web");
+        assert_eq!(
+            v.attention[0].title,
+            "deployment web/api differs between nodes"
+        );
+        assert_eq!(
+            v.attention[0].href.as_deref(),
+            Some("/view/deployment/web/api?namespace=web")
+        );
+        assert_eq!(v.attention[1].href, None);
+        assert_eq!(
+            v.attention[2].title,
+            "SSH host keys aren't pinned for n1, n2"
+        );
+        assert_eq!(
+            v.attention[2].href.as_deref(),
+            Some("/cluster/nodes?namespace=web")
+        );
+        assert!(v.attention.iter().all(|a| a.tone == "warn"));
     }
 
     #[test]

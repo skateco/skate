@@ -4,6 +4,7 @@ use super::{Filter, cronjobs, daemonsets, deployments, node_summaries};
 use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
 use crate::util::SkateLabels;
+use itertools::Itertools;
 use serde::Serialize;
 
 /// The most needs-attention items an overview lists; the rest are only counted.
@@ -93,6 +94,15 @@ pub(crate) enum Attention {
         name: String,
         message: String,
     },
+    Copies {
+        resource: String,
+        namespace: String,
+        name: String,
+        message: String,
+    },
+    Unpinned {
+        nodes: Vec<String>,
+    },
     Pod {
         namespace: String,
         name: String,
@@ -105,6 +115,7 @@ pub(crate) enum Attention {
 pub(crate) struct RefreshOutcome<'a> {
     pub error: Option<&'a str>,
     pub connect_errors: Option<&'a str>,
+    pub unpinned: &'a [String],
 }
 
 /// The overview of `state`. Pod and workload figures follow `filter`; node figures and
@@ -186,6 +197,12 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
                 message: n.message.clone(),
             }),
     );
+    attention.extend(diverged_copies(state, filter));
+    if !refresh.unpinned.is_empty() {
+        attention.push(Attention::Unpinned {
+            nodes: refresh.unpinned.to_vec(),
+        });
+    }
     attention.extend(
         pods.iter()
             .filter(|p| needs_attention(p))
@@ -214,6 +231,33 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
 
 /// Whether a pod is in trouble: failed or degraded, or stopped without being a CronJob's,
 /// whose pods normally end that way.
+fn diverged_copies(state: &ClusterState, filter: &Filter) -> Vec<Attention> {
+    state
+        .quiet_catalogue(&[], None, None)
+        .into_iter()
+        .filter(|c| !c.conflict.is_empty())
+        .filter(|c| {
+            let n = &c.object.name;
+            filter.matches(&n.namespace, &n.name, &n.name)
+        })
+        .map(|c| {
+            (
+                c.object.name.namespace.clone(),
+                c.object.resource_type.to_string(),
+                c.object.name.name.clone(),
+                c.conflict.iter().map(|r| r.to_string()).join("; "),
+            )
+        })
+        .sorted()
+        .map(|(namespace, resource, name, message)| Attention::Copies {
+            resource,
+            namespace,
+            name,
+            message,
+        })
+        .collect()
+}
+
 fn needs_attention(pod: &PodmanPodInfo) -> bool {
     match pod.status {
         PodmanPodStatus::Error | PodmanPodStatus::Dead | PodmanPodStatus::Degraded => true,
@@ -477,6 +521,7 @@ mod tests {
         let refresh = RefreshOutcome {
             error: Some("timed out"),
             connect_errors: Some("n3: refused"),
+            ..Default::default()
         };
         let o = overview(&s, &all(), refresh);
         assert_eq!(o.attention.len(), ATTENTION_LIMIT);
@@ -504,8 +549,95 @@ mod tests {
         let refresh = RefreshOutcome {
             error: Some(""),
             connect_errors: Some(""),
+            ..Default::default()
         };
         let o = overview(&state(vec![node_state("n1")]), &all(), refresh);
         assert!(o.attention.is_empty());
+    }
+
+    fn with_configmap(mut n: NodeState, namespace: &str, generation: i64, hash: &str) -> NodeState {
+        let si = n.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+        si.resources.push(crate::object_list_item::ObjectListItem {
+            name: format!("app.{namespace}").as_str().into(),
+            resource_type: crate::skatelet::database::resource::ResourceType::ConfigMap,
+            generation,
+            manifest_hash: hash.to_string(),
+            ..Default::default()
+        });
+        n
+    }
+
+    #[test]
+    fn copies_that_disagree_need_attention_in_the_filtered_namespace() {
+        let s = state(vec![
+            with_configmap(
+                with_configmap(node_state("n1"), "web", 4, "aaa"),
+                "db",
+                2,
+                "x",
+            ),
+            with_configmap(
+                with_configmap(node_state("n2"), "web", 4, "bbb"),
+                "db",
+                1,
+                "y",
+            ),
+            with_configmap(node_state("n3"), "api", 3, "same"),
+        ]);
+        let copies: Vec<(String, String, String)> = overview(&s, &all(), RefreshOutcome::default())
+            .attention
+            .into_iter()
+            .filter_map(|a| match a {
+                Attention::Copies {
+                    resource,
+                    namespace,
+                    name,
+                    ..
+                } => Some((resource, namespace, name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copies,
+            vec![
+                ("configmap".into(), "db".into(), "app".into()),
+                ("configmap".into(), "web".into(), "app".into()),
+            ]
+        );
+
+        let web = Filter {
+            namespace: Some("web".to_string()),
+            name: None,
+        };
+        let o = overview(&s, &web, RefreshOutcome::default());
+        assert_eq!(o.attention.len(), 1);
+        let Attention::Copies { message, .. } = &o.attention[0] else {
+            panic!("expected copies, got {:?}", o.attention[0]);
+        };
+        assert!(
+            message.contains("different content at the latest generation (4)"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unpinned_nodes_need_attention_after_nodes_and_before_pods() {
+        let s = state(vec![with_pods(
+            node_state("n1"),
+            vec![pod("bad", "web", PodmanPodStatus::Error, &[])],
+        )]);
+        let unpinned = vec!["n1".to_string(), "n2".to_string()];
+        let refresh = RefreshOutcome {
+            unpinned: &unpinned,
+            ..Default::default()
+        };
+        let o = overview(&s, &all(), refresh);
+        assert_eq!(
+            o.attention[0],
+            Attention::Unpinned {
+                nodes: vec!["n1".to_string(), "n2".to_string()]
+            }
+        );
+        assert!(matches!(&o.attention[1], Attention::Pod { name, .. } if name == "bad"));
     }
 }
