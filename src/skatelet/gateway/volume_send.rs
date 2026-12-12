@@ -93,6 +93,9 @@ impl VolumeSend {
         if !valid_user(&target.user) {
             return Err(format!("invalid target user {:?}", target.user));
         }
+        if let Some(line) = &target.host_key {
+            crate::host_key::parse(line)?;
+        }
         if !check_only && (keys.is_empty() || keys.len() > MAX_KEYS) {
             return Err(format!(
                 "a volume send needs 1 to {} public keys, got {}",
@@ -476,34 +479,61 @@ pub(crate) trait TargetConnector: Send + Sync {
 
 /// Connects with russh.
 ///
-/// The target's host key isn't checked, as the CLI doesn't check node host keys either
-/// (design D5 lists the risk).
 pub(crate) struct RusshConnector;
 
-struct AnyHostKey;
+struct PinnedHostKey {
+    pinned: Option<PublicKey>,
+    refused: Arc<std::sync::Mutex<Option<String>>>,
+}
 
-impl russh::client::Handler for AnyHostKey {
+impl russh::client::Handler for PinnedHostKey {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, _key: &PublicKey) -> Result<bool, Self::Error> {
-        Ok(true)
+    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+        match &self.pinned {
+            None => Ok(true),
+            Some(pinned) if crate::host_key::matches(pinned, key) => Ok(true),
+            Some(_) => {
+                *self.refused.lock().unwrap() = Some(crate::host_key::fingerprint(key));
+                Ok(false)
+            }
+        }
     }
 }
 
 impl RusshConnector {
-    async fn handshake(target: &SendTarget) -> Result<russh::client::Handle<AnyHostKey>, String> {
+    async fn handshake(
+        target: &SendTarget,
+    ) -> Result<russh::client::Handle<PinnedHostKey>, String> {
         let config = Arc::new(russh::client::Config {
             inactivity_timeout: Some(Duration::from_secs(120)),
             keepalive_interval: Some(Duration::from_secs(15)),
             ..Default::default()
         });
-        tokio::time::timeout(
+        let pinned = target
+            .host_key
+            .as_deref()
+            .map(crate::host_key::parse)
+            .transpose()?;
+        let refused = Arc::new(std::sync::Mutex::new(None));
+        let handler = PinnedHostKey {
+            pinned,
+            refused: refused.clone(),
+        };
+        let result = tokio::time::timeout(
             CONNECT_TIMEOUT,
-            russh::client::connect(config, (target.host.as_str(), target.port), AnyHostKey),
+            russh::client::connect(config, (target.host.as_str(), target.port), handler),
         )
         .await
-        .map_err(|_| format!("no answer within {}s", CONNECT_TIMEOUT.as_secs()))?
-        .map_err(|e| e.to_string())
+        .map_err(|_| format!("no answer within {}s", CONNECT_TIMEOUT.as_secs()))?;
+        if let Some(presented) = refused.lock().unwrap().take() {
+            return Err(crate::host_key::changed_message(
+                &target.node,
+                target.host_key.as_deref().unwrap_or_default(),
+                &presented,
+            ));
+        }
+        result.map_err(|e| e.to_string())
     }
 }
 
@@ -555,7 +585,7 @@ impl TargetConnector for RusshConnector {
 }
 
 struct RusshTransport {
-    handle: russh::client::Handle<AnyHostKey>,
+    handle: russh::client::Handle<PinnedHostKey>,
 }
 
 #[async_trait]
@@ -685,5 +715,180 @@ impl ChunkSource for ExportSource {
         }
         self.bytes += n as u64;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod host_key_tests {
+    use super::*;
+    use russh::keys::PrivateKey;
+
+    #[derive(Clone, Default)]
+    struct Server {
+        logins: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Server {
+        fn attempted(&self) {
+            self.logins
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl russh::server::Handler for Server {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::reject())
+        }
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _: &str,
+            _: &russh::keys::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: &russh::keys::PublicKey,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.attempted();
+            Ok(russh::server::Auth::Accept)
+        }
+    }
+
+    async fn ssh_server(seed: u8) -> u16 {
+        ssh_server_counting(seed).await.0
+    }
+
+    async fn ssh_server_counting(seed: u8) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let handler = Server::default();
+        let logins = handler.logins.clone();
+        let key: PrivateKey =
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into();
+        let config = Arc::new(russh::server::Config {
+            keys: vec![key],
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let config = config.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = russh::server::run_stream(config, stream, handler).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+        (port, logins)
+    }
+
+    fn target(port: u16, pinned: Option<u8>) -> SendTarget {
+        SendTarget {
+            node: "slim".into(),
+            host: "127.0.0.1".into(),
+            port,
+            user: "skate-deploy".into(),
+            host_key: pinned.map(|s| crate::host_key::encode(&crate::host_key::test_key(s))),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_the_key_the_server_presents() {
+        let port = ssh_server(7).await;
+        let key = crate::host_key::fetch("127.0.0.1", port).await.unwrap();
+        assert!(crate::host_key::matches(
+            &crate::host_key::test_key(7),
+            &key
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_target_presenting_its_pinned_key_is_accepted() {
+        let port = ssh_server(7).await;
+        RusshConnector.probe(&target(port, Some(7))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_target_with_no_pinned_key_is_accepted() {
+        let port = ssh_server(7).await;
+        RusshConnector.probe(&target(port, None)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_target_presenting_another_key_is_refused() {
+        let port = ssh_server(7).await;
+        let err = RusshConnector
+            .probe(&target(port, Some(8)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("has changed"), "{err}");
+        assert!(
+            err.contains(&crate::host_key::fingerprint(&crate::host_key::test_key(7))),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cli_refuses_a_node_presenting_another_key() {
+        use crate::node_client::NodeClient;
+        use std::sync::atomic::Ordering;
+        let (port, logins) = ssh_server_counting(7).await;
+        let client: PrivateKey =
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[42; 32]).into();
+        let key_file = std::env::temp_dir().join(format!(
+            "skate-test-login-key-{}-{}",
+            std::process::id(),
+            port
+        ));
+        std::fs::write(
+            &key_file,
+            client
+                .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        let node = |pinned: u8| crate::config::Node {
+            name: "slim".into(),
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            user: Some("skate-deploy".into()),
+            key: Some(key_file.to_string_lossy().into_owned()),
+            host_key: Some(crate::host_key::encode(&crate::host_key::test_key(pinned))),
+            ..Default::default()
+        };
+
+        let connected = crate::node_client::RealSsh::connect(&node(7)).await;
+        assert!(connected.is_ok(), "{:?}", connected.err().map(|e| e.error));
+        assert!(
+            logins.load(Ordering::SeqCst) > 0,
+            "the pinned key should log in"
+        );
+
+        logins.store(0, Ordering::SeqCst);
+        let err = crate::node_client::RealSsh::connect(&node(8))
+            .await
+            .err()
+            .unwrap();
+        let _ = std::fs::remove_file(&key_file);
+        assert!(err.error.contains("has changed"), "{}", err.error);
+        assert!(
+            err.error
+                .contains(&crate::host_key::fingerprint(&crate::host_key::test_key(7))),
+            "{}",
+            err.error
+        );
+        assert_eq!(
+            logins.load(Ordering::SeqCst),
+            0,
+            "no login may be attempted against a node presenting another key"
+        );
     }
 }

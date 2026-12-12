@@ -185,6 +185,7 @@ mod tests {
             host: "10.0.0.2".into(),
             port: 22,
             user: "skate-deploy".into(),
+            host_key: None,
         }
     }
 

@@ -141,6 +141,7 @@ pub struct DeployEndpoint {
     pub user: String,
     /// The deploy private key file, if one is configured; the ssh-agent otherwise.
     pub key: Option<String>,
+    pub host_key: Option<String>,
 }
 
 impl DeployEndpoint {
@@ -159,6 +160,7 @@ impl DeployEndpoint {
                 .clone()
                 .unwrap_or_else(|| crate::node_spec::DEPLOY_USER.to_string()),
             key: node.key.clone().filter(|k| !k.trim().is_empty()),
+            host_key: node.host_key.clone(),
         }
     }
 }
@@ -650,6 +652,19 @@ impl HostInfo {
 }
 
 impl RealSsh {
+    async fn host_key_error(node: &str, host: &str, port: u16, pinned: &str) -> Option<String> {
+        let presented = crate::host_key::fetch(host, port).await.ok()?;
+        let pinned_key = crate::host_key::parse(pinned).ok()?;
+        if crate::host_key::matches(&pinned_key, &presented) {
+            return None;
+        }
+        Some(crate::host_key::changed_message(
+            node,
+            pinned,
+            &crate::host_key::fingerprint(&presented),
+        ))
+    }
+
     fn admin_transport(&self) -> Self {
         let mut transport = self.clone();
         if let Some(client) = &self.admin_client {
@@ -820,21 +835,45 @@ impl NodeClient for RealSsh {
         };
 
         let timeout = Duration::from_secs(5);
+        let port = node.port.unwrap_or(22);
+
+        let server_check =
+            match node.host_key.as_deref() {
+                Some(pinned) => ServerCheckMethod::PublicKey(
+                    crate::host_key::base64_part(pinned).map_err(|e| NodeClientError {
+                        node_name: node.name.clone(),
+                        error: e,
+                    })?,
+                ),
+                None => {
+                    crate::host_key::warn_unpinned(&node.name);
+                    ServerCheckMethod::NoCheck
+                }
+            };
 
         let result = tokio::time::timeout(
             timeout,
             Client::connect(
-                (&*node.host, node.port.unwrap_or(22)),
+                (&*node.host, port),
                 node.user.clone().unwrap_or(String::from("")).as_str(),
                 auth_method,
-                ServerCheckMethod::NoCheck,
+                server_check,
             ),
         )
         .await;
 
-        let result: Result<_, Box<dyn Error>> = match result {
-            Ok(r2) => r2.map_err(|e| e.into()),
-            _ => Err(anyhow!("timeout").into()),
+        let result: Result<_, String> = match result {
+            Ok(r2) => r2.map_err(|e| e.to_string()),
+            _ => Err("timeout".to_string()),
+        };
+
+        let result = match (result, node.host_key.as_deref()) {
+            (Err(e), Some(pinned)) => {
+                Err(Self::host_key_error(&node.name, &node.host, port, pinned)
+                    .await
+                    .unwrap_or(e))
+            }
+            (r, _) => r,
         };
 
         let ssh_client = result.map_err(|e| NodeClientError {
@@ -1120,6 +1159,7 @@ impl Node {
             admin_user: self.admin_user.clone(),
             admin_key: self.admin_key.clone(),
             transfer_rate: self.transfer_rate.clone(),
+            host_key: self.host_key.clone(),
         }
     }
 

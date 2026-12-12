@@ -64,6 +64,9 @@ pub trait SshManager: Send + Sync {
     ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
         self.cluster_connect(cluster).await
     }
+    async fn fetch_host_key(&self, _node: &Node) -> Result<Option<russh::keys::PublicKey>, String> {
+        Ok(None)
+    }
 }
 
 pub struct RealSshManager {}
@@ -160,6 +163,11 @@ impl SshManager for RealSshManager {
         node: &Node,
     ) -> Result<Box<dyn NodeClient>, NodeClientError> {
         Self::_node_connect_admin(cluster, node).await
+    }
+    async fn fetch_host_key(&self, node: &Node) -> Result<Option<russh::keys::PublicKey>, String> {
+        crate::host_key::fetch(&node.host, node.port.unwrap_or(22))
+            .await
+            .map(Some)
     }
     async fn cluster_connect_admin(
         &self,

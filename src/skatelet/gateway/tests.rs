@@ -1424,6 +1424,7 @@ mod volume_send_tests {
                 host: host.into(),
                 port: 22,
                 user: "skate-deploy".into(),
+                host_key: None,
             },
             keys: vec![key.into()],
             check_only,

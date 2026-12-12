@@ -30,6 +30,31 @@ pub enum Commands {
         long_about = "Measure how fast each node sends to another, so moves of skate-movable volumes are estimated from a measurement. Each node sends 32 MiB to the fastest other node; the rates are saved in the cluster config."
     )]
     ProbeTransfer(ProbeTransferArgs),
+    #[command(
+        long_about = "Pin each node's SSH host key in the cluster config, so every later connection checks it. Nodes already pinned are left alone unless --replace is given. A key listed in ~/.ssh/known_hosts is pinned without asking; otherwise its fingerprint is shown for you to confirm."
+    )]
+    PinHostKeys(PinHostKeysArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PinHostKeysArgs {
+    #[arg(
+        long = "node",
+        long_help = "Pin only this node; repeat for more. Default: every node"
+    )]
+    pub nodes: Vec<String>,
+    #[arg(
+        long,
+        long_help = "Re-pin nodes that already have a key, after a node was reinstalled. A changed key is shown next to the pinned one and asked about."
+    )]
+    pub replace: bool,
+    #[arg(
+        long,
+        long_help = "The SHA256 fingerprint the key must have (SHA256:...), as `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints it on the node. Needs exactly one --node."
+    )]
+    pub host_key_fingerprint: Option<String>,
+    #[arg(short, long, long_help = "Pin keys without asking")]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -69,6 +94,84 @@ impl<D: ClusterDeps> Cluster<D> {
                 self.reschedule(args).await
             }
             Commands::ProbeTransfer(args) => self.probe_transfer(&global_args.config, args).await,
+            Commands::PinHostKeys(args) => self.pin_host_keys(&global_args.config, args).await,
+        }
+    }
+
+    pub async fn pin_host_keys(
+        &self,
+        config_args: &ConfigFileArgs,
+        args: PinHostKeysArgs,
+    ) -> Result<(), SkateError> {
+        let mut config = Config::load(Some(config_args.skateconfig.clone()))?;
+        let mut cluster = config.active_cluster(config_args.context.clone())?.clone();
+        for n in &args.nodes {
+            if !cluster.nodes.iter().any(|c| c.name == *n) {
+                return Err(format!("node {} is not in cluster {}", n, cluster.name).into());
+            }
+        }
+        if args.host_key_fingerprint.is_some() && args.nodes.len() != 1 {
+            return Err("--host-key-fingerprint needs exactly one --node"
+                .to_string()
+                .into());
+        }
+
+        let mgr = self.deps.get();
+        let mut errors = vec![];
+        let mut changed = false;
+        for node in cluster.nodes.iter_mut() {
+            if !args.nodes.is_empty() && !args.nodes.contains(&node.name) {
+                continue;
+            }
+            if node.host_key.is_some() && !args.replace {
+                println!(
+                    "node {}: already pinned ({})",
+                    node.name,
+                    crate::host_key::fingerprint_of(node.host_key.as_deref().unwrap_or_default())
+                );
+                continue;
+            }
+            let presented = match mgr.fetch_host_key(node).await {
+                Ok(Some(k)) => k,
+                Ok(None) => continue,
+                Err(e) => {
+                    errors.push(format!("node {}: {}", node.name, e));
+                    continue;
+                }
+            };
+            let ask = |prompt: &str| args.yes || crate::drain::ask(prompt);
+            let trust = match args.host_key_fingerprint.as_deref() {
+                Some(fp) => crate::host_key::Trust::Fingerprint(fp),
+                None => crate::host_key::Trust::Ask(&ask),
+            };
+            match crate::host_key::decide_for(
+                node,
+                node.host_key.as_deref(),
+                args.replace,
+                &presented,
+                trust,
+            ) {
+                Ok(line) => {
+                    let fp = crate::host_key::fingerprint(&presented);
+                    if node.host_key.as_deref() == Some(line.as_str()) {
+                        println!("node {}: unchanged ({})", node.name, fp);
+                    } else {
+                        println!("node {}: pinned {}", node.name, fp);
+                        node.host_key = Some(line);
+                        changed = true;
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if changed {
+            config.replace_cluster(&cluster)?;
+            config.persist(Some(config_args.skateconfig.clone()))?;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n").into())
         }
     }
 
@@ -348,5 +451,142 @@ mod tests {
         // node-1 already holds it unchanged; node-2 gets it
         assert_eq!(applied(&node1), 0);
         assert_eq!(applied(&node2), 1);
+    }
+
+    struct KeySsh {
+        key: russh::keys::PublicKey,
+    }
+
+    #[async_trait]
+    impl SshManager for KeySsh {
+        async fn node_connect(
+            &self,
+            _: &ClusterConfig,
+            _: &Node,
+        ) -> Result<Box<dyn NodeClient>, NodeClientError> {
+            panic!("pinning doesn't log in")
+        }
+        async fn cluster_connect(
+            &self,
+            _: &ClusterConfig,
+        ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
+            panic!("pinning doesn't log in")
+        }
+        async fn fetch_host_key(&self, _: &Node) -> Result<Option<russh::keys::PublicKey>, String> {
+            Ok(Some(self.key.clone()))
+        }
+    }
+
+    struct KeyDeps {
+        key: russh::keys::PublicKey,
+    }
+    impl With<dyn SshManager> for KeyDeps {
+        fn get(&self) -> Box<dyn SshManager> {
+            Box::new(KeySsh {
+                key: self.key.clone(),
+            })
+        }
+    }
+    impl RefreshDeps for KeyDeps {}
+    impl ClusterDeps for KeyDeps {}
+
+    fn config_file(test: &str, pinned: Option<String>) -> ConfigFileArgs {
+        let mut config = config();
+        config.clusters[0].nodes[0].host = "node-1.skate-test.invalid".to_string();
+        config.clusters[0].nodes[0].host_key = pinned;
+        let path =
+            std::env::temp_dir().join(format!("skate-pin-{}-{}.yaml", test, std::process::id()));
+        let path = path.display().to_string();
+        config.persist(Some(path.clone())).unwrap();
+        ConfigFileArgs {
+            skateconfig: path,
+            context: None,
+        }
+    }
+
+    fn pinned_key(args: &ConfigFileArgs) -> Option<String> {
+        Config::load(Some(args.skateconfig.clone()))
+            .unwrap()
+            .clusters[0]
+            .nodes[0]
+            .host_key
+            .clone()
+    }
+
+    fn pin_args(replace: bool, fingerprint: Option<String>) -> PinHostKeysArgs {
+        PinHostKeysArgs {
+            nodes: if fingerprint.is_some() {
+                vec!["node-1".to_string()]
+            } else {
+                vec![]
+            },
+            replace,
+            host_key_fingerprint: fingerprint,
+            yes: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn pin_host_keys_pins_an_unpinned_node() {
+        let key = crate::host_key::test_key(1);
+        let args = config_file("unpinned", None);
+        let cluster = Cluster {
+            deps: KeyDeps { key: key.clone() },
+        };
+        cluster
+            .pin_host_keys(&args, pin_args(false, None))
+            .await
+            .unwrap();
+        assert_eq!(pinned_key(&args), Some(crate::host_key::encode(&key)));
+    }
+
+    #[tokio::test]
+    async fn pin_host_keys_leaves_a_pinned_node_alone_without_replace() {
+        let old = crate::host_key::encode(&crate::host_key::test_key(1));
+        let args = config_file("pinned", Some(old.clone()));
+        let cluster = Cluster {
+            deps: KeyDeps {
+                key: crate::host_key::test_key(2),
+            },
+        };
+        cluster
+            .pin_host_keys(&args, pin_args(false, None))
+            .await
+            .unwrap();
+        assert_eq!(pinned_key(&args), Some(old));
+    }
+
+    #[tokio::test]
+    async fn pin_host_keys_replaces_a_changed_key_with_replace() {
+        let new = crate::host_key::test_key(2);
+        let args = config_file(
+            "replace",
+            Some(crate::host_key::encode(&crate::host_key::test_key(1))),
+        );
+        let cluster = Cluster {
+            deps: KeyDeps { key: new.clone() },
+        };
+        cluster
+            .pin_host_keys(&args, pin_args(true, None))
+            .await
+            .unwrap();
+        assert_eq!(pinned_key(&args), Some(crate::host_key::encode(&new)));
+    }
+
+    #[tokio::test]
+    async fn pin_host_keys_refuses_a_key_with_another_fingerprint() {
+        let args = config_file("fingerprint", None);
+        let cluster = Cluster {
+            deps: KeyDeps {
+                key: crate::host_key::test_key(2),
+            },
+        };
+        let expected = crate::host_key::fingerprint(&crate::host_key::test_key(1));
+        let err = cluster
+            .pin_host_keys(&args, pin_args(false, Some(expected)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not the expected"), "{err}");
+        assert_eq!(pinned_key(&args), None);
     }
 }

@@ -71,6 +71,8 @@ pub struct Node {
     /// How fast this node sends to other nodes, from `skate cluster probe-transfer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_rate: Option<TransferRate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
 }
 
 /// A node's probed transfer rate (openspec change `add-movable-storage-class`, design D1).

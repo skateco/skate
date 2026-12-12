@@ -169,6 +169,7 @@ impl NodeTransfer {
                 host: endpoint.host.clone(),
                 port: endpoint.port,
                 user: endpoint.user.clone(),
+                host_key: endpoint.host_key.clone(),
             },
             keys,
             check_only,
@@ -688,6 +689,7 @@ mod tests {
             port: 2222,
             user: "skate-deploy".into(),
             key: key.map(|k| k.display().to_string()),
+            host_key: None,
         }
     }
 
@@ -739,6 +741,7 @@ mod tests {
                     host: "10.0.0.2".into(),
                     port: 2222,
                     user: "skate-deploy".into(),
+                    host_key: None,
                 },
                 keys: vec![key.public_key().to_openssh().unwrap()],
                 check_only: false,

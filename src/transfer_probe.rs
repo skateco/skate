@@ -75,6 +75,7 @@ pub async fn probe(
             host: endpoint.host.clone(),
             port: endpoint.port,
             user: endpoint.user.clone(),
+            host_key: endpoint.host_key.clone(),
         },
         keys: signer.public_keys(),
         bytes: PROBE_BYTES,
@@ -342,6 +343,7 @@ mod tests {
             port: 22,
             user: "skate-deploy".into(),
             key: Some(path.display().to_string()),
+            host_key: None,
         });
         let conns = NodeClients {
             clients: vec![Box::new(source.clone()), Box::new(target)],

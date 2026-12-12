@@ -130,8 +130,6 @@ pub struct SendVolume {
     pub volume: String,
 }
 
-/// Where a `VolumeSend` connects: the target node's name, its `peer_host`, SSH port and
-/// deploy user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendTarget {
@@ -139,6 +137,8 @@ pub struct SendTarget {
     pub host: String,
     pub port: u16,
     pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
 }
 
 /// Key of the `Event` frame carrying a [`SignRequest`].
