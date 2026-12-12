@@ -141,7 +141,6 @@ pub struct DeployEndpoint {
     pub user: String,
     /// The deploy private key file, if one is configured; the ssh-agent otherwise.
     pub key: Option<String>,
-    /// The node's pinned SSH host key, if any.
     pub host_key: Option<String>,
 }
 
@@ -653,7 +652,6 @@ impl HostInfo {
 }
 
 impl RealSsh {
-    /// If `host:port` presents a key other than `pinned`, the error saying so.
     async fn host_key_error(node: &str, host: &str, port: u16, pinned: &str) -> Option<String> {
         let presented = crate::host_key::fetch(host, port).await.ok()?;
         let pinned_key = crate::host_key::parse(pinned).ok()?;
@@ -869,7 +867,6 @@ impl NodeClient for RealSsh {
             _ => Err("timeout".to_string()),
         };
 
-        // A refused host key surfaces as a generic error; read the key to say so plainly.
         let result = match (result, node.host_key.as_deref()) {
             (Err(e), Some(pinned)) => {
                 Err(Self::host_key_error(&node.name, &node.host, port, pinned)

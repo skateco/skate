@@ -1,9 +1,3 @@
-//! Pinned SSH host keys (openspec change `pin-node-host-keys`).
-//!
-//! Each node's host key is stored in the cluster config as an OpenSSH public key line.
-//! The CLI checks it on every connection, and passes it to a source node for a volume
-//! move so the source checks the target too. A node without a pinned key is still
-//! reached, with a warning, until `skate cluster pin-host-keys` pins it.
 use russh::keys::{HashAlg, PublicKey};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,12 +5,10 @@ use std::time::Duration;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Parses a pinned key: `<type> <base64> [comment]`.
 pub fn parse(line: &str) -> Result<PublicKey, String> {
     PublicKey::from_openssh(line.trim()).map_err(|e| format!("invalid host key {:?}: {}", line, e))
 }
 
-/// The form a key is pinned in: `<type> <base64>`, without a comment.
 pub fn encode(key: &PublicKey) -> String {
     let mut key = key.clone();
     key.set_comment("");
@@ -25,25 +17,20 @@ pub fn encode(key: &PublicKey) -> String {
         .unwrap_or_default()
 }
 
-/// `SHA256:...`, as `ssh` and `ssh-keygen -l` show it.
 pub fn fingerprint(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
 
-/// The fingerprint of a pinned key line, or the line itself if it doesn't parse.
 pub fn fingerprint_of(line: &str) -> String {
     parse(line)
         .map(|k| fingerprint(&k))
         .unwrap_or_else(|_| line.to_string())
 }
 
-/// Whether `presented` is the key `pinned` names. Comments don't count.
 pub fn matches(pinned: &PublicKey, presented: &PublicKey) -> bool {
     pinned.key_data() == presented.key_data()
 }
 
-/// The base64 part of a pinned key line, as async-ssh2-tokio's `ServerCheckMethod::PublicKey`
-/// wants it.
 pub fn base64_part(line: &str) -> Result<String, String> {
     let key = parse(line)?;
     let encoded = encode(&key);
@@ -54,7 +41,6 @@ pub fn base64_part(line: &str) -> Result<String, String> {
         .ok_or_else(|| format!("invalid host key {:?}", line))
 }
 
-/// Reads the host key `host:port` presents, without logging in.
 pub async fn fetch(host: &str, port: u16) -> Result<PublicKey, String> {
     struct Capture(Arc<Mutex<Option<PublicKey>>>);
 
@@ -63,7 +49,6 @@ pub async fn fetch(host: &str, port: u16) -> Result<PublicKey, String> {
 
         async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
             *self.0.lock().unwrap() = Some(key.clone());
-            // Ends the handshake: the key is all that's needed.
             Ok(false)
         }
     }
@@ -93,14 +78,10 @@ pub async fn fetch(host: &str, port: u16) -> Result<PublicKey, String> {
     }
 }
 
-/// What the user's `~/.ssh/known_hosts` says about a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KnownHosts {
-    /// It lists this key for the host.
     Match,
-    /// It lists a different key for the host.
     Changed,
-    /// It doesn't list the host, or can't be read.
     Absent,
 }
 
@@ -113,22 +94,11 @@ pub fn check_known_hosts(host: &str, port: u16, key: &PublicKey) -> KnownHosts {
     }
 }
 
-/// How a key that isn't pinned yet may be accepted.
 pub enum Trust<'a> {
-    /// Only if its fingerprint is this one (`--host-key-fingerprint`).
     Fingerprint(&'a str),
-    /// If known_hosts lists it; otherwise if `confirm` says so, after showing it.
     Ask(&'a dyn Fn(&str) -> bool),
 }
 
-/// Decides which key to pin for a node, given the key it presented.
-///
-/// - Already pinned and `replace` unset: the presented key must match.
-/// - Pinned and `replace` set, or not pinned: the presented key is accepted if it
-///   matches the expected fingerprint, or known_hosts lists it, or the user confirms it.
-///   A known_hosts entry with a different key refuses it.
-///
-/// Returns the key line to store.
 pub fn decide(
     node: &str,
     pinned: Option<&str>,
@@ -161,8 +131,6 @@ pub fn decide(
             }
         }
         Trust::Ask(confirm) => match known_hosts {
-            // A pin being replaced is always shown next to the new key and asked about,
-            // even when known_hosts already lists the new key.
             KnownHosts::Match if pinned.is_none() => Ok(encode(presented)),
             KnownHosts::Changed => Err(format!(
                 "node {} presented host key {}, but ~/.ssh/known_hosts lists a different key for it. \
@@ -193,7 +161,6 @@ pub fn decide(
     }
 }
 
-/// [`decide`] for a config node, looking it up in `~/.ssh/known_hosts` first.
 pub fn decide_for(
     node: &crate::config::Node,
     pinned: Option<&str>,
@@ -211,10 +178,6 @@ pub fn decide_for(
     decide(&node.name, pinned, replace, presented, known, trust)
 }
 
-/// After a reinstall known_hosts usually still lists the old key. When `replace` is set and
-/// the key known_hosts lists is the pinned one being replaced, known_hosts says nothing about
-/// the presented key, so it's treated as not listing the host. `lookup` checks a key against
-/// known_hosts.
 fn known_hosts_for_replace(
     known: KnownHosts,
     pinned: Option<&str>,
@@ -230,8 +193,6 @@ fn known_hosts_for_replace(
     }
 }
 
-/// Asks on a terminal. Without one (scripts, CI) accepts, as `ssh -o
-/// StrictHostKeyChecking=accept-new` does, and says so.
 pub fn ask_or_accept(prompt: &str) -> bool {
     use std::io::IsTerminal;
     if std::io::stdin().is_terminal() {
@@ -247,7 +208,6 @@ pub fn ask_or_accept(prompt: &str) -> bool {
     }
 }
 
-/// The error for a node whose key differs from the pinned one.
 pub fn changed_message(node: &str, pinned: &str, presented_fp: &str) -> String {
     format!(
         "the SSH host key of node {} has changed: pinned {}, presented {}. \
@@ -260,7 +220,6 @@ pub fn changed_message(node: &str, pinned: &str, presented_fp: &str) -> String {
     )
 }
 
-/// Warns, once per node per command, that a node has no pinned key.
 pub fn warn_unpinned(node: &str) {
     static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let first = WARNED
@@ -277,7 +236,6 @@ pub fn warn_unpinned(node: &str) {
     }
 }
 
-/// A fixed ed25519 public key per `seed`, for tests.
 #[cfg(test)]
 pub(crate) fn test_key(seed: u8) -> PublicKey {
     let private: russh::keys::PrivateKey =
@@ -290,7 +248,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    /// A new key each call.
     fn key() -> PublicKey {
         static SEED: AtomicU8 = AtomicU8::new(1);
         test_key(SEED.fetch_add(1, Ordering::Relaxed))
@@ -400,7 +357,6 @@ mod tests {
             fingerprint(&new).replace(['/', '+', ':'], "_")
         ));
         std::fs::write(&known_hosts, format!("10.9.8.7 {}\n", encode(&old))).unwrap();
-        // The same lookup decide_for makes, pointed at a file instead of ~/.ssh.
         let lookup = |k: &PublicKey| match russh::keys::check_known_hosts_path(
             "10.9.8.7",
             22,
@@ -417,7 +373,6 @@ mod tests {
             known_hosts_for_replace(lookup(&new), Some(&encode(&old)), true, lookup),
             KnownHosts::Absent
         );
-        // A third key in known_hosts still refuses.
         let other = key();
         let lookup_other = |k: &PublicKey| {
             if matches(k, &other) {
@@ -430,7 +385,6 @@ mod tests {
             known_hosts_for_replace(KnownHosts::Changed, Some(&encode(&old)), true, lookup_other),
             KnownHosts::Changed
         );
-        // Without --replace nothing changes.
         assert_eq!(
             known_hosts_for_replace(lookup(&new), Some(&encode(&old)), false, lookup),
             KnownHosts::Changed
@@ -503,7 +457,6 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_reports_an_unreachable_host() {
-        // Port 1 on localhost: nothing listens there.
         let err = fetch("127.0.0.1", 1).await.unwrap_err();
         assert!(err.contains("127.0.0.1:1"), "{err}");
     }

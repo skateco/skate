@@ -64,8 +64,6 @@ pub trait SshManager: Send + Sync {
     ) -> (Option<NodeClients>, Option<NodeClientErrors>) {
         self.cluster_connect(cluster).await
     }
-    /// The SSH host key `node` presents at its `host` and `port`, read without logging
-    /// in. `None` where keys can't be read (test doubles), so pinning is skipped.
     async fn fetch_host_key(&self, _node: &Node) -> Result<Option<russh::keys::PublicKey>, String> {
         Ok(None)
     }

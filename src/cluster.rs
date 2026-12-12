@@ -98,8 +98,6 @@ impl<D: ClusterDeps> Cluster<D> {
         }
     }
 
-    /// Pins host keys (openspec change `pin-node-host-keys`). Saves the keys of the nodes
-    /// it could pin even if others failed, then fails naming those.
     pub async fn pin_host_keys(
         &self,
         config_args: &ConfigFileArgs,
@@ -455,7 +453,6 @@ mod tests {
         assert_eq!(applied(&node2), 1);
     }
 
-    /// Presents `key` as every node's host key; nothing else is used.
     struct KeySsh {
         key: russh::keys::PublicKey,
     }
@@ -493,10 +490,8 @@ mod tests {
     impl RefreshDeps for KeyDeps {}
     impl ClusterDeps for KeyDeps {}
 
-    /// Writes a one-node config, with `pinned` as its host key, to a fresh file.
     fn config_file(test: &str, pinned: Option<String>) -> ConfigFileArgs {
         let mut config = config();
-        // Not a real host, so ~/.ssh/known_hosts can't list it.
         config.clusters[0].nodes[0].host = "node-1.skate-test.invalid".to_string();
         config.clusters[0].nodes[0].host_key = pinned;
         let path =

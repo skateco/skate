@@ -130,8 +130,6 @@ pub struct SendVolume {
     pub volume: String,
 }
 
-/// Where a `VolumeSend` connects: the target node's name, its `peer_host`, SSH port,
-/// deploy user and pinned host key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendTarget {
@@ -139,9 +137,6 @@ pub struct SendTarget {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// The target's pinned SSH host key (OpenSSH line). When set, the source refuses a
-    /// target presenting any other key. Left out when the target has none pinned, so a
-    /// skatelet that predates it still accepts the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
 }

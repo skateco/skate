@@ -479,11 +479,8 @@ pub(crate) trait TargetConnector: Send + Sync {
 
 /// Connects with russh.
 ///
-/// The target must present its pinned host key when the CLI sent one (openspec change
-/// `pin-node-host-keys`); a target with none pinned is accepted, as the CLI accepts it.
 pub(crate) struct RusshConnector;
 
-/// Checks the target's host key against the pinned one, noting the key it saw.
 struct PinnedHostKey {
     pinned: Option<PublicKey>,
     refused: Arc<std::sync::Mutex<Option<String>>>,
@@ -726,7 +723,6 @@ mod host_key_tests {
     use super::*;
     use russh::keys::PrivateKey;
 
-    /// Accepts any public key login, counting every login attempt.
     #[derive(Clone, Default)]
     struct Server {
         logins: Arc<std::sync::atomic::AtomicUsize>,
@@ -764,13 +760,10 @@ mod host_key_tests {
         }
     }
 
-    /// An SSH server on localhost presenting the host key made from `seed`. Returns its
-    /// port.
     async fn ssh_server(seed: u8) -> u16 {
         ssh_server_counting(seed).await.0
     }
 
-    /// [`ssh_server`], also returning the count of login attempts it has seen.
     async fn ssh_server_counting(seed: u8) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
         let handler = Server::default();
         let logins = handler.logins.clone();
@@ -842,14 +835,11 @@ mod host_key_tests {
         );
     }
 
-    /// The CLI's own connections: a matching pinned key logs in; a pinned key that differs
-    /// is refused before any login attempt, naming both keys.
     #[tokio::test]
     async fn the_cli_refuses_a_node_presenting_another_key() {
         use crate::node_client::NodeClient;
         use std::sync::atomic::Ordering;
         let (port, logins) = ssh_server_counting(7).await;
-        // A login key the server accepts, so only the host key check can refuse.
         let client: PrivateKey =
             russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[42; 32]).into();
         let key_file = std::env::temp_dir().join(format!(

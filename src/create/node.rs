@@ -121,9 +121,6 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
 
     let mut node = node_from_args(&args);
 
-    // Pin the node's host key before the first login (openspec change
-    // `pin-node-host-keys`). Re-creating a node at the same address keeps its pinned key,
-    // so a changed key is refused here as on any other connection.
     let previous_key = existing_index
         .map(|i| &cluster.nodes[i])
         .filter(|n| n.host == node.host && n.port.unwrap_or(22) == node.port.unwrap_or(22))
