@@ -133,6 +133,8 @@ pub struct SystemInfo {
     pub hostname: String,
     #[serde(default)]
     pub cordoned: bool,
+    #[serde(default)]
+    pub tombstones: Vec<crate::skatelet::database::tombstone::Tombstone>,
 }
 
 // TODO - have more generic ObjectMeta type for explaining existing resources
@@ -260,6 +262,11 @@ pub(crate) async fn info_json(
         false => vec![],
     };
     let resources: Vec<_> = resources.chain(secret_info).collect();
+    let tombstones = crate::skatelet::database::tombstone::list_tombstones(&db)
+        .await?
+        .into_iter()
+        .filter(|t| scope.includes(&t.resource_type))
+        .collect();
 
     let (internal_ip_addr, root_disk) = match scope.host {
         true => host_addresses(execer),
@@ -289,6 +296,7 @@ pub(crate) async fn info_json(
         hostname: System::host_name().unwrap_or("".to_string()),
         internal_ip_address: internal_ip_addr,
         cordoned: is_cordoned(),
+        tombstones,
     };
     Ok(serde_json::to_string(&info)?)
 }

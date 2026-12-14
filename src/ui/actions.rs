@@ -478,11 +478,12 @@ async fn run_over_ssh<D: UiDeps>(
                         .await
                         .map_err(one)?;
                     held()?;
-                    api::delete_pvc(&conns, &state, &namespace, &name).await
+                    api::delete_pvc(&conns, &state, &namespace, &name, !unreachable.is_empty())
+                        .await
                 }
                 _ => {
                     held()?;
-                    api::delete(&conns, &kind, &namespace, &name).await
+                    api::delete(&conns, &kind, &namespace, &name, !unreachable.is_empty()).await
                 }
             }
             .map_err(one)?;

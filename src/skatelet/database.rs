@@ -1,5 +1,6 @@
 pub(crate) mod peer;
 pub(crate) mod resource;
+pub(crate) mod tombstone;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {

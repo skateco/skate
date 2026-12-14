@@ -250,6 +250,10 @@ impl<D: ClusterDeps> Cluster<D> {
         )
         .await?;
 
+        if !dry_run {
+            crate::tombstones::report(&crate::tombstones::settle(&conns, &state, &[], &[]).await);
+        }
+
         let watch = lease.as_ref().map(|l| l.watch());
         self.propagate_existing_resources(&conns, None, &state, dry_run, rebalance, session, watch)
             .await?;

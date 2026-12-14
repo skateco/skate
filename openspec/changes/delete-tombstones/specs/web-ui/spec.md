@@ -19,7 +19,7 @@ The overview SHALL list what needs attention: unhealthy nodes with their message
 
 #### Scenario: Deleted copy still on a node
 - **WHEN** Deployment `web/api` was deleted while `n3` was offline and `n3` still holds it
-- **THEN** the list names `web/api`, says it was deleted, by whom and when, and that it is still on `n3`, and offers the delete action
+- **THEN** the list names `web/api`, says it was deleted, by whom and when, that it is still on `n3`, and to delete it again or apply it
 
 #### Scenario: Unpinned host keys
 - **WHEN** nodes `n1` and `n2` have no `host_key` in the config

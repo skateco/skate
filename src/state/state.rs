@@ -19,6 +19,7 @@ use tabled::Tabled;
 use crate::node_client::HostInfo;
 use crate::skatelet::SystemInfo;
 use crate::skatelet::database::resource::ResourceType;
+use crate::skatelet::database::tombstone::Tombstone;
 use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::NodeStatus::{Healthy, Unhealthy, Unknown};
 use crate::storage::PinnedRegion;
@@ -582,6 +583,14 @@ impl ClusterState {
         filter_node: Option<&str>,
         filter_types: &[ResourceType],
     ) -> Vec<MutCatalogueItem<'_>> {
+        let deleted: HashSet<String> = match filter_node {
+            Some(_) => HashSet::new(),
+            None => self
+                .deleted_copies(filter_types, None)
+                .iter()
+                .map(|d| catalogue_key(d.object))
+                .collect(),
+        };
         self.nodes
             .iter_mut()
             .filter(|n| filter_node.is_none() || n.node_name == filter_node.unwrap())
@@ -593,6 +602,7 @@ impl ClusterState {
                 })
             })
             .flatten()
+            .filter(|x| !deleted.contains(&catalogue_key(x.object)))
             // sort by time descending
             .sorted_by(|a, b| a.object.updated_at.cmp(&b.object.updated_at))
             // will ignore duplicates,
@@ -627,8 +637,67 @@ impl ClusterState {
         name: Option<&str>,
         warn: bool,
     ) -> Vec<CatalogueItem<'_, '_, '_, '_>> {
-        let mut copies: HashMap<String, Vec<(&ObjectListItem, &NodeState)>> = HashMap::new();
+        let (live, deleted) = self.split_copies(filter_node, filter_types, namespace, name);
+        if warn {
+            for d in &deleted {
+                eprintln!("WARNING: {}", d);
+            }
+        }
+        live.into_values()
+            .filter_map(|c| Self::catalogue_item(c, warn))
+            .collect()
+    }
 
+    pub fn deleted_copies(
+        &self,
+        filter_types: &[ResourceType],
+        namespace: Option<&str>,
+    ) -> Vec<DeletedCopy<'_, '_>> {
+        self.split_copies(None, filter_types, namespace, None).1
+    }
+
+    pub fn tombstone_floor(&self, kind: &ResourceType, namespace: &str, name: &str) -> i64 {
+        self.tombstones()
+            .filter(|t| t.matches(kind, namespace, name))
+            .map(|t| t.generation)
+            .max()
+            .unwrap_or_default()
+    }
+
+    pub fn tombstones(&self) -> impl Iterator<Item = &Tombstone> {
+        self.nodes
+            .iter()
+            .filter_map(|n| n.host_info.as_ref()?.system_info.as_ref())
+            .flat_map(|si| si.tombstones.iter())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn split_copies(
+        &self,
+        filter_node: Option<&str>,
+        filter_types: &[ResourceType],
+        namespace: Option<&str>,
+        name: Option<&str>,
+    ) -> (
+        HashMap<String, Vec<(&ObjectListItem, &NodeState)>>,
+        Vec<DeletedCopy<'_, '_>>,
+    ) {
+        let mut floors: HashMap<String, &Tombstone> = HashMap::new();
+        for t in self.tombstones() {
+            let key = format!(
+                "{}-{}",
+                t.resource_type,
+                crate::util::NamespacedName::new(&t.name, &t.namespace)
+            );
+            match floors.get(&key) {
+                Some(f) if f.generation >= t.generation => {}
+                _ => {
+                    floors.insert(key, t);
+                }
+            }
+        }
+
+        let mut copies: HashMap<String, Vec<(&ObjectListItem, &NodeState)>> = HashMap::new();
         for node in &self.nodes {
             if filter_node.is_some() && node.node_name != filter_node.unwrap_or_default() {
                 continue;
@@ -641,15 +710,37 @@ impl ClusterState {
             let si = unwrap_or_continue!(si);
 
             for object in extract_catalog(si, filter_types, namespace, name) {
-                let key = format!("{}-{}", object.resource_type, object.name);
-                copies.entry(key).or_default().push((object, node));
+                copies
+                    .entry(catalogue_key(object))
+                    .or_default()
+                    .push((object, node));
             }
         }
 
-        copies
-            .into_values()
-            .filter_map(|c| Self::catalogue_item(c, warn))
-            .collect()
+        let mut deleted = vec![];
+        if filter_node.is_some() {
+            return (copies, deleted);
+        }
+        copies.retain(|key, c| {
+            let Some(tombstone) = floors.get(key) else {
+                return true;
+            };
+            if c.iter().any(|(o, _)| o.generation > tombstone.generation) {
+                return true;
+            }
+            let mut nodes: Vec<&NodeState> = vec![];
+            for (_, node) in c.iter() {
+                push_unique(&mut nodes, node);
+            }
+            deleted.push(DeletedCopy {
+                object: c[0].0,
+                nodes,
+                tombstone,
+            });
+            false
+        });
+        deleted.sort_by_key(|d| catalogue_key(d.object));
+        (copies, deleted)
     }
 
     fn catalogue_item<'o, 'n>(
@@ -748,6 +839,36 @@ impl ClusterState {
             conflict,
             nodes,
         })
+    }
+}
+
+fn catalogue_key(object: &ObjectListItem) -> String {
+    format!("{}-{}", object.resource_type, object.name)
+}
+
+pub struct DeletedCopy<'a, 'b> {
+    pub object: &'a ObjectListItem,
+    pub nodes: Vec<&'b NodeState>,
+    pub tombstone: &'a Tombstone,
+}
+
+impl Display for DeletedCopy<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} was deleted{} at {} but is still on {}; run skate delete again, or apply it to bring it back",
+            self.object.name,
+            self.object.resource_type,
+            match self.tombstone.deleted_by.is_empty() {
+                true => String::new(),
+                false => format!(" by {}", self.tombstone.deleted_by),
+            },
+            self.tombstone.deleted_at.format("%Y-%m-%d %H:%M UTC"),
+            self.nodes
+                .iter()
+                .map(|n| n.node_name.to_string())
+                .join(", "),
+        )
     }
 }
 
@@ -1014,6 +1135,84 @@ mod tests {
 
     fn node_names(nodes: &[&NodeState]) -> Vec<String> {
         nodes.iter().map(|n| n.node_name.clone()).sorted().collect()
+    }
+
+    fn tombstoned(mut node: NodeState, generation: i64) -> NodeState {
+        let si = node
+            .host_info
+            .as_mut()
+            .and_then(|h| h.system_info.as_mut())
+            .unwrap();
+        si.tombstones
+            .push(crate::skatelet::database::tombstone::Tombstone {
+                resource_type: ResourceType::ConfigMap,
+                namespace: "ns".to_string(),
+                name: "app".to_string(),
+                generation,
+                deleted_at: chrono::Utc::now(),
+                deleted_by: "ci".to_string(),
+            });
+        node
+    }
+
+    #[test]
+    fn copy_at_or_below_the_tombstone_is_deleted() {
+        let state = cluster(vec![
+            tombstoned(node_with("node1", vec![]), 5),
+            node_with("node2", vec![]),
+            node_with("node3", vec![configmap(5, "old", 60)]),
+        ]);
+        assert!(
+            state
+                .catalogue(None, &[ResourceType::ConfigMap], None, None)
+                .is_empty()
+        );
+        assert!(state.clone().catalogue_mut(None, &[]).is_empty());
+        let deleted = state.deleted_copies(&[], None);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(node_names(&deleted[0].nodes), vec!["node3"]);
+        assert_eq!(deleted[0].tombstone.generation, 5);
+        assert!(
+            deleted[0].to_string().contains("deleted by ci"),
+            "{}",
+            deleted[0]
+        );
+        assert!(
+            deleted[0].to_string().contains("still on node3"),
+            "{}",
+            deleted[0]
+        );
+    }
+
+    #[test]
+    fn copy_above_the_tombstone_is_live_and_older_copies_are_behind() {
+        let state = cluster(vec![
+            tombstoned(node_with("node1", vec![configmap(6, "new", 1)]), 5),
+            node_with("node3", vec![configmap(4, "old", 60)]),
+        ]);
+        assert!(state.deleted_copies(&[], None).is_empty());
+        let items = state.catalogue(None, &[ResourceType::ConfigMap], None, None);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].object.manifest_hash, "new");
+        assert_eq!(items[0].conflict[0].reason, ConflictReason::LesserVersion);
+    }
+
+    #[test]
+    fn one_nodes_view_still_sees_a_deleted_copy() {
+        let state = cluster(vec![
+            tombstoned(node_with("node1", vec![]), 5),
+            node_with("node3", vec![configmap(5, "old", 60)]),
+        ]);
+        assert_eq!(
+            state
+                .catalogue(Some("node3"), &[ResourceType::ConfigMap], None, None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            state.tombstone_floor(&ResourceType::ConfigMap, "ns", "app"),
+            5
+        );
     }
 
     #[test]

@@ -153,7 +153,14 @@ impl<D: DeleteDeps> Delete<D> {
     ) -> Result<(), SkateError> {
         let (conns, unreachable) = self.connect(&args.config).await?;
         let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete").await?;
-        let outcome = crate::api::delete(&conns, &r_type, &args.namespace, &args.name).await?;
+        let outcome = crate::api::delete(
+            &conns,
+            &r_type,
+            &args.namespace,
+            &args.name,
+            !unreachable.is_empty(),
+        )
+        .await?;
         self.report(&r_type, &args, outcome, unreachable)
     }
 
@@ -219,7 +226,14 @@ impl<D: DeleteDeps> Delete<D> {
         let scope = InfoScope::removing(&[ResourceType::PersistentVolumeClaim]);
         let _lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete pvc").await?;
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
-        let outcome = crate::api::delete_pvc(&conns, &state, &args.namespace, &args.name).await?;
+        let outcome = crate::api::delete_pvc(
+            &conns,
+            &state,
+            &args.namespace,
+            &args.name,
+            !unreachable.is_empty(),
+        )
+        .await?;
         self.report(
             &ResourceType::PersistentVolumeClaim,
             &args,
@@ -543,7 +557,7 @@ mod tests {
                     ("take_write_lease".to_string(), "skate delete".to_string()),
                     (
                         "remove_resource".to_string(),
-                        "deployment web shop".to_string()
+                        "deployment web shop tombstone=1".to_string()
                     )
                 ]
             );

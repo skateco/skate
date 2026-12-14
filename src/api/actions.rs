@@ -207,11 +207,12 @@ pub(crate) async fn delete(
     kind: &ResourceType,
     namespace: &str,
     name: &str,
+    tombstone: bool,
 ) -> Result<DeleteOutcome, SkateError> {
     if *kind == ResourceType::PersistentVolumeClaim {
         return Err(anyhow::anyhow!("a PersistentVolumeClaim is deleted with delete_pvc").into());
     }
-    Ok(remove_everywhere(conns, kind, namespace, name).await)
+    Ok(remove_everywhere(conns, kind, namespace, name, tombstone).await)
 }
 
 /// Removes PVC `namespace/name` on every connected node, unless [`check_pvc_deletable`]
@@ -221,9 +222,17 @@ pub(crate) async fn delete_pvc(
     state: &ClusterState,
     namespace: &str,
     name: &str,
+    tombstone: bool,
 ) -> Result<DeleteOutcome, SkateError> {
     check_pvc_deletable(state, namespace, name)?;
-    Ok(remove_everywhere(conns, &ResourceType::PersistentVolumeClaim, namespace, name).await)
+    Ok(remove_everywhere(
+        conns,
+        &ResourceType::PersistentVolumeClaim,
+        namespace,
+        name,
+        tombstone,
+    )
+    .await)
 }
 
 async fn remove_everywhere(
@@ -231,10 +240,14 @@ async fn remove_everywhere(
     kind: &ResourceType,
     namespace: &str,
     name: &str,
+    tombstone: bool,
 ) -> DeleteOutcome {
     let mut nodes = vec![];
     for conn in &conns.clients {
-        let result = match conn.remove_resource(kind.clone(), name, namespace).await {
+        let result = match conn
+            .remove_resource(kind.clone(), name, namespace, tombstone.then_some(1))
+            .await
+        {
             Ok((stdout, _)) if stdout.is_empty() => Ok(vec![]),
             Ok((stdout, _)) => Ok(stdout.trim().split('\n').map(str::to_string).collect()),
             Err(e) => Err(e.to_string()),

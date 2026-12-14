@@ -113,6 +113,16 @@ impl<D: ApplyDeps> Apply<D> {
         )
         .await?;
 
+        if !dry_run {
+            let keep: Vec<_> = objects
+                .iter()
+                .map(|o| (Into::<ResourceType>::into(o), o.name()))
+                .collect();
+            crate::tombstones::report(
+                &crate::tombstones::settle(&conns, &state, &kinds, &keep).await,
+            );
+        }
+
         let scheduler = DefaultScheduler::new().watching(lease.as_ref().map(|l| l.watch()));
         schedule_resources(&scheduler, &conns, &mut state, objects, dry_run).await
     }

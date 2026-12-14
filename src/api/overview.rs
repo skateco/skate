@@ -100,6 +100,12 @@ pub(crate) enum Attention {
         name: String,
         message: String,
     },
+    Deleted {
+        resource: String,
+        namespace: String,
+        name: String,
+        message: String,
+    },
     Unpinned {
         nodes: Vec<String>,
     },
@@ -198,6 +204,7 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
             }),
     );
     attention.extend(diverged_copies(state, filter));
+    attention.extend(deleted_copies(state, filter));
     if !refresh.unpinned.is_empty() {
         attention.push(Attention::Unpinned {
             nodes: refresh.unpinned.to_vec(),
@@ -265,6 +272,23 @@ fn diverged_copies(state: &ClusterState, filter: &Filter) -> Vec<Attention> {
             namespace,
             name,
             message,
+        })
+        .collect()
+}
+
+fn deleted_copies(state: &ClusterState, filter: &Filter) -> Vec<Attention> {
+    state
+        .deleted_copies(&[], None)
+        .into_iter()
+        .filter(|d| {
+            let n = &d.object.name;
+            filter.matches(&n.namespace, &n.name, &n.name)
+        })
+        .map(|d| Attention::Deleted {
+            resource: d.object.resource_type.to_string(),
+            namespace: d.object.name.namespace.clone(),
+            name: d.object.name.name.clone(),
+            message: d.to_string(),
         })
         .collect()
 }
@@ -621,6 +645,36 @@ mod tests {
     }
 
     #[test]
+    fn deleted_copies_still_on_a_node_need_attention() {
+        let mut deleted_on = node_state("n1");
+        deleted_on
+            .host_info
+            .as_mut()
+            .and_then(|h| h.system_info.as_mut())
+            .unwrap()
+            .tombstones
+            .push(crate::skatelet::database::tombstone::Tombstone {
+                resource_type: crate::skatelet::database::resource::ResourceType::ConfigMap,
+                namespace: "web".to_string(),
+                name: "app".to_string(),
+                generation: 5,
+                deleted_at: chrono::Utc::now(),
+                deleted_by: "ci".to_string(),
+            });
+        let s = state(vec![
+            deleted_on,
+            with_configmap(node_state("n3"), "web", 4, "old"),
+        ]);
+        let o = overview(&s, &all(), RefreshOutcome::default());
+        let Attention::Deleted { name, message, .. } = &o.attention[0] else {
+            panic!("expected a deleted copy, got {:?}", o.attention);
+        };
+        assert_eq!(name, "app");
+        assert!(message.contains("still on n3"), "{message}");
+        assert_eq!(o.attention.len(), 1);
+    }
+
+    #[test]
     fn attention_lists_refresh_nodes_copies_unpinned_then_pods() {
         let mut sick = with_configmap(node_state("n2"), "web", 4, "bbb");
         sick.status = NodeStatus::Unhealthy;
@@ -645,6 +699,7 @@ mod tests {
                 Attention::NotConnected { .. } => "not connected",
                 Attention::Node { .. } => "node",
                 Attention::Copies { .. } => "copies",
+                Attention::Deleted { .. } => "deleted",
                 Attention::Unpinned { .. } => "unpinned",
                 Attention::Pod { .. } => "pod",
             })

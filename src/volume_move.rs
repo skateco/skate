@@ -594,6 +594,7 @@ pub(crate) async fn remove_stale_copy(
             crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim,
             name,
             namespace,
+            None,
         )
         .await
         .map(|_| ())

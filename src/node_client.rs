@@ -80,7 +80,12 @@ pub trait NodeClient: Send + Sync {
         resource_type: ResourceType,
         name: &str,
         namespace: &str,
+        tombstone: Option<i64>,
     ) -> Result<(String, String), Box<dyn Error>>;
+    async fn forget_tombstones(
+        &self,
+        objects: &[crate::skatelet::protocol::ObjectRef],
+    ) -> Result<(), Box<dyn Error>>;
     async fn remove_resource_by_manifest(
         &self,
         manifest: &str,
@@ -334,6 +339,7 @@ pub(crate) async fn gateway_remove(
     resource_type: ResourceType,
     name: &str,
     namespace: &str,
+    tombstone: Option<i64>,
 ) -> Result<(String, String), Box<dyn Error>> {
     let out = conn
         .collect(
@@ -343,11 +349,29 @@ pub(crate) async fn gateway_remove(
                 kind: Some(resource_type.to_string().to_lowercase()),
                 name: Some(name.to_string()),
                 namespace: Some(namespace.to_string()),
+                tombstone,
             },
         )
         .await
         .map_err(|e| anyhow!("{} - failed to remove resource: {}", node_name, e))?;
     Ok((out.stdout, out.stderr))
+}
+
+pub(crate) async fn gateway_forget_tombstones(
+    transport: &dyn ExecTransport,
+    conn: &GatewayPool,
+    node_name: &str,
+    objects: &[crate::skatelet::protocol::ObjectRef],
+) -> Result<(), Box<dyn Error>> {
+    conn.collect(
+        transport,
+        Request::ForgetTombstones {
+            objects: objects.to_vec(),
+        },
+    )
+    .await
+    .map_err(|e| anyhow!("{} - failed to forget tombstones: {}", node_name, e))?;
+    Ok(())
 }
 
 /// Deploy path: deletes the resources in a manifest through the gateway.
@@ -364,6 +388,7 @@ pub(crate) async fn gateway_remove_by_manifest(
                 kind: None,
                 name: None,
                 namespace: None,
+                tombstone: None,
             },
         )
         .await
@@ -970,6 +995,7 @@ impl NodeClient for RealSsh {
         resource_type: ResourceType,
         name: &str,
         namespace: &str,
+        tombstone: Option<i64>,
     ) -> Result<(String, String), Box<dyn Error>> {
         gateway_remove(
             self,
@@ -978,8 +1004,15 @@ impl NodeClient for RealSsh {
             resource_type,
             name,
             namespace,
+            tombstone,
         )
         .await
+    }
+    async fn forget_tombstones(
+        &self,
+        objects: &[crate::skatelet::protocol::ObjectRef],
+    ) -> Result<(), Box<dyn Error>> {
+        gateway_forget_tombstones(self, &self.gateway, &self.node_name, objects).await
     }
     async fn remove_resource_by_manifest(
         &self,
@@ -1510,6 +1543,7 @@ mod tests {
             ResourceType::Deployment,
             "web",
             "ns",
+            Some(6),
         )
         .await
         .unwrap();
@@ -1520,6 +1554,7 @@ mod tests {
                 kind: Some("deployment".into()),
                 name: Some("web".into()),
                 namespace: Some("ns".into()),
+                tombstone: Some(6),
             }
         );
     }
@@ -1534,6 +1569,7 @@ mod tests {
             ResourceType::Pod,
             "p",
             "ns",
+            None,
         )
         .await
         .unwrap_err();
@@ -1556,6 +1592,7 @@ mod tests {
                 kind: None,
                 name: None,
                 namespace: None,
+                tombstone: None,
             }
         );
     }

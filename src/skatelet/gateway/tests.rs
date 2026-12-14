@@ -186,6 +186,7 @@ fn delete_named(kind: &str, name: &str, namespace: &str) -> Request {
         kind: Some(kind.into()),
         name: Some(name.into()),
         namespace: Some(namespace.into()),
+        tombstone: None,
     }
 }
 
@@ -300,6 +301,7 @@ async fn delete_by_manifest_runs_handler() {
             kind: None,
             name: None,
             namespace: None,
+            tombstone: None,
         })
         .await;
     s.assert_ok();
@@ -329,10 +331,193 @@ async fn delete_rejects_bad_shapes_and_names() {
         kind: Some("secret".into()),
         name: None,
         namespace: None,
+        tombstone: None,
     })
     .await
     .assert_rejected("either a manifest or");
     assert!(h.deps.exec.calls().is_empty());
+}
+
+async fn store_configmap(db: &SqlitePool, name: &str, generation: i64) {
+    upsert_resource(
+        db,
+        &Resource {
+            name: name.to_string(),
+            namespace: "web".to_string(),
+            resource_type: ResourceType::ConfigMap,
+            manifest: serde_json::json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name, "namespace": "web", "labels": {"skate.io/name": name, "skate.io/namespace": "web"}}}),
+            generation,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+}
+
+fn tombstoned(kind: &str, name: &str, namespace: &str, tombstone: i64) -> Request {
+    Request::Delete {
+        manifest: None,
+        kind: Some(kind.into()),
+        name: Some(name.into()),
+        namespace: Some(namespace.into()),
+        tombstone: Some(tombstone),
+    }
+}
+
+async fn tombstones(db: &SqlitePool) -> Vec<(String, i64, String)> {
+    crate::skatelet::database::tombstone::list_tombstones(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| {
+            (
+                format!("{}/{}/{}", t.resource_type, t.namespace, t.name),
+                t.generation,
+                t.deleted_by,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn user_delete_records_a_tombstone_above_the_copy() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "cfg", 4).await;
+    h.run(&tombstoned("configmap", "cfg", "web", 1))
+        .await
+        .assert_ok();
+    assert_eq!(
+        tombstones(&h.deps.db).await,
+        vec![("configmap/web/cfg".to_string(), 5, "ci".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn tombstone_keeps_the_generation_it_was_asked_for() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "cfg", 2).await;
+    h.run(&tombstoned("configmap", "cfg", "web", 7))
+        .await
+        .assert_ok();
+    assert_eq!(tombstones(&h.deps.db).await[0].1, 7);
+}
+
+#[tokio::test]
+async fn scheduler_delete_records_no_tombstone() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "cfg", 4).await;
+    h.run(&delete_named("configmap", "cfg", "web"))
+        .await
+        .assert_ok();
+    assert!(tombstones(&h.deps.db).await.is_empty());
+}
+
+#[tokio::test]
+async fn namespace_delete_records_a_tombstone_per_object() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "a", 2).await;
+    store_configmap(&h.deps.db, "b", 6).await;
+    let s = h.run(&tombstoned("namespace", "web", "web", 1)).await;
+    s.assert_ok();
+    assert_eq!(
+        tombstones(&h.deps.db)
+            .await
+            .into_iter()
+            .map(|(k, g, _)| (k, g))
+            .collect::<Vec<_>>(),
+        vec![
+            ("configmap/web/a".to_string(), 3),
+            ("configmap/web/b".to_string(), 7)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_tombstone_needs_a_named_delete() {
+    let h = Harness::new().await;
+    h.run(&Request::Delete {
+        manifest: Some(client_doc(&pod("app", "web"))),
+        kind: None,
+        name: None,
+        namespace: None,
+        tombstone: Some(3),
+    })
+    .await
+    .assert_rejected("a tombstone needs a delete by kind");
+}
+
+#[tokio::test]
+async fn apply_clears_the_tombstone() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "app", 1).await;
+    h.run(&tombstoned("configmap", "app", "web", 1))
+        .await
+        .assert_ok();
+    crate::skatelet::database::tombstone::upsert_tombstone(
+        &h.deps.db,
+        &Tombstone {
+            resource_type: ResourceType::Pod,
+            namespace: "web".to_string(),
+            name: "app".to_string(),
+            generation: 3,
+            deleted_at: chrono::Utc::now(),
+            deleted_by: "ci".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    h.run(&apply(client_doc(&pod("app", "web"))))
+        .await
+        .assert_ok();
+    assert_eq!(
+        tombstones(&h.deps.db)
+            .await
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect::<Vec<_>>(),
+        vec!["configmap/web/app".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn forget_tombstones_removes_the_named_ones() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "a", 1).await;
+    store_configmap(&h.deps.db, "b", 1).await;
+    h.run(&tombstoned("configmap", "a", "web", 1))
+        .await
+        .assert_ok();
+    h.run(&tombstoned("configmap", "b", "web", 1))
+        .await
+        .assert_ok();
+    let s = h
+        .run(&Request::ForgetTombstones {
+            objects: vec![protocol::ObjectRef {
+                kind: "configmap".into(),
+                namespace: "web".into(),
+                name: "a".into(),
+            }],
+        })
+        .await;
+    s.assert_ok();
+    assert_eq!(s.audit().operation, "forget-tombstones");
+    assert_eq!(
+        tombstones(&h.deps.db)
+            .await
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect::<Vec<_>>(),
+        vec!["configmap/web/b".to_string()]
+    );
+    h.run(&Request::ForgetTombstones {
+        objects: vec![protocol::ObjectRef {
+            kind: "bogus".into(),
+            namespace: "web".into(),
+            name: "a".into(),
+        }],
+    })
+    .await
+    .assert_rejected("unknown kind");
 }
 
 #[tokio::test]
@@ -940,6 +1125,7 @@ async fn delete_into_skate_is_rejected() {
             kind: None,
             name: None,
             namespace: None,
+            tombstone: None,
         })
         .await;
     assert_reserved(&s, &h);
@@ -1780,19 +1966,19 @@ async fn a_logs_request_ends_the_session() {
 }
 
 #[tokio::test]
-async fn a_version_2_client_is_told_both_versions() {
+async fn a_version_3_client_is_told_both_versions() {
     let h = Harness::new().await;
     let mut bytes = vec![];
     protocol::write_frame(
         &mut bytes,
         &Hello {
-            version: 2,
+            version: 3,
             id: "ci".into(),
         },
     )
     .unwrap();
     let s = run_with(&h.deps, &h.config, &bytes).await;
-    s.assert_rejected("protocol version mismatch: client 2, gateway 3");
+    s.assert_rejected("protocol version mismatch: client 3, gateway 4");
 }
 
 fn configmap_doc(value: &str, generation: i64) -> (String, String) {
