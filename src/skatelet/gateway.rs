@@ -10,7 +10,10 @@ use crate::skatelet::VAR_PATH;
 use crate::skatelet::apply::{ApplyDeps, apply_supported_resource, parse_resources};
 use crate::skatelet::cordon::{cordon_at, uncordon_at};
 use crate::skatelet::create::{CreateArgs, CreateDeps, JobArgs, create};
-use crate::skatelet::database::resource::{ResourceType, get_resource};
+use crate::skatelet::database::resource::{ResourceType, get_resource, list_resources};
+use crate::skatelet::database::tombstone::{
+    Tombstone, delete_tombstone, get_tombstone, prune_tombstones, upsert_tombstone,
+};
 use crate::skatelet::delete::{DeleteArgs, DeleteDeps, Deleter};
 use crate::skatelet::gateway_io::{Capture, FrameSink, Stream, dup, dup2, spawn_pump};
 use crate::skatelet::protocol::{self, Hello, HostFacts, Request, Response};
@@ -25,6 +28,7 @@ use std::io::{BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::str::FromStr;
 
 /// Namespaces only the admin path (`sudo skatelet ...`) may write to.
 pub(crate) const RESERVED_NAMESPACES: &[&str] = &["skate"];
@@ -162,7 +166,13 @@ enum LogSource {
 enum Action {
     Apply(Vec<SupportedResources>, Option<protocol::Expected>),
     DeleteManifest(Vec<SupportedResources>),
-    DeleteNamed(DeleteArgs),
+    DeleteNamed {
+        args: DeleteArgs,
+        target: NamedTarget,
+        tombstone: Option<i64>,
+        deployer: String,
+    },
+    ForgetTombstones(Vec<(ResourceType, String, String)>),
     GetInfo(protocol::InfoScope),
     GetNodeDetails,
     Logs {
@@ -181,6 +191,12 @@ enum Action {
     TransferProbe(transfer_probe::TransferProbe),
     ProbeSink,
     Lease(lease::Lease),
+}
+
+struct NamedTarget {
+    kind: String,
+    namespace: String,
+    name: String,
 }
 
 struct Prepared {
@@ -317,6 +333,7 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
             kind: None,
             name: None,
             namespace: None,
+            tombstone: None,
         } => {
             let (resources, targets, namespaces) =
                 prepare_manifest(&manifest).map_err(no_targets)?;
@@ -331,25 +348,65 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
             kind: Some(kind),
             name: Some(name),
             namespace: Some(namespace),
+            tombstone,
         } => {
             dns1123_label("namespace", &namespace).map_err(|e| no_targets(e.to_string()))?;
             dns1123_label("name", &name).map_err(|e| no_targets(e.to_string()))?;
             let target = format!("{}/{}/{}", kind, namespace, name);
             let args = DeleteArgs::named(&kind, &name, &namespace)
                 .map_err(|e| (vec![target.clone()], e))?;
+            let named = NamedTarget {
+                kind: kind.clone(),
+                namespace: namespace.clone(),
+                name: name.clone(),
+            };
             let mut namespaces = BTreeSet::from([namespace]);
             if kind == "namespace" {
                 namespaces.insert(name);
             }
             Ok(Prepared {
-                action: Action::DeleteNamed(args),
+                action: Action::DeleteNamed {
+                    args,
+                    target: named,
+                    tombstone,
+                    deployer: String::new(),
+                },
                 targets: vec![target],
                 namespaces,
             })
         }
+        Request::Delete {
+            manifest: Some(_),
+            tombstone: Some(_),
+            ..
+        } => Err(no_targets(
+            "a tombstone needs a delete by kind, name and namespace".to_string(),
+        )),
         Request::Delete { .. } => Err(no_targets(
             "delete needs either a manifest or kind, name and namespace".to_string(),
         )),
+        Request::ForgetTombstones { objects } => {
+            let mut forget = vec![];
+            let mut targets = vec![];
+            let mut namespaces = BTreeSet::new();
+            for o in objects {
+                let target = format!("{}/{}/{}", o.kind, o.namespace, o.name);
+                let kind = ResourceType::from_str(&o.kind)
+                    .map_err(|_| (vec![target.clone()], format!("unknown kind {:?}", o.kind)))?;
+                dns1123_label("namespace", &o.namespace)
+                    .map_err(|e| (vec![target.clone()], e.to_string()))?;
+                dns1123_subdomain("name", &o.name)
+                    .map_err(|e| (vec![target.clone()], e.to_string()))?;
+                namespaces.insert(o.namespace.clone());
+                targets.push(target);
+                forget.push((kind, o.namespace, o.name));
+            }
+            Ok(Prepared {
+                action: Action::ForgetTombstones(forget),
+                targets,
+                namespaces,
+            })
+        }
         Request::GetInfo { scope } => Ok(node_action(Action::GetInfo(scope))),
         Request::GetNodeDetails {} => Ok(node_action(Action::GetNodeDetails)),
         Request::Cordon {} => Ok(node_action(Action::Cordon)),
@@ -680,6 +737,13 @@ async fn dispatch<D: GatewayDeps>(
                 apply_supported_resource(deps.clone(), r)
                     .await
                     .map_err(|e| format!("{}: {}", describe(r), e))?;
+                let kind: ResourceType = r.into();
+                let name = r.name();
+                delete_tombstone(&deps.get_db(), &kind, &name.namespace, &name.name)
+                    .await
+                    .map_err(|e| {
+                        format!("{}: failed to clear its tombstone: {}", describe(r), e)
+                    })?;
             }
             Ok(())
         }
@@ -693,10 +757,34 @@ async fn dispatch<D: GatewayDeps>(
             }
             Ok(())
         }
-        Action::DeleteNamed(args) => Deleter { deps: deps.clone() }
-            .delete(args)
-            .await
-            .map_err(|e| e.to_string()),
+        Action::DeleteNamed {
+            args,
+            target,
+            tombstone,
+            deployer,
+        } => {
+            let doomed = match tombstone {
+                Some(_) => tombstone_targets(deps, &target).await?,
+                None => vec![],
+            };
+            Deleter { deps: deps.clone() }
+                .delete(args)
+                .await
+                .map_err(|e| e.to_string())?;
+            match tombstone {
+                Some(floor) => record_tombstones(deps, doomed, floor, &deployer).await,
+                None => Ok(()),
+            }
+        }
+        Action::ForgetTombstones(objects) => {
+            let db = deps.get_db();
+            for (kind, namespace, name) in &objects {
+                delete_tombstone(&db, kind, namespace, name)
+                    .await
+                    .map_err(|e| format!("failed to forget a tombstone: {}", e))?;
+            }
+            Ok(())
+        }
         Action::GetInfo(scope) => {
             let facts = host_facts(With::<dyn ShellExec>::get(deps).as_ref(), scope.host);
             sink.send(&Response::Event {
@@ -739,6 +827,88 @@ async fn dispatch<D: GatewayDeps>(
         Action::ProbeSink => transfer_probe::probe_sink(input),
         Action::Lease(lease) => lease.run(&config.var_path, input, sink),
     }
+}
+
+async fn tombstone_targets<D: GatewayDeps>(
+    deps: &D,
+    target: &NamedTarget,
+) -> Result<Vec<(ResourceType, String, String, i64)>, String> {
+    let secrets = |namespace: &str| -> Result<Vec<_>, String> {
+        Ok(
+            list_secrets(With::<dyn ShellExec>::get(deps).as_ref(), false)
+                .map_err(|e| format!("failed to list secrets: {}", e))?
+                .into_iter()
+                .filter(|s| s.name.namespace == namespace)
+                .collect(),
+        )
+    };
+    if target.kind == "namespace" {
+        let stored = list_resources(&deps.get_db())
+            .await
+            .map_err(|e| format!("failed to list stored objects: {}", e))?
+            .into_iter()
+            .filter(|r| r.namespace == target.name && r.resource_type != ResourceType::Pod)
+            .map(|r| (r.resource_type, r.namespace, r.name, r.generation));
+        let secrets = secrets(&target.name)?.into_iter().map(|s| {
+            (
+                ResourceType::Secret,
+                s.name.namespace,
+                s.name.name,
+                s.generation,
+            )
+        });
+        return Ok(stored.chain(secrets).collect());
+    }
+    let kind = ResourceType::from_str(&target.kind)
+        .map_err(|_| format!("unknown kind {:?}", target.kind))?;
+    let generation = match kind {
+        ResourceType::Secret => secrets(&target.namespace)?
+            .into_iter()
+            .find(|s| s.name.name == target.name)
+            .map(|s| s.generation),
+        _ => get_resource(&deps.get_db(), &kind, &target.name, &target.namespace)
+            .await
+            .map_err(|e| format!("failed to read the stored copy: {}", e))?
+            .map(|r| r.generation),
+    };
+    Ok(vec![(
+        kind,
+        target.namespace.clone(),
+        target.name.clone(),
+        generation.unwrap_or_default(),
+    )])
+}
+
+async fn record_tombstones<D: GatewayDeps>(
+    deps: &D,
+    doomed: Vec<(ResourceType, String, String, i64)>,
+    floor: i64,
+    deployer: &str,
+) -> Result<(), String> {
+    let db = deps.get_db();
+    let now = chrono::Utc::now();
+    for (kind, namespace, name, generation) in doomed {
+        let existing = get_tombstone(&db, &kind, &namespace, &name)
+            .await
+            .map_err(|e| format!("failed to read a tombstone: {}", e))?
+            .map(|t| t.generation)
+            .unwrap_or_default();
+        let tombstone = Tombstone {
+            resource_type: kind,
+            namespace,
+            name,
+            generation: floor.max(generation + 1).max(existing),
+            deleted_at: now,
+            deleted_by: deployer.to_string(),
+        };
+        upsert_tombstone(&db, &tombstone)
+            .await
+            .map_err(|e| format!("failed to record a tombstone: {}", e))?;
+    }
+    prune_tombstones(&db, now)
+        .await
+        .map_err(|e| format!("failed to prune tombstones: {}", e))?;
+    Ok(())
 }
 
 async fn node_copy<D: GatewayDeps>(
@@ -930,8 +1100,10 @@ async fn serve_request<D: GatewayDeps, R: Read>(
         return (reject(operation, prepared.targets, error), ends_session);
     }
 
-    if let Action::Lease(lease) = &mut prepared.action {
-        lease.deployer = deployer.to_string();
+    match &mut prepared.action {
+        Action::Lease(lease) => lease.deployer = deployer.to_string(),
+        Action::DeleteNamed { deployer: d, .. } => *d = deployer.to_string(),
+        _ => {}
     }
 
     let result = match config.capture.start(sink) {

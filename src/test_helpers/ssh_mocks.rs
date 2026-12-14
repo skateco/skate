@@ -611,15 +611,31 @@ mod mock_transport {
             resource_type: ResourceType,
             name: &str,
             namespace: &str,
+            tombstone: Option<i64>,
         ) -> Result<(String, String), Box<dyn Error>> {
+            let tombstone = tombstone
+                .map(|t| format!(" tombstone={t}"))
+                .unwrap_or_default();
             self.record(
                 "remove_resource",
-                &format!("{} {} {}", resource_type, name, namespace),
+                &format!("{} {} {}{}", resource_type, name, namespace, tombstone),
             );
             match &self.remove_error {
                 Some(e) => Err(anyhow::anyhow!("{e}").into()),
                 None => Ok((format!("removed {name}\n"), String::new())),
             }
+        }
+        async fn forget_tombstones(
+            &self,
+            objects: &[crate::skatelet::protocol::ObjectRef],
+        ) -> Result<(), Box<dyn Error>> {
+            let objects = objects
+                .iter()
+                .map(|o| format!("{} {} {}", o.kind, o.name, o.namespace))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.record("forget_tombstones", &objects);
+            Ok(())
         }
         async fn remove_resource_by_manifest(
             &self,

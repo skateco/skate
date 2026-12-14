@@ -3,7 +3,7 @@ use crate::skatelet::database::resource::ResourceType;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const MAX_TOTAL: usize = 8 * 1024 * 1024;
 
@@ -43,6 +43,14 @@ pub struct Hello {
     pub id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectRef {
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
@@ -57,6 +65,11 @@ pub enum Request {
         kind: Option<String>,
         name: Option<String>,
         namespace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tombstone: Option<i64>,
+    },
+    ForgetTombstones {
+        objects: Vec<ObjectRef>,
     },
     /// What the node knows, limited to `scope` (openspec change `scoped-refresh`, D1).
     GetInfo {

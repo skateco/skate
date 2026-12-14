@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: A user delete leaves a tombstone
-When a user deletes an object and a node in the cluster's config isn't connected, every node the command reaches SHALL record a tombstone for it at one generation above the highest generation of any copy or tombstone of it in the refreshed state. A delete that reaches every configured node, and deletes the scheduler makes on its own, SHALL NOT record one.
+When a user deletes an object and a node in the cluster's config isn't connected, every node the command reaches SHALL record a tombstone for it at one generation above its own copy, or at its existing tombstone's generation if that is higher. A delete that reaches every configured node, and deletes the scheduler makes on its own, SHALL NOT record one.
 
 #### Scenario: Deleting with a node offline
 - **WHEN** Deployment `web/api` is at generation 5 on n1, n2 and n3, n3 is offline, and the user deletes it
@@ -44,7 +44,7 @@ Applying an object that has a tombstone SHALL write it at a generation above the
 
 #### Scenario: Re-created while a node was offline
 - **WHEN** `web/api` was deleted at generation 6, is applied again while n3 is offline, and n3 comes back holding generation 5
-- **THEN** the new copies are at generation 7, they are the latest, and n3's copy is reported as deleted
+- **THEN** the new copies are at generation 7, they are the latest, and n3's copy is reported as a lower generation that the next apply overwrites
 
 ### Requirement: Tombstones are forgotten once every node has seen the delete
 A write command that holds the lease and is connected to every node in the cluster's config SHALL remove, from every node, each tombstone of a kind it refreshed for which no node holds a copy at or below the tombstone's generation. A node SHALL also remove tombstones older than 90 days.

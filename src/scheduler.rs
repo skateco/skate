@@ -1476,6 +1476,42 @@ impl DefaultScheduler {
         object: &SupportedResources,
         rebalance: bool,
     ) -> Result<ApplyPlan, Box<dyn Error>> {
+        let mut plan = Self::plan_kind(state, object, rebalance)?;
+        Self::lift_above_tombstone(state, object, &mut plan);
+        Ok(plan)
+    }
+
+    fn lift_above_tombstone(
+        state: &ClusterState,
+        object: &SupportedResources,
+        plan: &mut ApplyPlan,
+    ) {
+        let kind: ResourceType = object.into();
+        let name = object.name();
+        let floor = state.tombstone_floor(&kind, &name.namespace, &name.name);
+        if floor == 0 {
+            return;
+        }
+        for op in plan.actions.values_mut().flatten() {
+            let op_kind: ResourceType = (&op.resource).into();
+            if op_kind != kind || op.resource.name() != name {
+                continue;
+            }
+            let meta = op.resource.metadata_mut();
+            if meta.generation.unwrap_or_default() <= floor {
+                meta.generation = Some(floor + 1);
+                if op.operation == OpType::Unchanged {
+                    op.operation = OpType::Clobber;
+                }
+            }
+        }
+    }
+
+    fn plan_kind(
+        state: &mut ClusterState,
+        object: &SupportedResources,
+        rebalance: bool,
+    ) -> Result<ApplyPlan, Box<dyn Error>> {
         match object {
             SupportedResources::Pod(pod) => {
                 let ns_name = NamespacedName {
@@ -7028,6 +7064,36 @@ volumes:
                 ("node-2".to_string(), OpType::Create),
             ])
         );
+    }
+
+    #[test]
+    fn re_created_configmap_starts_above_its_tombstone() {
+        let cm = fixed_up(CONFIGMAP).remove(0);
+        let mut deleted_on = test_helpers::objects::node_state("node-1");
+        deleted_on
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .tombstones
+            .push(crate::skatelet::database::tombstone::Tombstone {
+                resource_type: ResourceType::ConfigMap,
+                namespace: "ns".to_string(),
+                name: "conf".to_string(),
+                generation: 6,
+                deleted_at: chrono::Utc::now(),
+                deleted_by: "ci".to_string(),
+            });
+        let mut state = cluster_of(vec![deleted_on, node_with_configmap_at("node-2", &cm, 5)]);
+        let plan = DefaultScheduler::plan(&mut state, &cm, false).unwrap();
+        let ops: Vec<_> = plan.actions.into_values().flatten().collect();
+        assert_eq!(ops.len(), 2);
+        for mut op in ops {
+            assert_ne!(op.operation, OpType::Unchanged);
+            assert_eq!(op.resource.metadata_mut().generation, Some(7));
+        }
     }
 
     #[test]

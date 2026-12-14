@@ -1032,6 +1032,17 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
                     }),
                 tone: "warn",
             },
+            api::Attention::Deleted {
+                resource,
+                namespace,
+                name,
+                message,
+            } => AttentionItem {
+                title: format!("{resource} {namespace}/{name} was deleted but is still on a node"),
+                detail: message.clone(),
+                href: None,
+                tone: "warn",
+            },
             api::Attention::Unpinned { nodes } => AttentionItem {
                 title: format!("SSH host keys aren't pinned for {}", nodes.join(", ")),
                 detail: "Run skate cluster pin-host-keys, then restart skate ui".to_string(),

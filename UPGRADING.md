@@ -1,5 +1,18 @@
 # Upgrading
 
+## Delete tombstones and gateway protocol 4
+
+A delete that can't reach every node now leaves a tombstone on the nodes it reaches, so a
+node that was offline can't bring the object back when it returns. The next `skate apply`
+of that kind, or `skate cluster reschedule`, deletes the leftover copy and forgets the
+tombstones once every node has seen the delete. Until then, commands warn about it and
+`skate ui` lists it under Needs attention. Tombstones older than 90 days are dropped, so a
+node offline for longer than that can still bring objects back.
+
+This needs gateway protocol 4: install the new `skate`, then run `skate upgrade node <name>`
+on every node. Deletes made before the upgrade left no tombstone, so delete any object they
+left behind again.
+
 ## Write lease and gateway protocol 3
 
 Commands that change a cluster now take a write lease on every node before they read it,

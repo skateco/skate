@@ -24,14 +24,32 @@ fn request() -> impl Strategy<Value = Request> {
             optional.clone(),
             optional.clone(),
             optional.clone(),
-            optional
+            optional,
+            proptest::option::of(any::<i64>())
         )
-            .prop_map(|(manifest, kind, name, namespace)| Request::Delete {
-                manifest,
-                kind,
-                name,
-                namespace
-            }),
+            .prop_map(
+                |(manifest, kind, name, namespace, tombstone)| Request::Delete {
+                    manifest,
+                    kind,
+                    name,
+                    namespace,
+                    tombstone
+                }
+            ),
+        proptest::collection::vec((text(), text(), text()), 0..3).prop_map(|objects| {
+            Request::ForgetTombstones {
+                objects: objects
+                    .into_iter()
+                    .map(
+                        |(kind, namespace, name)| crate::skatelet::protocol::ObjectRef {
+                            kind,
+                            namespace,
+                            name,
+                        },
+                    )
+                    .collect(),
+            }
+        }),
         (any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(all, pods, host)| {
             Request::GetInfo {
                 scope: crate::skatelet::protocol::InfoScope {
