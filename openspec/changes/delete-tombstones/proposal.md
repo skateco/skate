@@ -13,14 +13,14 @@ Version vectors were considered and are not part of this change: the write lease
 
 ## What Changes
 
-- Each node keeps a tombstone (kind, namespace, name, generation, when, by whom) for every object a user deletes. Deletes the scheduler makes (culled replicas, pod moves, rolling updates) leave none.
-- A user delete is a write: the CLI refreshes the object's kind under the lease it already holds and records the tombstone at the latest generation + 1 on every node.
+- When a user delete can't reach every configured node, each node it does reach keeps a tombstone (kind, namespace, name, generation, when, by whom). A delete that reaches every node leaves none, and neither do deletes the scheduler makes (culled replicas, pod moves, rolling updates).
+- A user delete is a write: the CLI refreshes the object's kind under the lease it already holds and records the tombstone at the latest generation + 1.
 - Nodes report tombstones in `GetInfo`. The catalogue treats a copy at or below the highest tombstone's generation as deleted: it is no longer a live object, it is reported as a conflict with a warning, and reschedule, create node and apply never spread it.
 - `apply` and `cluster reschedule` finish a pending delete on a node that still holds a deleted copy.
 - Re-creating a deleted object starts at the tombstone's generation + 1, and clears the tombstone on the nodes it is written to.
-- Tombstones older than 90 days are removed by skatelet.
+- A write command that reaches every configured node, and finds no copy left at or below a tombstone, removes that tombstone from every node. skatelet also drops any tombstone older than 90 days as a backstop.
 - The UI's Needs attention lists deleted objects still on a node.
-- **BREAKING**: `Request::Delete` gains a field, so the protocol goes to version 4 and nodes need `skate upgrade node` alongside the new CLI.
+- **BREAKING**: `Request::Delete` gains a field and there is a new `Request::ForgetTombstones`, so the protocol goes to version 4 and nodes need `skate upgrade node` alongside the new CLI.
 
 ## Capabilities
 
@@ -35,6 +35,6 @@ Version vectors were considered and are not part of this change: the write lease
 ## Impact
 
 - skatelet: a `tombstones` table (new migration and `.sqlx` offline data), the gateway's delete handler, `GetInfo` reporting, tombstone pruning.
-- Protocol: `Request::Delete.tombstone`, `SystemInfo.tombstones`, `VERSION` 3 to 4.
+- Protocol: `Request::Delete.tombstone`, `Request::ForgetTombstones`, `SystemInfo.tombstones`, `VERSION` 3 to 4.
 - CLI: `src/state/state.rs` (catalogue), `src/scheduler.rs` (`generation_for`, `next_generation`, finishing deletes), `src/api/actions.rs` and `src/delete.rs` (refresh and tombstone on delete, including namespace and stdin deletes and `delete_pvc`), `src/cluster.rs`, `src/create/node.rs`, the UI overview.
-- Docs: `UPGRADING.md` (version 4, the 90-day limit).
+- Docs: `UPGRADING.md` (version 4, the 90-day backstop).

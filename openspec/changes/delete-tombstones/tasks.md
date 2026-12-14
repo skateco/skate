@@ -6,12 +6,12 @@
 
 ## 2. Protocol (D2, D4, D9)
 
-- [ ] 2.1 `Request::Delete.tombstone`, `SystemInfo.tombstones` (scoped), `VERSION` 4. Verify: protocol and proptest round trips; version 3 hello refused.
+- [ ] 2.1 `Request::Delete.tombstone`, `Request::ForgetTombstones`, `SystemInfo.tombstones` (scoped), `VERSION` 4. Verify: protocol and proptest round trips; version 3 hello refused.
 - [ ] 2.2 Gateway records the tombstone after a successful delete with `tombstone` set, by the session's deployer; none without it; an apply removes the node's tombstone. Verify: gateway tests "user delete records a tombstone", "scheduler delete records none", "apply clears the tombstone".
 
 ## 3. Client deletes (D2, D3)
 
-- [ ] 3.1 `api::delete`, `delete -f`, namespace deletes, `delete_pvc` and the UI delete refresh the kind under the lease and send latest + 1. Verify: delete tests check the generation sent to every node.
+- [ ] 3.1 `api::delete`, `delete -f`, namespace deletes, `delete_pvc` and the UI delete send no tombstone when every configured node is connected, otherwise refresh the kind under the lease and send latest + 1. Verify: delete tests for both cases.
 
 ## 4. Catalogue and generations (D5, D6)
 
@@ -22,7 +22,11 @@
 
 - [ ] 5.1 `apply` (asked-for kinds) and `cluster reschedule` delete dead copies with the tombstone. Verify: scheduler and cluster tests; `create node` test that a deleted Service isn't propagated.
 
-## 6. UI and docs
+## 6. Forgetting tombstones (D8)
 
-- [ ] 6.1 Needs attention row for deleted copies with the delete action. Verify: UI overview test.
-- [ ] 6.2 `UPGRADING.md`: protocol 4 and the 90-day limit. Full `cargo test` passes.
+- [ ] 6.1 Write commands connected to every configured node forget tombstones with no copy left at or below them. Verify: tests "reschedule forgets the tombstone once the node is back", "tombstone kept while a node is offline", "removed node is not waited for".
+
+## 7. UI and docs
+
+- [ ] 7.1 Needs attention row for deleted copies with the delete action. Verify: UI overview test.
+- [ ] 7.2 `UPGRADING.md`: protocol 4 and the 90-day backstop. Full `cargo test` passes.

@@ -3,11 +3,15 @@
 ## ADDED Requirements
 
 ### Requirement: A user delete leaves a tombstone
-When a user deletes an object, every node the command reaches SHALL record a tombstone for it at one generation above the highest generation of any copy or tombstone of it in the refreshed state. Deletes the scheduler makes on its own SHALL NOT record one.
+When a user deletes an object and a node in the cluster's config isn't connected, every node the command reaches SHALL record a tombstone for it at one generation above the highest generation of any copy or tombstone of it in the refreshed state. A delete that reaches every configured node, and deletes the scheduler makes on its own, SHALL NOT record one.
 
-#### Scenario: Deleting a Deployment
-- **WHEN** Deployment `web/api` is at generation 5 on n1 and n2 and the user deletes it
+#### Scenario: Deleting with a node offline
+- **WHEN** Deployment `web/api` is at generation 5 on n1, n2 and n3, n3 is offline, and the user deletes it
 - **THEN** n1 and n2 each hold a tombstone for `web/api` at generation 6, naming the deployer and the time
+
+#### Scenario: Deleting with every node up
+- **WHEN** every configured node is connected and the user deletes `web/api`
+- **THEN** it is removed from every node and no tombstone is recorded
 
 #### Scenario: Scheduler removes a pod
 - **WHEN** an apply culls a replica of `web/api`
@@ -42,8 +46,16 @@ Applying an object that has a tombstone SHALL write it at a generation above the
 - **WHEN** `web/api` was deleted at generation 6, is applied again while n3 is offline, and n3 comes back holding generation 5
 - **THEN** the new copies are at generation 7, they are the latest, and n3's copy is reported as deleted
 
-### Requirement: Tombstones expire
-A node SHALL remove tombstones older than 90 days.
+### Requirement: Tombstones are forgotten once every node has seen the delete
+A write command that holds the lease and is connected to every node in the cluster's config SHALL remove, from every node, each tombstone of a kind it refreshed for which no node holds a copy at or below the tombstone's generation. A node SHALL also remove tombstones older than 90 days.
+
+#### Scenario: Offline node comes back
+- **WHEN** n3 comes back holding a deleted copy of `web/api` and the user runs `skate cluster reschedule`
+- **THEN** n3's copy is deleted and no node reports a tombstone for `web/api` afterwards
+
+#### Scenario: A node is still offline
+- **WHEN** n3 is still offline and the user applies a Deployment
+- **THEN** the tombstone for `web/api` is kept
 
 #### Scenario: Old tombstone
 - **WHEN** a tombstone was recorded 91 days ago
