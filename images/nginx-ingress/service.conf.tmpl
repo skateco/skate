@@ -87,7 +87,7 @@ server {
     }
     {{/if}}
 
-    {{> enableMaxBody ../metadata.annotations.[nginx.ingress.kubernetes.io/proxy-body-size]}}
+    {{> enableMaxBody max=../metadata.annotations.[nginx.ingress.kubernetes.io/proxy-body-size]}}
 
     add_header Strict-Transport-Security "max-age=31536000";
     add_header X-Request-ID $request_id; # Return to client
