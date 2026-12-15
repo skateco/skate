@@ -21,6 +21,10 @@ A pod on the skate network, the node itself, and a host-network pod SHALL connec
 - **WHEN** a node reboots, or its nftables rules are flushed
 - **THEN** within about 2 seconds after the sync runs again, pods and the node reach virtual IPs again
 
+#### Scenario: No other node takes the traffic
+- **WHEN** a node that does not have the virtual IP range as local addresses yet sends traffic to a virtual IP
+- **THEN** no other node answers for that address, and no other node's Service gets the traffic
+
 #### Scenario: Virtual IP port with a node-port number
 - **WHEN** a client connects to a Service's virtual IP on a port that is also a node port of another Service
 - **THEN** the connection goes to the Service of the virtual IP

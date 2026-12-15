@@ -36,14 +36,14 @@ Alternative: add each virtual IP as a `/32` to `lo`. Rejected for the same reaso
 
 `lo` exists from boot, so the route has no device to wait for. The local table comes before the main table, so the route from `skatelet routes` no longer has an effect for the range. It stays, because it is harmless and an old skatelet still needs it after a rollback.
 
-A connection to an address in the range that has no IPVS service gets a TCP reset. Before this change, it got "No route to host".
+A connection to an address in the range that has no IPVS service goes to the node itself. It gets a TCP reset, or it reaches a host process that listens on all addresses, such as the ingress on port 80. A pod can already reach these processes through the bridge address of the node, so this gives no new access. Before this change, the connection got "No route to host".
 
 ### 2. Masquerade traffic from the node, and pod traffic to a backend on the same node
 
 With IPVS NAT, the reply must go back through the node that changed the destination.
 
 - From the node: the local route gives the virtual IP as the source address. A backend on another node cannot send a reply to it, because that node also owns the range. Masquerade changes the source to the address of the output interface.
-- From a pod to a backend on another node: the backend's reply goes to the pod address. The route to the pod subnet goes through the client's node, so IPVS sees the reply. No masquerade is necessary, and the pod address stays visible to the backend.
+- From a pod to a backend on another node: the reply goes back through the client's node, because the route to the pod subnet goes through it. This table adds no masquerade. Netavark masquerades pod traffic that leaves the bridge, so the backend sees the peer address of the client's node. The reply then also goes through the client's node.
 - From a pod to a backend on the same bridge: the backend sends its reply to the client pod directly on the bridge, without the node. The client drops it. Masquerade changes the source to the bridge address of the node, so the reply goes through the node. This includes a pod that connects to itself.
 
 The new table `ip skate-services` does this with marks:
@@ -54,20 +54,28 @@ The new table `ip skate-services` does this with marks:
 
 The rules set the bits with `meta mark | <bit>`, so other marks stay. IPVS keeps the mark when it changes the destination, so the `postrouting` rules see the mark. The node-port table works the same way. IPVS uses a mark to find a `fwmark` virtual server. Node-port marks are `0x4000` to `0x4acf`, so these bits never select one.
 
-Alternative: masquerade all traffic to virtual IPs. Rejected, because a backend on another node then never sees the pod address.
+Alternative: masquerade all traffic to virtual IPs. Rejected, because netavark already decides the source address of traffic that leaves the bridge. The table only adds the cases that netavark does not cover.
 
 Alternative: load `br_netfilter` and set `bridge-nf-call-iptables`, so that bridge replies pass through IPVS. Rejected. It changes all bridged traffic on the node, and a pod that connects to itself still needs masquerade.
 
-### 3. Node-port rules exclude the range
+### 3. Drop ARP requests for the range
+
+The kernel answers an ARP request for any local address, on any interface. With the range local, each node answers ARP requests for `10.30.0.0/16` on the peer network. A node that does not have the route yet sends virtual IP traffic out of its peer interface, because `skatelet routes` adds `10.30.0.0/16 dev <peer interface>` on nodes with more than one interface. This occurs at boot before the first sync, and on a node with an old skatelet. Another node answers and balances the traffic. The same address can belong to a different Service on that node, because each node gives its own virtual IPs. The Lima test showed this.
+
+The table `arp skate-services` drops ARP requests for the range in the `input` hook. The sync writes it in the same `nft -f` file as `ip skate-services`. The client then gets "No route to host", as before this change.
+
+Alternative: set `net.ipv4.conf.all.arp_ignore=1`. Rejected, because it changes ARP for all addresses of the node.
+
+### 4. Node-port rules exclude the range
 
 The node-port rules match `fib daddr type local`. The range is now local, so a connection to a virtual IP on a port with a node-port number would get the node-port mark. IPVS looks up `fwmark` services first, so the connection would go to the node-port Service. The node-port rules now match `ip daddr != { 127.0.0.0/8, 10.30.0.0/16 }`.
 
-### 4. The IPVS sync keeps the route and the table
+### 5. The IPVS sync keeps the route and the tables
 
 `sync_all` checks the route and the table in each run, after the keepalived work:
 
 1. `ip -4 route show table local type local 10.30.0.0/16`. If the output is empty, run `ip route replace local 10.30.0.0/16 dev lo table local`.
-2. Render the `skate-services` table. Apply it with `nft -f` when the text differs from the last applied text, or when `nft list table ip skate-services` fails. This is the same code as the node-port table.
+2. Render the `skate-services` tables. Apply them with `nft -f` when the text differs from the last applied text, or when `nft list table ip skate-services` fails. This is the same code as the node-port table.
 
 A failure is logged and does not stop the keepalived sync or the node-port table.
 
@@ -77,8 +85,8 @@ Boot order: `skate-ipvsmon.timer` starts the sync within about 2 seconds of `tim
 
 ## Risks / Trade-offs
 
-- [The node answers ARP requests for the range on all interfaces] → Nothing on the LAN routes `10.30.0.0/16` to a node, so no host asks. This is the same as for a dummy interface.
-- [Backends see the node address for connections from the node and from pods on the same node] → Kubernetes does the same for these cases. Document it.
+- [A flush of only the ARP table is not detected] → The sync checks only `ip skate-services`. A flush usually removes all tables. A reboot or the next change of the rendered text applies both again.
+- [Backends see a node address, not the client address] → Netavark already masquerades pod traffic that leaves the bridge. Document it.
 - [Another tool uses the mark bits `0x8000` or `0x10000`] → Document the bits next to the node-port bits.
 - [A firewall flush removes the table] → The sync applies it again within about 2 seconds.
 
@@ -87,4 +95,4 @@ Boot order: `skate-ipvsmon.timer` starts the sync within about 2 seconds of `tim
 1. Release the skatelet. `skate upgrade node` installs it. The first sync adds the route and the table. No data or Service changes are necessary.
 2. The node-port table changes, so the first sync applies it again.
 
-Rollback: install the old skatelet, then run `sudo ip route del local 10.30.0.0/16 dev lo table local` and `sudo nft delete table ip skate-services`. Document this in `UPGRADING.md`.
+Rollback: install the old skatelet, then run `sudo ip route del local 10.30.0.0/16 dev lo table local` and `sudo nft delete table ip skate-services` and `sudo nft delete table arp skate-services`. Document this in `UPGRADING.md`.

@@ -8,7 +8,7 @@ A pod on the skate network cannot connect to a Service virtual IP (`10.30.0.0/16
 
 - Each node makes the whole virtual IP range `10.30.0.0/16` a local address range. IPVS then handles requests from pods on that node.
 - Each node keeps a new nftables table, `ip skate-services`. The table masquerades virtual IP traffic from the node itself, and virtual IP traffic from a pod when the backend is on the same node. Replies then go back through the node that did the load balancing.
-- A pod keeps its own source address when the backend is on another node.
+- Each node drops ARP requests for the range, in the table `arp skate-services`. Without this, a node that does not have the route yet sends its virtual IP traffic to another node, where the same address can belong to a different Service.
 - The node-port rules no longer match traffic to a virtual IP. A Service port on a virtual IP that has the same number as a node port goes to that Service.
 - The periodic IPVS sync keeps the route and the table in place. It adds them again within about 2 seconds after a reboot or a firewall flush.
 
@@ -23,7 +23,8 @@ Out of scope: one virtual IP for a Service on all nodes, UDP, IPv6, and a config
 
 ## Impact
 
-- skatelet: `src/skatelet/ipvs.rs` (local route, `skate-services` nftables table, node-port rule change).
+- skatelet: `src/skatelet/ipvs.rs` (local route, `skate-services` nftables tables, node-port rule change).
 - Mark bits: the new table uses the bits `0x8000` and `0x10000`.
-- Backends see the node address, not the client address, for connections from the node and from pods on the same node.
+- Backends see a node address, not the client pod address. Netavark already masquerades pod traffic that leaves the bridge.
+- A connection to an address in the range that is not a virtual IP goes to the node itself.
 - Docs: `README.md`, `UPGRADING.md`.
