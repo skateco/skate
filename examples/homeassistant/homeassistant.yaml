@@ -1,0 +1,169 @@
+# Home Assistant on skate.
+#
+# Before you apply:
+#   1. Set the Ingress host, and point that name at your nodes in your local DNS.
+#   2. Set trusted_proxies in the seed ConfigMap (http.json) to the network
+#      of your nodes.
+#   3. Set TZ to your time zone.
+#
+# Apply:  skate apply -f examples/homeassistant/homeassistant.yaml
+---
+# The /config directory. skate-local keeps it on the node where the pod
+# first starts, and the pod always comes back to that node.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: config
+  namespace: homeassistant
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: skate-local
+  resources:
+    requests:
+      storage: 5Gi
+---
+# The first configuration.yaml and HTTP settings. The container copies each
+# file to /config only when /config does not have it, so later edits stay.
+#
+# Home Assistant keeps its HTTP settings in /config/.storage/http, not in
+# configuration.yaml. It imports an http: block from configuration.yaml only
+# as a "pending" change, and it reverts that change after 5 minutes unless you
+# confirm it in the UI. Thus the trusted proxies go in http.json instead.
+# Change them later in Settings > System > Network.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: seed
+  namespace: homeassistant
+data:
+  configuration.yaml: |
+    default_config:
+
+    frontend:
+      themes: !include_dir_merge_named themes
+
+    automation: !include automations.yaml
+    script: !include scripts.yaml
+    scene: !include scenes.yaml
+  # The skate ingress proxies all requests to Home Assistant. Requests arrive
+  # from an address of a node, and a node can have more than one address.
+  # Set trusted_proxies to the network of your nodes. Each device in this
+  # range can set X-Forwarded-For, so keep the range as small as possible.
+  http.json: |
+    {
+      "version": 3,
+      "minor_version": 2,
+      "key": "http",
+      "data": {
+        "stable": {
+          "server_port": 8123,
+          "use_x_forwarded_for": true,
+          "trusted_proxies": ["192.168.1.0/24"],
+          "cors_allowed_origins": ["https://cast.home-assistant.io"],
+          "login_attempts_threshold": -1,
+          "ip_ban_enabled": true,
+          "ssl_profile": "intermediate_v6",
+          "use_x_frame_options": true,
+          "ssl_peer_certificate_remote": false,
+          "error": null,
+          "error_message": null
+        },
+        "pending": null,
+        "yaml_migration_done": true
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: homeassistant
+  namespace: homeassistant
+spec:
+  # Two instances must not share one /config.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: homeassistant
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: homeassistant
+    spec:
+      containers:
+      - name: homeassistant
+        image: ghcr.io/home-assistant/home-assistant:2026.12
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          set -e
+          [ -f /config/configuration.yaml ] || cp /seed/configuration.yaml /config/
+          mkdir -p /config/.storage
+          [ -s /config/.storage/http ] || cp /seed/http.json /config/.storage/http
+          for f in automations.yaml scripts.yaml scenes.yaml; do
+            [ -f "/config/$f" ] || echo "[]" > "/config/$f"
+          done
+          mkdir -p /config/themes
+          exec /init
+        env:
+        - name: TZ
+          value: Europe/Dublin
+        ports:
+        - containerPort: 8123
+        volumeMounts:
+        - name: config
+          mountPath: /config
+        - name: seed
+          mountPath: /seed
+          readOnly: true
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+      volumes:
+      - name: config
+        persistentVolumeClaim:
+          claimName: config
+      - name: seed
+        configMap:
+          name: seed
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: homeassistant
+  namespace: homeassistant
+spec:
+  selector:
+    app.kubernetes.io/name: homeassistant
+  ports:
+  - protocol: TCP
+    port: 8123
+    targetPort: 8123
+---
+# Plain HTTP for use on a local network. Let's Encrypt cannot issue a
+# certificate here: it must reach port 80 of the host from the internet.
+# The ingress forwards websockets, which the Home Assistant frontend needs.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: homeassistant
+  namespace: homeassistant
+  annotations:
+    # Serve on port 80. Do not redirect to HTTPS.
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    # Backups and media uploads can be large.
+    nginx.ingress.kubernetes.io/proxy-body-size: 512m
+spec:
+  rules:
+  - host: homeassistant.lan
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: homeassistant.homeassistant
+            port:
+              number: 8123
