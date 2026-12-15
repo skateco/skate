@@ -102,4 +102,55 @@ mod tests {
         let out = hb.render("t", &json!({"v": "<a>&b\nY=1"})).unwrap();
         assert_eq!(out, "X=<a>&b\\x0aY=1");
     }
+
+    fn render_ingress(port: u16, annotations: Value) -> String {
+        let mut hb = new();
+        hb.register_template_string(
+            "service",
+            include_str!("../../images/nginx-ingress/service.conf.tmpl"),
+        )
+        .unwrap();
+        let ingress = json!({
+            "port": port,
+            "metadata": {"name": "web", "annotations": annotations},
+            "spec": {"rules": [{
+                "host": "web.example.com",
+                "http": {"paths": [{
+                    "path": "/",
+                    "pathType": "Prefix",
+                    "backend": {"service": {"name": "web.default", "port": {"number": 80}}}
+                }]}
+            }]}
+        });
+        hb.render("service", &ingress).unwrap()
+    }
+
+    #[test]
+    fn ingress_proxy_body_size_annotation_sets_client_max_body_size() {
+        let out = render_ingress(
+            443,
+            json!({"nginx.ingress.kubernetes.io/proxy-body-size": "512m"}),
+        );
+        assert!(out.contains("client_max_body_size 512m;"), "{out}");
+        assert!(!out.contains("client_max_body_size 5M;"), "{out}");
+    }
+
+    #[test]
+    fn ingress_body_size_defaults_to_5m() {
+        let out = render_ingress(443, json!({}));
+        assert!(out.contains("client_max_body_size 5M;"), "{out}");
+    }
+
+    #[test]
+    fn ingress_ssl_redirect_false_proxies_on_port_80() {
+        let out = render_ingress(
+            80,
+            json!({"nginx.ingress.kubernetes.io/ssl-redirect": "false"}),
+        );
+        assert!(!out.contains("return 301"), "{out}");
+        assert!(
+            out.contains("set $upstream http://web.default.svc.cluster.skate:80;"),
+            "{out}"
+        );
+    }
 }
