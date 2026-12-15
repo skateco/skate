@@ -55,6 +55,9 @@ The default policy grants the `skate` namespace a read-only hostPath `/etc/resol
 - [The host's `/etc/resolv.conf` changes after coredns starts] → coredns reads the file at start. A restart of the coredns pod reads it again. A systemd-resolved host always names `127.0.0.53`, so the content does not change there.
 - [The nodes get the new policy after `skate create cluster-resources` runs] → Admission refuses coredns on a node with the old policy. UPGRADING.md tells users to upgrade every node first.
 - [Existing pods keep the old resolver] → UPGRADING.md tells users to create the pods again.
+- [Between `skate upgrade node` and `skate create cluster-resources`, new containers have no resolver] → UPGRADING.md tells users to do the two steps together.
+- [`dns_servers` applies to all podman containers on the node] → The README states it.
+- [Another process on wildcard port 53 stops coredns, and with it the host's `cluster.skate` names] → The README states it.
 
 ## Migration Plan
 

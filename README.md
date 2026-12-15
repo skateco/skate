@@ -168,6 +168,18 @@ Podman adds the nameservers in a pod's `dnsConfig.nameservers` after `169.254.53
 the node has a host firewall, allow UDP and TCP port 53 from the pod subnet to
 `169.254.53.53`.
 
+Know these limits:
+
+- The pods on a node have no other resolver. If coredns stops on the node, its pods
+  cannot resolve names.
+- The setting is in `/etc/containers/containers.conf`, so it applies to all podman
+  containers on the node, also to containers that skate does not manage.
+- coredns cannot start if another process listens on port 53 of all addresses. Then the
+  node also loses `cluster.skate` names on the host.
+- coredns reads the upstream resolvers when it starts. If the host's `/etc/resolv.conf`
+  changes, restart coredns. A host with systemd-resolved always names `127.0.0.53`, so
+  there this does not apply.
+
 ### NodePort Services
 
 A Service with `type: NodePort` is reachable from outside the cluster. Each node accepts TCP

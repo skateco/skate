@@ -19,8 +19,13 @@ Do these steps in this order:
    `skate rollout restart deployment/<name> -n <namespace>`. Podman writes the new nameserver
    only into new containers.
 
-Do step 3 only after step 2 on every node. A node without the new policy refuses the new
-coredns pod.
+Do steps 2 and 3 together, and do step 3 only after step 2 on every node:
+
+- Step 3 deletes the old coredns pod before it creates the new one. A node without the new
+  policy refuses the new pod. That node then has no coredns, and no `cluster.skate` names.
+- After step 2, new containers use `169.254.53.53`, but only the new coredns answers there.
+  Until step 3, containers that start on the node cannot resolve any name. This includes
+  CronJob pods. Create them again after step 3.
 
 If the node runs a standalone dnsmasq, the skate drop-in `/etc/dnsmasq.d/skate.conf` now
 sets `bind-dynamic` and `except-interface=skate-dns`. dnsmasq then listens on each address
