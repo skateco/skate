@@ -471,12 +471,11 @@ fn template_coredns_manifest(config: &Cluster) -> String {
         ))
     });
 
-    let coredns_yaml = COREDNS_MANIFEST
+    COREDNS_MANIFEST
         .replace("%%rewrite_list%%", &rewrite_list.join("\n"))
         .replace("%%forward_list%%", &forward_list.join("\n"))
-        .replace("%%gathersrv_list%%", &gathersrv_list.join("\n"));
-
-    coredns_yaml
+        .replace("%%gathersrv_list%%", &gathersrv_list.join("\n"))
+        .replace("%%cluster_dns%%", crate::node_spec::CLUSTER_DNS_IP)
 }
 
 /// Applies the cluster manifests (coredns, nginx ingress) to every node. They live in
@@ -491,8 +490,9 @@ pub async fn install_cluster_manifests<D: CreateDeps>(
 
 /// The cluster manifests: coredns, templated for the cluster's nodes, and nginx ingress.
 ///
-/// coredns listens on port 53 and 5533. Port 53 serves .cluster.skate by forwarding to
-/// all coredns instances on port 5553, using the gathersrv plugin.
+/// coredns serves .cluster.skate to the host on 127.0.0.1:5053 and to pods on
+/// [`crate::node_spec::CLUSTER_DNS_IP`]:53. Pod names come from every node's coredns on
+/// port 5553, through the gathersrv plugin.
 fn cluster_manifests(cluster: &Cluster) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
     let mut resources = vec![];
     for yaml in [
@@ -812,8 +812,7 @@ mod tests {
         assert!(core_file_env.is_some());
         let core_file = core_file_env.unwrap();
 
-        let expect = r#"
-# What's going on here you might ask? This is to provide at least 2 upstreams to the forward plugin in
+        let expect = r#"# What's going on here you might ask? This is to provide at least 2 upstreams to the forward plugin in
 # order for it to keep doing healthchecks. It doesnt if there's only 1 upstream.
 .:6053 {
 
@@ -833,18 +832,21 @@ mod tests {
     hosts /var/lib/skate/dns/addnhosts
 }
 
-svc.cluster.skate:5053 {
-    
-        bind lo
-    
-        hosts /var/lib/skate/dns/addnhosts
-    
+(svc_zone) {
+    hosts /var/lib/skate/dns/addnhosts
 }
 
-pod.cluster.skate:5053 {
-
+svc.cluster.skate:5053 {
     bind lo
+    import svc_zone
+}
 
+svc.cluster.skate:53 {
+    bind 169.254.53.53
+    import svc_zone
+}
+
+(pod_zone) {
     gathersrv pod.cluster.skate. {
       # n-node-1.skate. 1-
                      pod.n-node-1.skate. 0
@@ -870,14 +872,35 @@ pod.cluster.skate:5053 {
     }
 
     loadbalance round_robin
-
 }
+
+pod.cluster.skate:5053 {
+    bind lo
+    import pod_zone
+}
+
+pod.cluster.skate:53 {
+    bind 169.254.53.53
+    import pod_zone
+}
+
 .:5053 {
     bind lo 0.0.0.0
     forward . 8.8.8.8
 }
+
+.:53 {
+    bind 169.254.53.53
+    forward . /etc/host-resolv.conf
+    cache 30
+}
 "#;
         assert_eq!(core_file.value.clone().unwrap().as_str(), expect);
+
+        // podman's YAML parser refuses a block scalar with an indentation indicator
+        let parsed: DaemonSet = serde_yaml::from_str(&manifest).unwrap();
+        let pod_yaml = serde_yaml::to_string(&parsed).unwrap();
+        assert!(!pod_yaml.contains("|2"), "{pod_yaml}");
     }
 
     #[test]

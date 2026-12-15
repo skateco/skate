@@ -11,7 +11,7 @@ Pods on the `skate` network cannot resolve `<svc>.<ns>.svc.cluster.skate` or `<n
 - `containers.conf` sets `dns_servers = ["169.254.53.53"]`, so every new container, on the skate network or the host network, uses coredns.
 - The default admission policy lets the `skate` namespace mount `/etc/resolv.conf` read-only.
 - The dnsmasq drop-in adds `bind-dynamic` and `except-interface=skate-dns`, so a dnsmasq on the node does not hold port 53 on the cluster DNS address.
-- A pod `dnsConfig` still overrides the nameserver.
+- A pod `dnsConfig.nameservers` list comes after the cluster address. Podman adds it to the `containers.conf` servers.
 
 ## Capabilities
 

@@ -1,5 +1,31 @@
 # Upgrading
 
+## Cluster DNS for pods
+
+Pods can now resolve `<service>.<namespace>.svc.cluster.skate` and
+`<pod>.<namespace>.pod.cluster.skate`. Before, only the node hosts could resolve these names.
+Each node now has the dummy interface `skate-dns` with the address `169.254.53.53`. coredns
+answers on port 53 of this address, and podman gives the address to each new container as
+its nameserver. See "Cluster DNS" in the README.
+
+Do these steps in this order:
+
+1. Install the new `skate`.
+2. Run `skate upgrade node <name>` on every node. Setup adds `skate-dns.service`, sets
+   `dns_servers` in `/etc/containers/containers.conf`, and lets the `skate` namespace mount
+   `/etc/resolv.conf` read-only.
+3. Run `skate create cluster-resources` to apply the new coredns manifest.
+4. Create your pods again, for example with
+   `skate rollout restart deployment/<name> -n <namespace>`. Podman writes the new nameserver
+   only into new containers.
+
+Do step 3 only after step 2 on every node. A node without the new policy refuses the new
+coredns pod.
+
+If the node runs a standalone dnsmasq, the skate drop-in `/etc/dnsmasq.d/skate.conf` now
+sets `bind-dynamic` and `except-interface=skate-dns`. dnsmasq then listens on each address
+and leaves port 53 on `169.254.53.53` to coredns.
+
 ## NodePort Services and the nftables package
 
 Skate now serves Services with `type: NodePort`, and refuses `type: LoadBalancer` and

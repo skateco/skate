@@ -19,7 +19,7 @@
     "selinux_permissive": true
   },
   "containers": {
-    "containers_conf": "[network]\nnetwork_backend = \"netavark\"\ndefault_subnet = \"20.1.0.0/16\"\n[engine]\nhooks_dir = [ \"/etc/containers/oci/hooks.d\" ]\n",
+    "containers_conf": "[containers]\ndns_servers = [ \"169.254.53.53\" ]\n[network]\nnetwork_backend = \"netavark\"\ndefault_subnet = \"20.1.0.0/16\"\n[engine]\nhooks_dir = [ \"/etc/containers/oci/hooks.d\" ]\n",
     "network_backend": "netavark",
     "unqualified_search_registries": [
       "docker.io"
@@ -104,7 +104,7 @@
   },
   "dns": {
     "resolved_dropin": "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n",
-    "dnsmasq_dropin": "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\n"
+    "dnsmasq_dropin": "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\nbind-dynamic\nexcept-interface=skate-dns\n"
   },
   "rsyslog": {
     "config": "# RSYSLOG configuration file for skate\n$PrivDropToUser syslog\n$PrivDropToGroup adm\n\n$template precise,\"%timegenerated:1:24:date-rfc3339% %pri-text% %syslogfacility% %HOSTNAME% %syslogtag%%msg%\\n\"\n$ActionFileDefaultTemplate precise\n\n# Log skate generated log messages to file\n\n:syslogtag, startswith, \"skate\" /var/log/skate.log\n\n# comment out the following line to allow skate messages through.\n# Doing so means you'll also get skate messages in /var/log/syslog\n& stop\n\n\n",
@@ -130,6 +130,12 @@
     {
       "name": "podman-restart.service",
       "content": null,
+      "enable": true,
+      "start": true
+    },
+    {
+      "name": "skate-dns.service",
+      "content": "[Unit]\nDescription=Add the skate cluster DNS address\nBefore=podman-restart.service\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh -c 'ip link show skate-dns >/dev/null 2>&1 || ip link add skate-dns type dummy'\nExecStart=/bin/sh -c 'ip addr replace 169.254.53.53/32 dev skate-dns && ip link set skate-dns up'\n\n[Install]\nWantedBy=multi-user.target\n",
       "enable": true,
       "start": true
     },
@@ -179,7 +185,7 @@
   "disable_units": [
     "firewalld.service"
   ],
-  "policy": "# Default skate node admission policy.\n#\n# Grants the `skate` namespace exactly what manifests/ingress.yaml and\n# manifests/coredns.yaml need. Every other namespace gets `defaults`, which grant\n# no host privileges.\nversion: 1\ndefaults: {}\nnamespaces:\n  skate:\n    # both daemonsets run with hostNetwork: true\n    hostNetwork: true\n    hostPath:\n      # coredns: reads and writes the addnhosts file\n      - prefix: /var/lib/skate/dns\n      # nginx-ingress: config, plus letsencrypt_storage below it\n      - prefix: /var/lib/skate/ingress\n",
+  "policy": "# Default skate node admission policy.\n#\n# Grants the `skate` namespace exactly what manifests/ingress.yaml and\n# manifests/coredns.yaml need. Every other namespace gets `defaults`, which grant\n# no host privileges.\nversion: 1\ndefaults: {}\nnamespaces:\n  skate:\n    # both daemonsets run with hostNetwork: true\n    hostNetwork: true\n    hostPath:\n      # coredns: reads and writes the addnhosts file\n      - prefix: /var/lib/skate/dns\n      # coredns: forwards public names to the host's resolvers\n      - prefix: /etc/resolv.conf\n        readOnly: true\n      # nginx-ingress: config, plus letsencrypt_storage below it\n      - prefix: /var/lib/skate/ingress\n",
   "peers": [
     {
       "node_name": "node-2",

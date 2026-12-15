@@ -20,16 +20,22 @@ spec:
       - name: cni
         hostPath:
           path: /var/lib/skate/dns
+      - name: host-resolv
+        hostPath:
+          path: /etc/resolv.conf
+          type: File
       containers:
       - name: coredns
         image: ghcr.io/skateco/coredns:2.0.0
         volumeMounts:
         - mountPath: /var/lib/skate/dns
           name: cni
+        - mountPath: /etc/host-resolv.conf
+          name: host-resolv
+          readOnly: true
         env:
         - name: CORE_FILE
           value: |
-            
             # What's going on here you might ask? This is to provide at least 2 upstreams to the forward plugin in
             # order for it to keep doing healthchecks. It doesnt if there's only 1 upstream.
             .:6053 {
@@ -37,51 +43,70 @@ spec:
             }
             # serve dns for this node
             .:5553 {
-            
+
                 # rewrite name suffix .n-node-1.skate. .cluster.skate.
                 # rewrite name suffix .n-node-2.skate. .cluster.skate.
                 #...
                 %%rewrite_list%%
-            
+
                 # public since other nodes need to reach this
                 bind lo 0.0.0.0
-            
+
                 hosts /var/lib/skate/dns/addnhosts
             }
-            
-            svc.cluster.skate:5053 {
-                
-                    bind lo
-                
-                    hosts /var/lib/skate/dns/addnhosts
-                
+
+            (svc_zone) {
+                hosts /var/lib/skate/dns/addnhosts
             }
-            
-            pod.cluster.skate:5053 {
-            
+
+            svc.cluster.skate:5053 {
                 bind lo
-            
+                import svc_zone
+            }
+
+            svc.cluster.skate:53 {
+                bind %%cluster_dns%%
+                import svc_zone
+            }
+
+            (pod_zone) {
                 gathersrv pod.cluster.skate. {
                   # n-node-1.skate. 1-
                   %%gathersrv_list%%
                 }
-            
+
                 #forward pod.n-node-1.skate. 127.0.0.1:5553 127.0.0.1:6053 {
                 #  policy sequential
                 #  prefer_udp
                 #  health_check 0.1s
                 #}
                 %%forward_list%%
-            
+
                 cache {
                     disable success
                 }
-            
+
                 loadbalance round_robin
-            
             }
+
+            pod.cluster.skate:5053 {
+                bind lo
+                import pod_zone
+            }
+
+            pod.cluster.skate:53 {
+                bind %%cluster_dns%%
+                import pod_zone
+            }
+
             .:5053 {
                 bind lo 0.0.0.0
                 forward . 8.8.8.8
+            }
+
+            .:53 {
+                bind %%cluster_dns%%
+                forward . /etc/host-resolv.conf
+                cache 30
             }
 

@@ -31,9 +31,9 @@ After a node restarts, pods on the node SHALL resolve cluster names and public n
 - **WHEN** a node restarts and its pods start again
 - **THEN** a pod on that node resolves a Service name and a public name
 
-### Requirement: Pod DNS configuration overrides the cluster resolver
-A pod that sets `dnsConfig.nameservers` SHALL use those nameservers instead of the cluster resolver.
+### Requirement: Pod nameservers come after the cluster resolver
+A pod that sets `dnsConfig.nameservers` SHALL get the cluster resolver first and its own nameservers after it.
 
 #### Scenario: Custom nameserver
 - **WHEN** a pod sets `dnsConfig.nameservers: [1.1.1.1]`
-- **THEN** the pod's resolver configuration names `1.1.1.1`
+- **THEN** the pod's resolver configuration names `169.254.53.53`, then `1.1.1.1`
