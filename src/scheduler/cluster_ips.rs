@@ -130,6 +130,14 @@ fn age(copies: &[Copy], name: &NamespacedName) -> Option<(DateTime<Local>, Strin
 /// 5. the lowest free IP.
 pub fn assign(state: &ClusterState, service: &mut Service) -> Result<(), anyhow::Error> {
     let me = metadata_name(service);
+    if let Some(spec) = service.spec.as_mut()
+        && spec.cluster_ip.as_deref() == Some("None")
+    {
+        eprintln!(
+            "WARNING: service {me}: headless services are not supported, giving it a cluster IP"
+        );
+        spec.cluster_ip = None;
+    }
     let copies = copies(state);
     let (own, others): (Vec<&Copy>, Vec<&Copy>) = copies.iter().partition(|c| c.name == me);
     // an IP a copy of this Service already holds is carried over by a replan or a
@@ -186,6 +194,7 @@ pub fn assign(state: &ClusterState, service: &mut Service) -> Result<(), anyhow:
             // already have this Service on the IP
             let safe = held
                 .iter()
+                .filter(|h| !h.tombstoned)
                 .all(|h| own.iter().any(|c| c.node == h.node && c.ip == ip));
             older && safe
         };
@@ -511,6 +520,24 @@ mod tests {
         ]);
         tombstone(&mut state, 1, "old");
         assert_eq!(assigned(&state, "web", None).unwrap(), "10.30.0.7");
+    }
+
+    #[test]
+    fn a_tombstoned_leftover_on_another_node_does_not_move_a_live_service() {
+        let mut state = cluster(vec![
+            vec![copy_of("web", "10.30.0.7", 1)],
+            vec![copy_of("web", "10.30.0.7", 1)],
+            vec![copy_of("old", "10.30.0.7", 9)],
+        ]);
+        tombstone(&mut state, 0, "old");
+        assert_eq!(assigned(&state, "web", None).unwrap(), "10.30.0.7");
+    }
+
+    #[test]
+    fn a_headless_service_gets_a_cluster_ip() {
+        let state = cluster(vec![vec![]]);
+        let want = preferred(&NamespacedName::new("web", "data")).to_string();
+        assert_eq!(assigned(&state, "web", Some("None")).unwrap(), want);
     }
 
     #[test]

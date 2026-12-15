@@ -26,6 +26,14 @@ no other Service has it, else a free IP. On the nodes where the IP changes, traf
 Service stops for a short time, and clients that saved the old IP must resolve the name
 again. If a node refuses an IP because another Service still has it there, run step 4 again.
 
+A headless Service (`clusterIP: None`) now gets a cluster IP, and `skate` prints a warning.
+Before, the node gave it an IP with no warning.
+
+To roll back, install the old `skate` and the old skatelet. The Services keep their IPs. The
+old skatelet does not check which IPs are in use, so a Service that you create after the
+rollback can get the IP of another Service. Delete and apply such a Service again until it
+gets a free IP.
+
 ## Pods reach Service virtual IPs
 
 Before, a pod could not connect to a Service virtual IP (`10.30.0.0/16`). The connection

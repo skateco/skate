@@ -22,7 +22,7 @@ The current state:
 - Convergence of old clusters with one `skate cluster reschedule`.
 
 **Non-Goals:**
-- Headless Services (`clusterIP: None`) and `clusterIPs` with more than one address.
+- Headless Services and `clusterIPs` with more than one address. `clusterIP: None` gets a cluster IP and a warning.
 - A hold-off time before a freed IP is reused.
 - Changes to the routes or nftables tables for Service IPs (see open PR #407).
 
@@ -86,4 +86,4 @@ The DNS entry is replaced on every apply, so the old name entry goes. The sync r
 3. Run `skate cluster reschedule --dry-run` and read the Service changes.
 4. Run `skate cluster reschedule`. Each Service with different IPs gets one IP. Its traffic can break for a short time on the nodes where the IP changes.
 
-Rollback: install the old CLI and skatelet. The stored IPs stay as they are, and the old skatelet keeps them.
+Rollback: install the old CLI and skatelet. The stored IPs stay as they are, and the old skatelet keeps them. A Service created after a rollback can get an IP that another Service holds, because the old counter does not check used IPs.

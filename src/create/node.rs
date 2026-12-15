@@ -709,12 +709,15 @@ mod propagation_tests {
 
     #[tokio::test]
     async fn services_reach_the_new_node_with_the_cluster_ip() {
-        let svc = |generation: i64| {
+        let svc_ip = |generation: i64, ip: &str| {
             crate::test_helpers::objects::stored_record(
-                "apiVersion: v1\nkind: Service\nmetadata: {name: web, namespace: apps}\nspec:\n  clusterIP: 10.30.0.9\n  selector: {app.kubernetes.io/name: web}\n  ports: [{port: 80}]\n",
+                &format!(
+                    "apiVersion: v1\nkind: Service\nmetadata: {{name: web, namespace: apps}}\nspec:\n  clusterIP: {ip}\n  selector: {{app.kubernetes.io/name: web}}\n  ports: [{{port: 80}}]\n"
+                ),
                 |m| m.generation = Some(generation),
             )
         };
+        let svc = |generation: i64| svc_ip(generation, "10.30.0.9");
         let with = |name: &str, items| {
             let mut n = crate::test_helpers::objects::node_state(name);
             n.host_info
@@ -735,12 +738,13 @@ mod propagation_tests {
             nodes: vec![
                 with("node-1", vec![svc(2)]),
                 with("node-2", vec![]),
-                with("node-3", vec![svc(1)]),
+                with("node-3", vec![svc_ip(1, "10.30.0.8")]),
             ],
         };
         let new_node = MockNodeClient::new("node-2");
+        let stale_node = MockNodeClient::new("node-3");
         let conns = NodeClients {
-            clients: vec![Box::new(new_node.clone())],
+            clients: vec![Box::new(new_node.clone()), Box::new(stale_node.clone())],
         };
         let node = Node {
             name: "node-2".to_string(),
@@ -766,6 +770,7 @@ mod propagation_tests {
             applied[0].1
         );
         assert!(applied[0].1.contains("generation: 2"), "{}", applied[0].1);
+        assert!(stale_node.calls().is_empty(), "{:?}", stale_node.calls());
     }
 
     #[tokio::test]
