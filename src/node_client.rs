@@ -648,14 +648,7 @@ pub struct HostInfo {
 
 impl From<HostInfo> for NodeState {
     fn from(val: HostInfo) -> Self {
-        // warnings add to the message but keep the node schedulable
-        let warnings = val.warnings();
-        let (status, mut messages) = match val.healthy() {
-            Ok(_) => (NodeStatus::Healthy, vec![]),
-            Err(errs) => (NodeStatus::Unhealthy, errs),
-        };
-        messages.extend(warnings);
-        let message = (!messages.is_empty()).then(|| messages.join(". "));
+        let (status, message) = val.status_and_message();
         NodeState {
             node_name: val.node_name.to_string(),
             status,
@@ -729,6 +722,18 @@ impl HostInfo {
             return Ok(());
         }
         Err(errs)
+    }
+
+    /// The node's status and message. Warnings add to the message but keep the node
+    /// Healthy, so it still takes pods.
+    pub fn status_and_message(&self) -> (NodeStatus, Option<String>) {
+        let (status, mut messages) = match self.healthy() {
+            Ok(_) => (NodeStatus::Healthy, vec![]),
+            Err(errs) => (NodeStatus::Unhealthy, errs),
+        };
+        messages.extend(self.warnings());
+        let message = (!messages.is_empty()).then(|| messages.join(". "));
+        (status, message)
     }
 
     /// Problems that don't stop the node from taking pods, eg missing routes. Empty for
