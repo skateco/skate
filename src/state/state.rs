@@ -1182,6 +1182,39 @@ mod tests {
         nodes.iter().map(|n| n.node_name.clone()).sorted().collect()
     }
 
+    #[test]
+    fn a_planned_copy_keeps_the_creation_time_of_the_copy_it_replaces() {
+        let yaml =
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app, namespace: ns}\ndata: {A: b}\n";
+        let mut old = crate::test_helpers::objects::stored_record(yaml, |_| {});
+        let created = chrono::Local::now() - chrono::Duration::days(3);
+        old.created_at = created;
+        let mut node = node_with("node1", vec![old]);
+        let v: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let mut planned = crate::supported_resources::SupportedResources::try_from(&v)
+            .unwrap()
+            .fixup()
+            .unwrap();
+        planned
+            .metadata_mut()
+            .labels
+            .get_or_insert_default()
+            .insert(
+                crate::util::SkateLabels::Hash.to_string(),
+                "new".to_string(),
+            );
+        node.reconcile_object_creation(&planned).unwrap();
+        let resources = &node.system_info().unwrap().resources;
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].manifest_hash, "new");
+        assert_eq!(resources[0].created_at, created);
+
+        let mut fresh = node_with("node2", vec![]);
+        fresh.reconcile_object_creation(&planned).unwrap();
+        let age = chrono::Local::now() - fresh.system_info().unwrap().resources[0].created_at;
+        assert!(age < chrono::Duration::minutes(1), "{age}");
+    }
+
     fn tombstoned(mut node: NodeState, generation: i64) -> NodeState {
         let si = node
             .host_info
