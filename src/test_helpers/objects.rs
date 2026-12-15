@@ -54,6 +54,7 @@ pub fn node_state(name: &str) -> NodeState {
                 resources: vec![],
                 tombstones: vec![],
                 routes: None,
+                features: vec![crate::scheduler::NODE_PORTS_FEATURE.to_string()],
                 cpu_freq_mhz: 2,
                 cpu_usage: 0.0,
                 cpu_brand: "Intel".to_string(),

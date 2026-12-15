@@ -139,6 +139,10 @@ pub struct SystemInfo {
     /// a skatelet older than that change.
     #[serde(default)]
     pub routes: Option<crate::skatelet::routes::RoutesReport>,
+    /// Features this skatelet supports, eg `node-ports` (openspec change
+    /// `add-node-port-service`). Empty from an older skatelet.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 // TODO - have more generic ObjectMeta type for explaining existing resources
@@ -306,6 +310,7 @@ pub(crate) async fn info_json(
                 .join(crate::skatelet::routes::ROUTES_STATUS_FILE),
             chrono::Utc::now(),
         )),
+        features: vec![crate::scheduler::NODE_PORTS_FEATURE.to_string()],
     };
     Ok(serde_json::to_string(&info)?)
 }

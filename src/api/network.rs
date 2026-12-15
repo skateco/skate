@@ -12,8 +12,13 @@ use serde::Serialize;
 pub(crate) struct ServiceSummary {
     pub namespace: String,
     pub name: String,
+    /// `ClusterIP` or `NodePort`.
+    #[serde(rename = "type")]
+    pub service_type: String,
     /// The ports the Service exposes.
     pub ports: Vec<i32>,
+    /// The node port of each of `ports`, for a NodePort Service.
+    pub node_ports: Vec<Option<i32>>,
     pub created_at: DateTime<Local>,
     /// The stored manifest.
     #[serde(skip)]
@@ -24,17 +29,14 @@ impl From<&ObjectListItem> for ServiceSummary {
     fn from(item: &ObjectListItem) -> Self {
         let manifest = item.manifest.clone().unwrap_or_default();
         let service: Service = serde_yaml::from_value(manifest.clone()).unwrap_or_default();
+        let spec = service.spec.unwrap_or_default();
+        let ports = spec.ports.unwrap_or_default();
         ServiceSummary {
             namespace: item.name.namespace.clone(),
             name: item.name.name.clone(),
-            ports: service
-                .spec
-                .unwrap_or_default()
-                .ports
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.port)
-                .collect(),
+            service_type: spec.type_.unwrap_or_else(|| "ClusterIP".to_string()),
+            ports: ports.iter().map(|p| p.port).collect(),
+            node_ports: ports.iter().map(|p| p.node_port).collect(),
             created_at: item.created_at,
             manifest,
         }
@@ -130,6 +132,21 @@ mod tests {
             name: None,
         };
         assert_eq!(services(&s, &skate)[0].name, "dns");
+        assert_eq!(all[0].service_type, "ClusterIP");
+        assert_eq!(all[0].node_ports, vec![None, None]);
+    }
+
+    #[test]
+    fn node_port_services_carry_their_type_and_node_ports() {
+        let s = state(&[
+            "apiVersion: v1\nkind: Service\nmetadata: {name: pg, namespace: data}\nspec:\n  type: NodePort\n  ports: [{port: 5432, nodePort: 30432}]\n",
+        ]);
+        let all = services(&s, &Filter::default());
+        assert_eq!(all[0].service_type, "NodePort");
+        assert_eq!(all[0].node_ports, vec![Some(30432)]);
+        let json = serde_json::to_value(&all[0]).unwrap();
+        assert_eq!(json["type"], "NodePort", "{json}");
+        assert_eq!(json["node_ports"], serde_json::json!([30432]), "{json}");
     }
 
     #[test]

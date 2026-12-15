@@ -47,7 +47,7 @@ You can deploy:
 - Ingress
 - Secrets
 - ConfigMaps
-- Services
+- Services (ClusterIP and NodePort)
 
 An nginx ingress runs on port 80 and 443 on all nodes.
 Lets-encrypt provides the certificates.
@@ -151,6 +151,41 @@ skate rollout restart deployment/<name> -n <namespace>
 
 `binaryData` isn't supported, and a ConfigMap's data is limited to 1 MiB. See
 [hack/test-configmap.yaml](./hack/test-configmap.yaml) for an example.
+
+### NodePort Services
+
+A Service with `type: NodePort` is reachable from outside the cluster. Each node accepts TCP
+connections on the node port, on each of its IPv4 addresses, and sends them to the
+Service's pods on any node.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: data
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+  - port: 5432
+    nodePort: 30432 # optional
+```
+
+- The node port is in the range `30000-32767`, and is the same on every node.
+- If you omit `nodePort`, skate gives the lowest free port. A re-apply keeps that port.
+- Skate refuses a node port that another Service uses.
+- Node ports support only TCP. Skate refuses `type: LoadBalancer` and `type: ExternalName`.
+- The pods see the address of the node that got the connection, not the client address.
+- `skate get services` shows node ports as `5432:30432/TCP`.
+
+Each node keeps the nftables table `ip skate-nodeports`. The table marks node-port traffic
+with the bit `0x4000` and the bits below it, and masquerades it. Do not use these mark bits
+in other firewall rules. If the node has a host firewall, such as ufw, open `30000-32767/tcp`.
+A host process that listens on a node port does not get the traffic for that port.
+
+See [hack/test-service.yaml](./hack/test-service.yaml) for an example.
 
 ### Supported manifest attributes
 

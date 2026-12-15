@@ -1,6 +1,7 @@
 use crate::deps::{With, WithDB};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
+use crate::scheduler::node_ports::{NODE_PORT_MAX, NODE_PORT_MIN, is_node_port};
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource::{Resource, ResourceType, list_resources_by_type};
 use crate::util::NamespacedName;
@@ -10,7 +11,9 @@ use clap::{Args, Subcommand};
 use handlebars::Handlebars;
 use itertools::Itertools;
 use k8s_openapi::api::core::v1::Service;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use log::{error, info};
+use serde::Serialize;
 use serde_json::json;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
@@ -23,6 +26,14 @@ use std::path::{Path, PathBuf};
 
 const TERMINATED_MAX_AGE: i64 = 300; // seconds
 const CLEANUP_INTERVAL: i64 = 30; //seconds
+
+/// The nftables table that marks and masquerades node-port traffic (openspec change
+/// `add-node-port-service`, design D2). Skate owns it and rewrites it whole.
+pub(crate) const NODE_PORT_TABLE: &str = "skate-nodeports";
+/// The mark bit for node-port traffic; the bits below it hold `port - NODE_PORT_MIN`.
+const NODE_PORT_MARK: i32 = 0x4000;
+/// The last table the sync applied, in `run_dir`.
+const NODE_PORT_TABLE_FILE: &str = "skate-nodeports.nft";
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Commands {
@@ -107,11 +118,33 @@ pub(crate) async fn sync_all(
     let services = list_resources_by_type(db, &ResourceType::Service).await?;
     let mut changed = false;
     let mut known = HashSet::new();
+    // the node ports with a keepalived virtual server: only these get a firewall mark
+    let mut ports: Vec<i32> = vec![];
     for record in &services {
         let name = NamespacedName::new(&record.name, &record.namespace);
         known.insert(format!("{}.conf", name));
-        match sync_service(paths, &name, record, resolve) {
-            Ok(c) => changed |= c,
+        // a port another Service already has (only possible in records stored before
+        // the scheduler checked conflicts) is left to the first Service
+        let own: Vec<NodePort> = serde_json::from_value::<Service>(record.manifest.clone())
+            .map(|svc| node_ports(&svc))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                let taken = ports.contains(&p.node_port);
+                if taken {
+                    error!(
+                        "service {}: node port {} is already used by another service",
+                        name, p.node_port
+                    );
+                }
+                !taken
+            })
+            .collect();
+        match sync_service(paths, &name, record, &own, resolve) {
+            Ok(c) => {
+                changed |= c;
+                ports.extend(own.iter().map(|p| p.node_port));
+            }
             Err(e) => error!("failed to sync service {}: {}", name, e),
         }
     }
@@ -119,6 +152,138 @@ pub(crate) async fn sync_all(
     if changed {
         execer.exec("systemctl", &["reload", "keepalived"], None)?;
     }
+    // after keepalived, so a failing nft can't hold up the cluster IPs
+    if let Err(e) = sync_node_port_table(execer, paths, &ports) {
+        error!(
+            "failed to sync the {} nftables table: {}",
+            NODE_PORT_TABLE, e
+        );
+    }
+    Ok(())
+}
+
+/// One node port of a Service, as the keepalived template uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub(crate) struct NodePort {
+    pub node_port: i32,
+    /// The firewall mark that selects the port's IPVS virtual server.
+    pub mark: i32,
+    /// The pods' port.
+    pub target_port: i32,
+}
+
+/// The node ports of a NodePort Service. Ignores a node port outside the range, which
+/// the scheduler never gives.
+pub(crate) fn node_ports(service: &Service) -> Vec<NodePort> {
+    if !is_node_port(service) {
+        return vec![];
+    }
+    service
+        .spec
+        .as_ref()
+        .and_then(|s| s.ports.as_ref())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let node_port = p
+                .node_port
+                .filter(|n| (NODE_PORT_MIN..=NODE_PORT_MAX).contains(n))?;
+            let target_port = match &p.target_port {
+                Some(IntOrString::Int(t)) => *t,
+                _ => p.port,
+            };
+            Some(NodePort {
+                node_port,
+                mark: node_port_mark(node_port),
+                target_port,
+            })
+        })
+        .collect()
+}
+
+fn node_port_mark(node_port: i32) -> i32 {
+    NODE_PORT_MARK | (node_port - NODE_PORT_MIN)
+}
+
+/// The `nft -f` script that replaces the node-port table: one mark rule per port in
+/// prerouting and output, and a masquerade of marked traffic. With no ports, the script
+/// only deletes the table.
+pub(crate) fn render_node_port_table(ports: &[i32]) -> String {
+    // declaring the table first makes the delete safe when it doesn't exist
+    let mut out = format!("table ip {NODE_PORT_TABLE}\ndelete table ip {NODE_PORT_TABLE}\n");
+    let ports: Vec<_> = ports.iter().copied().sorted().dedup().collect();
+    if ports.is_empty() {
+        return out;
+    }
+    let rules = |indent: &str| {
+        ports
+            .iter()
+            .map(|p| {
+                format!(
+                    "{indent}ip daddr != 127.0.0.0/8 fib daddr type local tcp dport {p} meta mark set {:#x}\n",
+                    node_port_mark(*p)
+                )
+            })
+            .collect::<String>()
+    };
+    out.push_str(&format!("table ip {NODE_PORT_TABLE} {{\n"));
+    out.push_str(
+        "\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n",
+    );
+    out.push_str(&rules("\t\t"));
+    out.push_str("\t}\n");
+    out.push_str("\tchain output {\n\t\ttype route hook output priority mangle; policy accept;\n");
+    out.push_str(&rules("\t\t"));
+    out.push_str("\t}\n");
+    out.push_str(
+        "\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n",
+    );
+    out.push_str(&format!(
+        "\t\tmeta mark & {NODE_PORT_MARK:#x} == {NODE_PORT_MARK:#x} masquerade\n"
+    ));
+    out.push_str("\t}\n}\n");
+    out
+}
+
+/// Applies the node-port table when it differs from the last one applied, or when it
+/// is gone (a reboot or a firewall flush). A node that never had a node port never runs
+/// `nft`.
+fn sync_node_port_table(
+    execer: &dyn ShellExec,
+    paths: &IpvsPaths,
+    ports: &[i32],
+) -> Result<(), SkateError> {
+    let applied = paths.run_dir.join(NODE_PORT_TABLE_FILE);
+    let previous = fs::read_to_string(&applied).ok();
+    let rendered = render_node_port_table(ports);
+    let stale = previous.as_deref() != Some(rendered.as_str());
+    if ports.is_empty() {
+        // nothing to remove unless an earlier run added ports
+        if previous.is_none() || !stale {
+            return Ok(());
+        }
+    } else if !stale
+        && execer
+            .exec("nft", &["list", "table", "ip", NODE_PORT_TABLE], None)
+            .is_ok()
+    {
+        return Ok(());
+    }
+
+    info!(
+        "applying the {} nftables table: {:?}",
+        NODE_PORT_TABLE, ports
+    );
+    fs::create_dir_all(&paths.run_dir)?;
+    let pending = paths.run_dir.join(format!("{NODE_PORT_TABLE_FILE}.new"));
+    fs::write(&pending, &rendered)?;
+    let path = pending.to_string_lossy().to_string();
+    if let Err(e) = execer.exec("nft", &["-f", &path], None) {
+        // a record no table matches, so the next run tries again, also to delete it
+        fs::write(&applied, "failed\n")?;
+        return Err(anyhow!("nft -f {}: {}", path, e).into());
+    }
+    fs::rename(&pending, &applied)?;
     Ok(())
 }
 
@@ -150,6 +315,7 @@ fn sync_service(
     paths: &IpvsPaths,
     svc_name: &NamespacedName,
     record: &Resource,
+    node_ports: &[NodePort],
     resolve: &dyn Fn(&str) -> HashSet<String>,
 ) -> Result<bool, SkateError> {
     let out = paths.keepalived_dir.join(format!("{}.conf", svc_name));
@@ -193,9 +359,10 @@ fn sync_service(
     let terminating = paths.terminated_list(&fqn.to_string())?;
 
     // the hash is kept per service (several services can share a selector)
-    let something_changed = paths.hash_changed(&addrs, &terminating, &svc_name.to_string())?
-        || cleaned
-        || !out.exists();
+    let something_changed =
+        paths.hash_changed(&addrs, &terminating, node_ports, &svc_name.to_string())?
+            || cleaned
+            || !out.exists();
     if !something_changed {
         info!("no changes detected: {:?}", &addrs.into_iter().sorted());
         return Ok(false);
@@ -253,6 +420,7 @@ fn sync_service(
             "manifest": manifest,
             "target_ips": addrs,
             "deleted_ips": deleted,
+            "node_ports": node_ports,
         }),
         file,
     )?;
@@ -264,6 +432,7 @@ impl IpvsPaths {
         &self,
         addrs: &HashSet<String>,
         terminating: &HashSet<String>,
+        node_ports: &[NodePort],
         service_name: &str,
     ) -> Result<bool, SkateError> {
         let mut addrs_hasher = DefaultHasher::new();
@@ -274,10 +443,14 @@ impl IpvsPaths {
         let deleted: Vec<_> = terminating.iter().cloned().sorted().collect();
         deleted.hash(&mut terminating_hasher);
 
+        let mut node_ports_hasher = DefaultHasher::new();
+        node_ports.hash(&mut node_ports_hasher);
+
         let new_hash = format!(
-            "{:x}|{:x}",
+            "{:x}|{:x}|{:x}",
             addrs_hasher.finish(),
-            terminating_hasher.finish()
+            terminating_hasher.finish(),
+            node_ports_hasher.finish()
         );
         let hash_file_name = self.run_file(service_name, "hash");
 
@@ -550,6 +723,280 @@ mod tests {
         let exec = RecordingExec::default();
         sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
         assert_eq!(reloads(&exec), 0);
+    }
+
+    async fn store_node_port_service(db: &SqlitePool, name: &str, node_port: Option<i32>) {
+        let mut port = serde_json::json!({"port": 80, "targetPort": 8080});
+        let mut spec = serde_json::json!({
+            "clusterIP": "10.30.0.9",
+            "selector": {"app.kubernetes.io/name": name},
+        });
+        if let Some(np) = node_port {
+            port["nodePort"] = np.into();
+            spec["type"] = "NodePort".into();
+        }
+        spec["ports"] = serde_json::json!([port]);
+        let record = Resource {
+            name: name.to_string(),
+            namespace: "web".to_string(),
+            resource_type: ResourceType::Service,
+            manifest: serde_json::json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": name, "namespace": "web"},
+                "spec": spec,
+            }),
+            ..Default::default()
+        };
+        upsert_resource(db, &record).await.unwrap();
+    }
+
+    fn nft_applies(exec: &RecordingExec) -> usize {
+        exec.calls()
+            .iter()
+            .filter(|c| c.starts_with("nft -f "))
+            .count()
+    }
+
+    fn applied_table(p: &IpvsPaths) -> Option<String> {
+        std::fs::read_to_string(p.run_dir.join(NODE_PORT_TABLE_FILE)).ok()
+    }
+
+    #[test]
+    fn renders_the_node_port_table() {
+        let empty = "table ip skate-nodeports\ndelete table ip skate-nodeports\n";
+        assert_eq!(render_node_port_table(&[]), empty);
+        assert_eq!(
+            render_node_port_table(&[30002]),
+            format!(
+                "{empty}table ip skate-nodeports {{
+\tchain prerouting {{
+\t\ttype filter hook prerouting priority mangle; policy accept;
+\t\tip daddr != 127.0.0.0/8 fib daddr type local tcp dport 30002 meta mark set 0x4002
+\t}}
+\tchain output {{
+\t\ttype route hook output priority mangle; policy accept;
+\t\tip daddr != 127.0.0.0/8 fib daddr type local tcp dport 30002 meta mark set 0x4002
+\t}}
+\tchain postrouting {{
+\t\ttype nat hook postrouting priority srcnat; policy accept;
+\t\tmeta mark & 0x4000 == 0x4000 masquerade
+\t}}
+}}
+"
+            )
+        );
+        // sorted, and the same whatever order the services come in
+        let two = render_node_port_table(&[32767, 30000]);
+        assert_eq!(two, render_node_port_table(&[30000, 32767, 30000]));
+        let p0 = two.find("dport 30000 meta mark set 0x4000\n").unwrap();
+        let p1 = two.find("dport 32767 meta mark set 0x4acf\n").unwrap();
+        assert!(p0 < p1, "{two}");
+    }
+
+    #[tokio::test]
+    async fn sync_all_serves_node_ports() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "pg", Some(30002)).await;
+        let ips = |_: &str| HashSet::from(["20.1.0.5".to_string()]);
+
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &ips).await.unwrap();
+        assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+        let conf = std::fs::read_to_string(p.keepalived_dir.join("pg.web.conf")).unwrap();
+        assert!(conf.contains("virtual_server 10.30.0.9 80"), "{conf}");
+        assert!(conf.contains("virtual_server fwmark 16386 {"), "{conf}");
+        assert_eq!(
+            conf.matches("real_server 20.1.0.5 8080").count(),
+            2,
+            "{conf}"
+        );
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[30002]));
+
+        // nothing changed: the table is checked, not applied, and keepalived not reloaded
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &ips).await.unwrap();
+        assert_eq!(reloads(&exec), 0, "{:?}", exec.calls());
+        assert_eq!(nft_applies(&exec), 0, "{:?}", exec.calls());
+        assert!(
+            exec.calls()
+                .contains(&"nft list table ip skate-nodeports".to_string())
+        );
+
+        // the node port changes: one rewrite and reload, and the table follows
+        store_node_port_service(&db, "pg", Some(30010)).await;
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &ips).await.unwrap();
+        assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+        let conf = std::fs::read_to_string(p.keepalived_dir.join("pg.web.conf")).unwrap();
+        assert!(conf.contains("virtual_server fwmark 16394 {"), "{conf}");
+        assert!(!conf.contains("fwmark 16386"), "{conf}");
+        assert_eq!(nft_applies(&exec), 1);
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[30010]));
+    }
+
+    #[tokio::test]
+    async fn sync_all_reapplies_a_missing_table() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "pg", Some(30002)).await;
+        sync_all(&db, &RecordingExec::default(), &p, &|_| HashSet::new())
+            .await
+            .unwrap();
+
+        // eg a reboot or a firewall flush
+        let exec = RecordingExec::default().fail_on("nft list");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+    }
+
+    #[tokio::test]
+    async fn a_failing_nft_does_not_stop_the_keepalived_sync() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "pg", Some(30002)).await;
+
+        let exec = RecordingExec::default().fail_on("nft");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+        assert_eq!(applied_table(&p).as_deref(), Some("failed\n"));
+
+        // the next run tries again
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+    }
+
+    #[tokio::test]
+    async fn node_port_rules_go_with_the_service() {
+        for change in ["cluster-ip", "delete"] {
+            let db = test_db().await;
+            let dir = TempDir::new();
+            let p = paths(&dir);
+            std::fs::create_dir_all(&p.run_dir).unwrap();
+            store_node_port_service(&db, "pg", Some(30002)).await;
+            let ips = |_: &str| HashSet::from(["20.1.0.5".to_string()]);
+            sync_all(&db, &RecordingExec::default(), &p, &ips)
+                .await
+                .unwrap();
+
+            match change {
+                "cluster-ip" => store_node_port_service(&db, "pg", None).await,
+                _ => crate::skatelet::database::resource::delete_resource(
+                    &db,
+                    &ResourceType::Service,
+                    "pg",
+                    "web",
+                )
+                .await
+                .unwrap(),
+            }
+            let exec = RecordingExec::default();
+            sync_all(&db, &exec, &p, &ips).await.unwrap();
+            assert_eq!(reloads(&exec), 1, "{change}: {:?}", exec.calls());
+            let conf = std::fs::read_to_string(p.keepalived_dir.join("pg.web.conf"));
+            match change {
+                "cluster-ip" => {
+                    let conf = conf.unwrap();
+                    assert!(conf.contains("virtual_server 10.30.0.9 80"), "{conf}");
+                    assert!(!conf.contains("fwmark"), "{conf}");
+                }
+                _ => assert!(conf.is_err(), "{change}"),
+            }
+            assert_eq!(nft_applies(&exec), 1, "{change}: {:?}", exec.calls());
+            assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[]));
+
+            // with no node port left, later runs leave nft alone
+            let exec = RecordingExec::default();
+            sync_all(&db, &exec, &p, &ips).await.unwrap();
+            assert!(
+                !exec.calls().iter().any(|c| c.starts_with("nft")),
+                "{change}: {:?}",
+                exec.calls()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_of_the_table_is_tried_again() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "pg", Some(30002)).await;
+        sync_all(&db, &RecordingExec::default(), &p, &|_| HashSet::new())
+            .await
+            .unwrap();
+
+        store_node_port_service(&db, "pg", None).await;
+        let exec = RecordingExec::default().fail_on("nft -f");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[]));
+    }
+
+    #[tokio::test]
+    async fn only_served_and_unique_node_ports_are_marked() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "a", Some(30002)).await;
+        // stored before the scheduler checked conflicts
+        store_node_port_service(&db, "b", Some(30002)).await;
+        // no selector: keepalived gets no virtual server for it
+        let record = Resource {
+            name: "nosel".to_string(),
+            namespace: "web".to_string(),
+            resource_type: ResourceType::Service,
+            manifest: serde_json::json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": "nosel", "namespace": "web"},
+                "spec": {"type": "NodePort", "clusterIP": "10.30.0.8",
+                         "ports": [{"port": 80, "nodePort": 30005}]},
+            }),
+            ..Default::default()
+        };
+        upsert_resource(&db, &record).await.unwrap();
+
+        sync_all(&db, &RecordingExec::default(), &p, &|_| HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[30002]));
+        let a = std::fs::read_to_string(p.keepalived_dir.join("a.web.conf")).unwrap();
+        let b = std::fs::read_to_string(p.keepalived_dir.join("b.web.conf")).unwrap();
+        assert_eq!(
+            a.contains("fwmark") as u8 + b.contains("fwmark") as u8,
+            1,
+            "{a}\n{b}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_node_without_node_ports_never_runs_nft() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_service(&db, "a", Some("10.30.0.2"), true).await;
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert!(
+            !exec.calls().iter().any(|c| c.starts_with("nft")),
+            "{:?}",
+            exec.calls()
+        );
     }
 
     #[test]

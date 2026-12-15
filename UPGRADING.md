@@ -1,5 +1,29 @@
 # Upgrading
 
+## NodePort Services and the nftables package
+
+Skate now serves Services with `type: NodePort`, and refuses `type: LoadBalancer` and
+`type: ExternalName`. Before, it accepted these types and did nothing with them. See
+"NodePort Services" in the README.
+
+Nodes need the `nftables` package. Run `skate upgrade node <name>` on every node. Setup
+installs the package and the new skatelet. A NodePort Service on a node with an old
+skatelet gets no node port there, and `skate apply` prints a warning that names the node.
+
+A Service that you applied with `type: NodePort` before this change has no node port yet.
+Apply it again to give it one.
+
+`skate create node` and `skate cluster reschedule` skip, with a warning, a stored Service
+that skate now refuses, for example `type: LoadBalancer`. Change the Service to `ClusterIP`
+or `NodePort` and apply it again, or delete it.
+
+After the upgrade, the first sync on each node rewrites the keepalived configuration of
+every Service and reloads keepalived once.
+
+To roll back a node, install the old skatelet, then run
+`sudo nft delete table ip skate-nodeports` on the node. The old skatelet does not remove
+the table.
+
 ## Routes repaired each minute, and a route status on each node
 
 Each node now applies its routes to the other nodes' pod subnets each minute, through the new

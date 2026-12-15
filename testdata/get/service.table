@@ -1,2 +1,2 @@
- NAMESPACE  NAME  CLUSTERIP  EXTERNALIP  PORTS  AGE 
- web        api   -          -           80     3d  
+ NAMESPACE  NAME  TYPE       CLUSTERIP  EXTERNALIP  PORTS  AGE 
+ web        api   ClusterIP  -          -           80     3d  

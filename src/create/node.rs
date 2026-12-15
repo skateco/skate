@@ -400,7 +400,8 @@ async fn propagate_static_resources(
             Ok::<_, Box<dyn Error>>(manifest)
         })
         .collect();
-    let all_manifests = all_manifests?;
+    // node ports come from the whole cluster, not the new node alone
+    let all_manifests = crate::scheduler::node_ports::prepare_replan(state, all_manifests?);
 
     println!("propagating {} resources", all_manifests.len());
 
