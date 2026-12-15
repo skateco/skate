@@ -780,6 +780,11 @@ fn units(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
             } else {
                 h.unchanged("units", format!("{name} active"));
             }
+        } else if unit.enable && restart.is_some() {
+            // a oneshot such as skate-routes.service: run it again with its new inputs
+            h.change("units", format!("run {name}"), |h| {
+                h.run("systemctl", &["restart", name])
+            })?;
         }
     }
     Ok(())

@@ -7,8 +7,10 @@ use crate::gateway_session::{
 use crate::github;
 use crate::skate::{Distribution, Platform};
 use crate::skatelet::SystemInfo;
+use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::{HOST_FACTS_EVENT, HostFacts, InfoScope, Request};
+use crate::skatelet::routes::{ROUTES_STATUS_FILE, RoutesReport};
 use crate::skatelet::system::NodeDetails;
 use crate::state::state::{NodeState, NodeStatus};
 use anyhow::anyhow;
@@ -646,10 +648,14 @@ pub struct HostInfo {
 
 impl From<HostInfo> for NodeState {
     fn from(val: HostInfo) -> Self {
-        let (status, message) = match val.healthy() {
-            Ok(_) => (NodeStatus::Healthy, None),
-            Err(errs) => (NodeStatus::Unhealthy, Some(errs.join(". ").to_string())),
+        // warnings add to the message but keep the node schedulable
+        let warnings = val.warnings();
+        let (status, mut messages) = match val.healthy() {
+            Ok(_) => (NodeStatus::Healthy, vec![]),
+            Err(errs) => (NodeStatus::Unhealthy, errs),
         };
+        messages.extend(warnings);
+        let message = (!messages.is_empty()).then(|| messages.join(". "));
         NodeState {
             node_name: val.node_name.to_string(),
             status,
@@ -661,6 +667,48 @@ impl From<HostInfo> for NodeState {
 
 /// Why a cordoned node is unhealthy.
 pub const CORDONED_MESSAGE: &str = "Node is cordoned";
+
+/// A route status older than this means `skate-routes.timer` does not run. The timer
+/// runs each minute (openspec change `node-route-heartbeat`, design D6).
+pub const ROUTES_STALE_SECS: i64 = 300;
+
+/// The node message for a route report, or `None` when the routes are in order.
+pub fn routes_warning(report: &RoutesReport) -> Option<String> {
+    match report {
+        RoutesReport::Missing => Some(format!(
+            "Routes status missing: run `skate upgrade node` so {VAR_PATH}/{ROUTES_STATUS_FILE} is written"
+        )),
+        RoutesReport::Unreadable { error } => Some(format!("Routes status unreadable: {error}")),
+        RoutesReport::Present { status, age_secs } => {
+            let mut parts = vec![];
+            let missing: Vec<String> = status
+                .missing()
+                .map(|r| match &r.via {
+                    via if via.is_empty() => format!("{} ({})", r.node_name, r.subnet_cidr),
+                    via => format!("{} ({} via {})", r.node_name, r.subnet_cidr, via),
+                })
+                .collect();
+            if !missing.is_empty() {
+                parts.push(format!("Routes missing to {}", missing.join(", ")));
+            }
+            if *age_secs > ROUTES_STALE_SECS {
+                parts.push(format!(
+                    "Routes last checked {} ago: check skate-routes.timer",
+                    format_age(*age_secs)
+                ));
+            }
+            (!parts.is_empty()).then(|| parts.join(". "))
+        }
+    }
+}
+
+fn format_age(secs: i64) -> String {
+    match secs {
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
 
 impl HostInfo {
     pub fn healthy(&self) -> Result<(), Vec<String>> {
@@ -681,6 +729,17 @@ impl HostInfo {
             return Ok(());
         }
         Err(errs)
+    }
+
+    /// Problems that don't stop the node from taking pods, eg missing routes. Empty for
+    /// a skatelet that doesn't report them.
+    pub fn warnings(&self) -> Vec<String> {
+        self.system_info
+            .as_ref()
+            .and_then(|si| si.routes.as_ref())
+            .and_then(routes_warning)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -1607,6 +1666,118 @@ mod tests {
             err.to_string()
                 .contains("failed to remove resource: reserved")
         );
+    }
+
+    fn node_with_routes(routes: Option<RoutesReport>) -> NodeState {
+        HostInfo {
+            node_name: "n1".into(),
+            skatelet_version: Some("1.0.0".into()),
+            system_info: Some(SystemInfo {
+                routes,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn routes_status(present: &[(&str, bool)], age_secs: i64) -> RoutesReport {
+        use crate::skatelet::routes::{RouteStatus, RoutesStatus};
+        RoutesReport::Present {
+            status: RoutesStatus {
+                updated_at: chrono::Utc::now(),
+                routes: present
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, present))| RouteStatus {
+                        node_name: name.to_string(),
+                        subnet_cidr: format!("20.{}.0.0/16", i + 2),
+                        via: format!("192.168.1.{}", i + 12),
+                        present: *present,
+                        error: None,
+                    })
+                    .collect(),
+            },
+            age_secs,
+        }
+    }
+
+    #[test]
+    fn fresh_routes_give_no_message() {
+        let n = node_with_routes(Some(routes_status(&[("n2", true), ("n3", true)], 30)));
+        assert_eq!(n.status, NodeStatus::Healthy);
+        assert_eq!(n.message, None);
+    }
+
+    #[test]
+    fn a_missing_route_is_a_message_on_a_healthy_node() {
+        let n = node_with_routes(Some(routes_status(&[("n2", true), ("n3", false)], 30)));
+        assert_eq!(n.status, NodeStatus::Healthy);
+        assert_eq!(
+            n.message.as_deref(),
+            Some("Routes missing to n3 (20.3.0.0/16 via 192.168.1.13)")
+        );
+    }
+
+    #[test]
+    fn a_stale_route_status_is_a_message() {
+        let n = node_with_routes(Some(routes_status(&[("n2", true)], 600)));
+        assert_eq!(n.status, NodeStatus::Healthy);
+        assert_eq!(
+            n.message.as_deref(),
+            Some("Routes last checked 10m ago: check skate-routes.timer")
+        );
+        // at the threshold the status is still fresh
+        let n = node_with_routes(Some(routes_status(&[("n2", true)], ROUTES_STALE_SECS)));
+        assert_eq!(n.message, None);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_route_status_is_a_message() {
+        let n = node_with_routes(Some(RoutesReport::Missing));
+        assert_eq!(n.status, NodeStatus::Healthy);
+        assert!(n.message.unwrap().starts_with("Routes status missing"));
+        let n = node_with_routes(Some(RoutesReport::Unreadable {
+            error: "bad json".into(),
+        }));
+        assert_eq!(
+            n.message.as_deref(),
+            Some("Routes status unreadable: bad json")
+        );
+    }
+
+    #[test]
+    fn an_old_skatelet_without_route_status_gives_no_message() {
+        // system info JSON from a skatelet before node-route-heartbeat: no `routes` field
+        let mut json = serde_json::to_value(SystemInfo::default()).unwrap();
+        json.as_object_mut().unwrap().remove("routes");
+        let si: SystemInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(si.routes, None);
+        let n = node_with_routes(si.routes);
+        assert_eq!(n.status, NodeStatus::Healthy);
+        assert_eq!(n.message, None);
+    }
+
+    #[test]
+    fn route_warnings_follow_the_unhealthy_reason() {
+        let mut info = HostInfo {
+            node_name: "n1".into(),
+            skatelet_version: Some("1.0.0".into()),
+            system_info: Some(SystemInfo {
+                cordoned: true,
+                routes: Some(routes_status(&[("n2", false)], 30)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let n: NodeState = info.clone().into();
+        assert_eq!(n.status, NodeStatus::Unhealthy);
+        assert_eq!(
+            n.message.as_deref(),
+            Some("Node is cordoned. Routes missing to n2 (20.2.0.0/16 via 192.168.1.12)")
+        );
+        info.system_info.as_mut().unwrap().cordoned = false;
+        assert_eq!(NodeState::from(info).status, NodeStatus::Healthy);
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub(crate) mod system;
 mod template;
 
 mod peers;
-mod routes;
+pub(crate) mod routes;
 
 pub use create::JobArgs;
 pub use skatelet::VAR_PATH;
