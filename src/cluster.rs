@@ -277,7 +277,7 @@ impl<D: ClusterDeps> Cluster<D> {
             .iter()
             .map(|item| SupportedResources::from_record(item.object))
             .collect();
-        let all_manifests = all_manifests?;
+        let all_manifests = crate::scheduler::node_ports::prepare_replan(state, all_manifests?);
 
         let mut filtered_state = state.clone();
         filtered_state

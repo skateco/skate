@@ -5,6 +5,7 @@
 
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::{ClusterState, NodeState};
+use crate::supported_resources::SupportedResources;
 use crate::util::{NamespacedName, metadata_name};
 use anyhow::anyhow;
 use k8s_openapi::api::core::v1::{Service, ServicePort};
@@ -54,11 +55,25 @@ pub fn validate(service: &Service) -> Result<(), anyhow::Error> {
 /// already has, else the lowest free port. Rejects an out-of-range, duplicate or taken
 /// node port. Does nothing for other Service types.
 pub fn assign(state: &ClusterState, service: &mut Service) -> Result<(), anyhow::Error> {
+    assign_reserving(state, service, &BTreeMap::new())
+}
+
+/// [`assign`], also avoiding the ports in `reserved`.
+fn assign_reserving(
+    state: &ClusterState,
+    service: &mut Service,
+    reserved: &BTreeMap<i32, NamespacedName>,
+) -> Result<(), anyhow::Error> {
     if !is_node_port(service) {
         return Ok(());
     }
     let name = metadata_name(service);
-    let used = used_node_ports(state, &name);
+    let mut used = used_node_ports(state, &name);
+    for (np, other) in reserved {
+        if other != &name {
+            used.entry(*np).or_insert_with(|| other.clone());
+        }
+    }
     let stored = stored_node_ports(state, &name);
 
     let ports = service
@@ -111,6 +126,36 @@ pub fn assign(state: &ClusterState, service: &mut Service) -> Result<(), anyhow:
     Ok(())
 }
 
+/// Prepares stored records for a replan against part of the cluster (`skate create node`,
+/// reschedule): drops, with a warning, a Service that skate now refuses, which an older
+/// skate stored, and gives node ports from the whole cluster in `state`, so a node that
+/// the replan sees alone gets the same ports as the others.
+pub fn prepare_replan(
+    state: &ClusterState,
+    objects: Vec<SupportedResources>,
+) -> Vec<SupportedResources> {
+    let mut reserved = BTreeMap::new();
+    objects
+        .into_iter()
+        .filter_map(|o| {
+            let SupportedResources::Service(mut svc) = o else {
+                return Some(o);
+            };
+            let name = metadata_name(&svc);
+            if let Err(e) =
+                validate(&svc).and_then(|_| assign_reserving(state, &mut svc, &reserved))
+            {
+                eprintln!("WARNING: skipping service {name}: {e}");
+                return None;
+            }
+            for np in node_ports(&svc) {
+                reserved.insert(np, name.clone());
+            }
+            Some(SupportedResources::Service(svc))
+        })
+        .collect()
+}
+
 /// A warning for each schedulable node whose skatelet does not serve node ports.
 pub fn old_skatelet_warnings(state: &ClusterState, service: &Service) -> Vec<String> {
     if !is_node_port(service) {
@@ -138,11 +183,21 @@ fn serves_node_ports(node: &NodeState) -> bool {
         .is_some_and(|si| si.features.iter().any(|f| f == NODE_PORTS_FEATURE))
 }
 
-/// The node ports of every NodePort Service other than `except`, on every node.
+/// The node ports of every NodePort Service other than `except`. A deleted Service's
+/// leftover copies (tombstoned) don't count.
 fn used_node_ports(state: &ClusterState, except: &NamespacedName) -> BTreeMap<i32, NamespacedName> {
     let mut used = BTreeMap::new();
-    for (name, svc) in stored_services(state) {
-        if &name == except || !is_node_port(&svc) {
+    for item in state.quiet_catalogue(&[ResourceType::Service], None, None) {
+        let name = &item.object.name;
+        let Some(svc) = item
+            .object
+            .manifest
+            .clone()
+            .and_then(|m| serde_yaml::from_value::<Service>(m).ok())
+        else {
+            continue;
+        };
+        if name == except || !is_node_port(&svc) {
             continue;
         }
         for np in node_ports(&svc) {
@@ -174,21 +229,6 @@ fn stored_node_ports(state: &ClusterState, name: &NamespacedName) -> HashMap<Str
         .unwrap_or_default()
         .iter()
         .filter_map(|p| p.node_port.map(|np| (port_key(p), np)))
-        .collect()
-}
-
-/// Every Service stored on any node, one entry per node copy.
-fn stored_services(state: &ClusterState) -> Vec<(NamespacedName, Service)> {
-    state
-        .nodes
-        .iter()
-        .filter_map(|n| n.host_info.as_ref()?.system_info.as_ref())
-        .flat_map(|si| si.resources.iter())
-        .filter(|r| r.resource_type == ResourceType::Service)
-        .filter_map(|r| {
-            let svc = serde_yaml::from_value::<Service>(r.manifest.clone()?).ok()?;
-            Some((r.name.clone(), svc))
-        })
         .collect()
 }
 
@@ -372,6 +412,33 @@ mod tests {
         let mut s = svc(&node_port_svc("pg", "[{port: 80}]"));
         let err = assign(&state, &mut s).unwrap_err().to_string();
         assert!(err.contains("no node port is free"), "{err}");
+    }
+
+    #[test]
+    fn replan_skips_refused_services_and_shares_ports() {
+        let state = cluster(&[node_port_svc("db", "[{port: 1, nodePort: 30000}]")]);
+        let objects = vec![
+            SupportedResources::Service(svc(&node_port_svc("a", "[{port: 80}]"))),
+            SupportedResources::Service(svc(
+                "metadata: {name: lb, namespace: data}\nspec:\n  type: LoadBalancer\n  ports: [{port: 80}]\n",
+            )),
+            SupportedResources::Service(svc(&node_port_svc("b", "[{port: 80}]"))),
+        ];
+        let out = prepare_replan(&state, objects);
+        let ports: Vec<_> = out
+            .iter()
+            .map(|o| match o {
+                SupportedResources::Service(s) => (metadata_name(s).name, node_ports(s)),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            ports,
+            vec![
+                ("a".to_string(), vec![30001]),
+                ("b".to_string(), vec![30002])
+            ]
+        );
     }
 
     #[test]

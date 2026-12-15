@@ -13,6 +13,13 @@ skatelet gets no node port there, and `skate apply` prints a warning that names 
 A Service that you applied with `type: NodePort` before this change has no node port yet.
 Apply it again to give it one.
 
+`skate create node` and `skate cluster reschedule` skip, with a warning, a stored Service
+that skate now refuses, for example `type: LoadBalancer`. Change the Service to `ClusterIP`
+or `NodePort` and apply it again, or delete it.
+
+After the upgrade, the first sync on each node rewrites the keepalived configuration of
+every Service and reloads keepalived once.
+
 To roll back a node, install the old skatelet, then run
 `sudo nft delete table ip skate-nodeports` on the node. The old skatelet does not remove
 the table.

@@ -118,16 +118,34 @@ pub(crate) async fn sync_all(
     let services = list_resources_by_type(db, &ResourceType::Service).await?;
     let mut changed = false;
     let mut known = HashSet::new();
-    let mut ports = vec![];
+    // the node ports with a keepalived virtual server: only these get a firewall mark
+    let mut ports: Vec<i32> = vec![];
     for record in &services {
         let name = NamespacedName::new(&record.name, &record.namespace);
         known.insert(format!("{}.conf", name));
-        match sync_service(paths, &name, record, resolve) {
-            Ok(c) => changed |= c,
+        // a port another Service already has (only possible in records stored before
+        // the scheduler checked conflicts) is left to the first Service
+        let own: Vec<NodePort> = serde_json::from_value::<Service>(record.manifest.clone())
+            .map(|svc| node_ports(&svc))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                let taken = ports.contains(&p.node_port);
+                if taken {
+                    error!(
+                        "service {}: node port {} is already used by another service",
+                        name, p.node_port
+                    );
+                }
+                !taken
+            })
+            .collect();
+        match sync_service(paths, &name, record, &own, resolve) {
+            Ok(c) => {
+                changed |= c;
+                ports.extend(own.iter().map(|p| p.node_port));
+            }
             Err(e) => error!("failed to sync service {}: {}", name, e),
-        }
-        if let Ok(svc) = serde_json::from_value::<Service>(record.manifest.clone()) {
-            ports.extend(node_ports(&svc).into_iter().map(|p| p.node_port));
         }
     }
     changed |= remove_orphan_confs(paths, &known)?;
@@ -261,8 +279,8 @@ fn sync_node_port_table(
     fs::write(&pending, &rendered)?;
     let path = pending.to_string_lossy().to_string();
     if let Err(e) = execer.exec("nft", &["-f", &path], None) {
-        // keep no record, so the next run tries again
-        let _ = fs::remove_file(&applied);
+        // a record no table matches, so the next run tries again, also to delete it
+        fs::write(&applied, "failed\n")?;
         return Err(anyhow!("nft -f {}: {}", path, e).into());
     }
     fs::rename(&pending, &applied)?;
@@ -297,6 +315,7 @@ fn sync_service(
     paths: &IpvsPaths,
     svc_name: &NamespacedName,
     record: &Resource,
+    node_ports: &[NodePort],
     resolve: &dyn Fn(&str) -> HashSet<String>,
 ) -> Result<bool, SkateError> {
     let out = paths.keepalived_dir.join(format!("{}.conf", svc_name));
@@ -338,11 +357,10 @@ fn sync_service(
     let addrs = resolve(&domain);
 
     let terminating = paths.terminated_list(&fqn.to_string())?;
-    let node_ports = node_ports(&manifest);
 
     // the hash is kept per service (several services can share a selector)
     let something_changed =
-        paths.hash_changed(&addrs, &terminating, &node_ports, &svc_name.to_string())?
+        paths.hash_changed(&addrs, &terminating, node_ports, &svc_name.to_string())?
             || cleaned
             || !out.exists();
     if !something_changed {
@@ -848,7 +866,7 @@ mod tests {
         let exec = RecordingExec::default().fail_on("nft");
         sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
         assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
-        assert!(applied_table(&p).is_none());
+        assert_eq!(applied_table(&p).as_deref(), Some("failed\n"));
 
         // the next run tries again
         let exec = RecordingExec::default();
@@ -904,6 +922,65 @@ mod tests {
                 exec.calls()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_of_the_table_is_tried_again() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "pg", Some(30002)).await;
+        sync_all(&db, &RecordingExec::default(), &p, &|_| HashSet::new())
+            .await
+            .unwrap();
+
+        store_node_port_service(&db, "pg", None).await;
+        let exec = RecordingExec::default().fail_on("nft -f");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(nft_applies(&exec), 1, "{:?}", exec.calls());
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[]));
+    }
+
+    #[tokio::test]
+    async fn only_served_and_unique_node_ports_are_marked() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_node_port_service(&db, "a", Some(30002)).await;
+        // stored before the scheduler checked conflicts
+        store_node_port_service(&db, "b", Some(30002)).await;
+        // no selector: keepalived gets no virtual server for it
+        let record = Resource {
+            name: "nosel".to_string(),
+            namespace: "web".to_string(),
+            resource_type: ResourceType::Service,
+            manifest: serde_json::json!({
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": "nosel", "namespace": "web"},
+                "spec": {"type": "NodePort", "clusterIP": "10.30.0.8",
+                         "ports": [{"port": 80, "nodePort": 30005}]},
+            }),
+            ..Default::default()
+        };
+        upsert_resource(&db, &record).await.unwrap();
+
+        sync_all(&db, &RecordingExec::default(), &p, &|_| HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[30002]));
+        let a = std::fs::read_to_string(p.keepalived_dir.join("a.web.conf")).unwrap();
+        let b = std::fs::read_to_string(p.keepalived_dir.join("b.web.conf")).unwrap();
+        assert_eq!(
+            a.contains("fwmark") as u8 + b.contains("fwmark") as u8,
+            1,
+            "{a}\n{b}"
+        );
     }
 
     #[tokio::test]
