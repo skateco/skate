@@ -1,29 +1,11 @@
-# Prometheus and node exporter on skate.
-#
-# Node exporter runs on each node as a DaemonSet. It reads the host's /proc, /sys and
-# file systems, and it uses the host network, so Prometheus scrapes it at <node>:9100.
-# Prometheus runs as one pod and keeps its data on a skate-local volume.
-#
-# Before you apply:
-#   1. Grant the monitoring namespace the host access that node exporter needs. Add
-#      this to your cluster in ~/.skate/config.yaml:
-#
-#        policy:
-#          monitoring:
-#            hostNetwork: true
-#            hostPID: true
-#            hostPath:
-#            - prefix: /
-#              readOnly: true
-#
-#      Then run `skate upgrade node <name>` for each node to install the policy.
-#      With these grants, node exporter runs as root on the host. It mounts the host
-#      only read-only.
-#   2. In the prometheus ConfigMap, set the targets to the host address of each node.
-#   3. Set the Ingress host, and point that name at your nodes in your local DNS.
-#      Prometheus has no login, so keep it on your local network.
-#
-# Apply:  skate apply -f examples/prometheus/prometheus.yaml
+# Needs this grant in the cluster's skate config, installed with `skate upgrade node`:
+#   policy:
+#     monitoring:
+#       hostNetwork: true
+#       hostPID: true
+#       hostPath:
+#       - prefix: /
+#         readOnly: true
 ---
 apiVersion: apps/v1
 kind: DaemonSet
@@ -39,9 +21,7 @@ spec:
       labels:
         app.kubernetes.io/name: node-exporter
     spec:
-      # The host network gives the node's network metrics, and port 9100 on the node.
       hostNetwork: true
-      # The host PID namespace gives the node's process metrics.
       hostPID: true
       containers:
       - name: node-exporter
@@ -64,8 +44,6 @@ spec:
         hostPath:
           path: /
 ---
-# The TSDB. skate-local keeps it on the node where the pod first starts, and the
-# pod always comes back to that node.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -96,8 +74,7 @@ data:
 
     - job_name: node
       static_configs:
-      # Set these to the host address of each node. The node label names the
-      # node in queries and dashboards.
+      # host address of each node
       - targets: [192.168.1.216:9100]
         labels: {node: slop}
       - targets: [192.168.1.119:9100]
@@ -111,7 +88,6 @@ metadata:
   name: prometheus
   namespace: monitoring
 spec:
-  # Two instances must not share one TSDB.
   replicas: 1
   strategy:
     type: Recreate
@@ -123,11 +99,7 @@ spec:
       labels:
         app.kubernetes.io/name: prometheus
     spec:
-      # The image runs as nobody (UID 65534). A pod with a skate-local volume maps
-      # only the user IDs 0 to 1023, so run as root in the container. Root in the
-      # container is an unprivileged user on the host.
-      # The volume mounts at /data, not at the image's /prometheus. Podman copies
-      # the owner of an image folder to a new volume, and that owner is nobody.
+      # skate-local pods map only UIDs 0-1023; the image's user and /prometheus are 65534
       securityContext:
         runAsUser: 0
         runAsGroup: 0
@@ -137,8 +109,6 @@ spec:
         args:
         - --config.file=/etc/prometheus/prometheus.yml
         - --storage.tsdb.path=/data
-        # Delete data when it is older than 30 days or the TSDB is larger than 8GB.
-        # Keep the size below the volume size.
         - --storage.tsdb.retention.time=30d
         - --storage.tsdb.retention.size=8GB
         ports:
@@ -174,14 +144,12 @@ spec:
     port: 9090
     targetPort: 9090
 ---
-# Plain HTTP for use on a local network.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: prometheus
   namespace: monitoring
   annotations:
-    # Serve on port 80. Do not redirect to HTTPS.
     nginx.ingress.kubernetes.io/ssl-redirect: "false"
 spec:
   rules:
@@ -195,3 +163,121 @@ spec:
             name: prometheus.monitoring
             port:
               number: 9090
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: grafana-admin
+  namespace: monitoring
+stringData:
+  password: change-me
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: skate-local
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: monitoring
+data:
+  prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+    - name: Prometheus
+      uid: prometheus
+      type: prometheus
+      access: proxy
+      url: http://prometheus.monitoring.svc.cluster.skate:9090
+      isDefault: true
+      editable: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: grafana
+    spec:
+      containers:
+      - name: grafana
+        image: docker.io/grafana/grafana:13.4.0
+        env:
+        - name: GF_SECURITY_ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: grafana-admin
+              key: password
+        - name: GF_ANALYTICS_REPORTING_ENABLED
+          value: "false"
+        ports:
+        - containerPort: 3000
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/grafana
+        - name: datasources
+          mountPath: /etc/grafana/provisioning/datasources
+          readOnly: true
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: grafana
+      - name: datasources
+        configMap:
+          name: grafana-datasources
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: grafana
+  ports:
+  - protocol: TCP
+    port: 3000
+    targetPort: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: grafana
+  namespace: monitoring
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+spec:
+  rules:
+  - host: grafana.lan
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: grafana.monitoring
+            port:
+              number: 3000

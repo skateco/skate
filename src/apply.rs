@@ -459,7 +459,7 @@ mod tests {
             "/examples/prometheus/prometheus.yaml"
         );
         let resources = read_manifests(vec![path.to_string()]).unwrap();
-        assert_eq!(resources.len(), 6);
+        assert_eq!(resources.len(), 12);
         for r in resources {
             let r = r.fixup().unwrap();
             crate::validation::validate_resource_names(&r).unwrap();
