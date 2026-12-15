@@ -30,4 +30,4 @@
 ## 6. Integration
 
 - [x] 6.1 Run `cargo fmt`, `cargo clippy` and `cargo test --lib`; verify all pass
-- [ ] 6.2 On Lima VMs, verify: one IP on all nodes, update keeps it, re-create gets it back, a new node gets it, an offline node converges on reschedule, and a cluster made with the old binaries converges after upgrade and reschedule
+- [x] 6.2 On Lima VMs, verify: one IP on all nodes, update keeps it, re-create gets it back, a new node gets it, an offline node converges on reschedule, and a cluster made with the old binaries converges after upgrade and reschedule

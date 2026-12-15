@@ -36,6 +36,6 @@ None.
 - `src/supported_resources.rs`: `from_record` keeps `clusterIP`.
 - `src/create/node.rs`: plan Services against the whole cluster.
 - `src/state/state.rs`: a planned copy keeps the creation time of the copy it replaces.
-- `src/api/network.rs`, `src/get/service.rs`: the CLUSTER_IP column.
+- `src/api/network.rs`, `src/get/service.rs`: the CLUSTERIP column.
 - `UPGRADING.md`, `README.md`: upgrade steps and the new behaviour.
 - Release the CLI and the skatelet together. An old CLI with a new skatelet keeps the per-node behaviour. A new CLI with an old skatelet keeps the IP the old node gave.

@@ -159,11 +159,12 @@ Each Service gets one virtual IP from `10.30.0.0/16`. The IP is the same on ever
 
 - If you omit `spec.clusterIP`, skate gives the Service an IP from a hash of its namespace
   and name. If another Service has that IP, skate gives the lowest free IP.
-- A re-apply keeps the IP. A Service that you delete and apply again usually gets the same IP.
+- A re-apply keeps the IP. A Service that has its preferred IP gets the same IP when you
+  delete it and apply it again, unless another Service took the IP.
 - You can set `spec.clusterIP`. Skate refuses an IP outside `10.30.0.0/16`, the reserved
   addresses `10.30.0.0`, `10.30.0.1` and `10.30.255.255`, and an IP that another Service has.
 - An IP is free again when its Service is deleted from every node.
-- `skate get services` shows the IP in the `CLUSTER_IP` column.
+- `skate get services` shows the IP in the `CLUSTERIP` column.
 
 ### NodePort Services
 
