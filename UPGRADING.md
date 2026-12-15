@@ -1,5 +1,23 @@
 # Upgrading
 
+## Pods reach Service virtual IPs
+
+Before, a pod could not connect to a Service virtual IP (`10.30.0.0/16`). The connection
+failed with "No route to host". Now each node makes the virtual IP range local, and keeps the
+new nftables tables `ip skate-services` and `arp skate-services`. See "Service virtual IPs" in the README.
+
+Run `skate upgrade node <name>` on every node. The first IPVS sync after the upgrade adds the
+route and the tables, and applies the node-port table again. You do not need to apply the
+Services again.
+
+To roll back a node, install the old skatelet, then run these commands on the node:
+
+```shell
+sudo ip route del local 10.30.0.0/16 dev lo table local
+sudo nft delete table ip skate-services
+sudo nft delete table arp skate-services
+```
+
 ## NodePort Services and the nftables package
 
 Skate now serves Services with `type: NodePort`, and refuses `type: LoadBalancer` and
