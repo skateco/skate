@@ -1,0 +1,197 @@
+# Prometheus and node exporter on skate.
+#
+# Node exporter runs on each node as a DaemonSet. It reads the host's /proc, /sys and
+# file systems, and it uses the host network, so Prometheus scrapes it at <node>:9100.
+# Prometheus runs as one pod and keeps its data on a skate-local volume.
+#
+# Before you apply:
+#   1. Grant the monitoring namespace the host access that node exporter needs. Add
+#      this to your cluster in ~/.skate/config.yaml:
+#
+#        policy:
+#          monitoring:
+#            hostNetwork: true
+#            hostPID: true
+#            hostPath:
+#            - prefix: /
+#              readOnly: true
+#
+#      Then run `skate upgrade node <name>` for each node to install the policy.
+#      With these grants, node exporter runs as root on the host. It mounts the host
+#      only read-only.
+#   2. In the prometheus ConfigMap, set the targets to the host address of each node.
+#   3. Set the Ingress host, and point that name at your nodes in your local DNS.
+#      Prometheus has no login, so keep it on your local network.
+#
+# Apply:  skate apply -f examples/prometheus/prometheus.yaml
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-exporter
+  namespace: monitoring
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-exporter
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-exporter
+    spec:
+      # The host network gives the node's network metrics, and port 9100 on the node.
+      hostNetwork: true
+      # The host PID namespace gives the node's process metrics.
+      hostPID: true
+      containers:
+      - name: node-exporter
+        image: quay.io/prometheus/node-exporter:v1.13.1
+        args:
+        - --path.rootfs=/host
+        - --web.listen-address=:9100
+        ports:
+        - containerPort: 9100
+        volumeMounts:
+        - name: root
+          mountPath: /host
+          readOnly: true
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+      volumes:
+      - name: root
+        hostPath:
+          path: /
+---
+# The TSDB. skate-local keeps it on the node where the pod first starts, and the
+# pod always comes back to that node.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data
+  namespace: monitoring
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: skate-local
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus
+  namespace: monitoring
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 30s
+      evaluation_interval: 30s
+
+    scrape_configs:
+    - job_name: prometheus
+      static_configs:
+      - targets: [localhost:9090]
+
+    - job_name: node
+      static_configs:
+      # Set these to the host address of each node. The node label names the
+      # node in queries and dashboards.
+      - targets: [192.168.1.216:9100]
+        labels: {node: slop}
+      - targets: [192.168.1.119:9100]
+        labels: {node: slim}
+      - targets: [192.168.1.107:9100]
+        labels: {node: flim}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  # Two instances must not share one TSDB.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+    spec:
+      # The image runs as nobody (UID 65534). A pod with a skate-local volume maps
+      # only the user IDs 0 to 1023, so run as root in the container. Root in the
+      # container is an unprivileged user on the host.
+      # The volume mounts at /data, not at the image's /prometheus. Podman copies
+      # the owner of an image folder to a new volume, and that owner is nobody.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+      - name: prometheus
+        image: quay.io/prometheus/prometheus:v3.17.0
+        args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/data
+        # Delete data when it is older than 30 days or the TSDB is larger than 8GB.
+        # Keep the size below the volume size.
+        - --storage.tsdb.retention.time=30d
+        - --storage.tsdb.retention.size=8GB
+        ports:
+        - containerPort: 9090
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: config
+          mountPath: /etc/prometheus
+          readOnly: true
+        resources:
+          requests:
+            cpu: 100m
+            memory: 512Mi
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: data
+      - name: config
+        configMap:
+          name: prometheus
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  selector:
+    app.kubernetes.io/name: prometheus
+  ports:
+  - protocol: TCP
+    port: 9090
+    targetPort: 9090
+---
+# Plain HTTP for use on a local network.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: prometheus
+  namespace: monitoring
+  annotations:
+    # Serve on port 80. Do not redirect to HTTPS.
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+spec:
+  rules:
+  - host: prometheus.lan
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: prometheus.monitoring
+            port:
+              number: 9090
