@@ -34,8 +34,8 @@ None.
 - `src/controllers/service.rs`: use the applied IP, refuse a taken IP, counter only as a fallback.
 - `src/skatelet/ipvs.rs`: rewrite the keepalived configuration when the IP or the ports change.
 - `src/supported_resources.rs`: `from_record` keeps `clusterIP`.
-- `src/create/node.rs`, `src/cluster.rs`: plan Services against the whole cluster.
+- `src/create/node.rs`: plan Services against the whole cluster.
 - `src/state/state.rs`: a planned copy keeps the creation time of the copy it replaces.
-- `src/api/network.rs`, `src/get/service.rs`: the CLUSTER-IP column.
+- `src/api/network.rs`, `src/get/service.rs`: the CLUSTER_IP column.
 - `UPGRADING.md`, `README.md`: upgrade steps and the new behaviour.
 - Release the CLI and the skatelet together. An old CLI with a new skatelet keeps the per-node behaviour. A new CLI with an old skatelet keeps the IP the old node gave.

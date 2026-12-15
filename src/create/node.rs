@@ -378,32 +378,30 @@ async fn propagate_static_resources(
     node: &Node,
     state: &ClusterState,
 ) -> Result<(), Box<dyn Error>> {
-    let catalogue = state.catalogue(
-        None,
-        &[
-            ResourceType::Ingress,
-            ResourceType::Service,
-            ResourceType::Secret,
-            ResourceType::ConfigMap,
-        ],
-        None,
-        None,
-    );
+    let replan = |kinds: &[ResourceType]| -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+        state
+            .catalogue(None, kinds, None, None)
+            .into_iter()
+            .map(|item| {
+                // planned against the new node alone, so the generation is carried over
+                // rather than restarting at 1 there
+                let mut manifest = SupportedResources::from_record(item.object)?;
+                manifest.metadata_mut().generation = Some(item.object.generation);
+                Ok(manifest)
+            })
+            .collect()
+    };
+    let manifests = replan(&[
+        ResourceType::Ingress,
+        ResourceType::Secret,
+        ResourceType::ConfigMap,
+    ])?;
+    // Services are planned against the whole cluster, so the new node gets the IP and node
+    // ports the other nodes have, and only the new node's operations run
+    let services =
+        crate::scheduler::node_ports::prepare_replan(state, replan(&[ResourceType::Service])?);
 
-    let all_manifests: Result<Vec<_>, _> = catalogue
-        .into_iter()
-        .map(|item| {
-            // planned against the new node alone, so the generation is carried over
-            // rather than restarting at 1 there
-            let mut manifest = SupportedResources::from_record(item.object)?;
-            manifest.metadata_mut().generation = Some(item.object.generation);
-            Ok::<_, Box<dyn Error>>(manifest)
-        })
-        .collect();
-    // node ports come from the whole cluster, not the new node alone
-    let all_manifests = crate::scheduler::node_ports::prepare_replan(state, all_manifests?);
-
-    println!("propagating {} resources", all_manifests.len());
+    println!("propagating {} resources", manifests.len() + services.len());
 
     let mut filtered_state = state.clone();
     filtered_state.nodes = vec![
@@ -415,9 +413,13 @@ async fn propagate_static_resources(
             .unwrap(),
     ];
 
-    // TODO - remove
     scheduler
-        .schedule(all_conns, &mut filtered_state, all_manifests, false)
+        .schedule(all_conns, &mut filtered_state, manifests, false)
+        .await?
+        .check()?;
+    scheduler
+        .only_on(&node.name)
+        .schedule(all_conns, &mut state.clone(), services, false)
         .await?
         .check()?;
 
@@ -703,6 +705,67 @@ mod propagation_tests {
         assert_eq!(calls[0].0, "take_write_lease", "{calls:?}");
         assert_eq!(calls[1].0, "get_node_system_info", "{calls:?}");
         assert!(calls[1].1.starts_with("Include"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn services_reach_the_new_node_with_the_cluster_ip() {
+        let svc = |generation: i64| {
+            crate::test_helpers::objects::stored_record(
+                "apiVersion: v1\nkind: Service\nmetadata: {name: web, namespace: apps}\nspec:\n  clusterIP: 10.30.0.9\n  selector: {app.kubernetes.io/name: web}\n  ports: [{port: 80}]\n",
+                |m| m.generation = Some(generation),
+            )
+        };
+        let with = |name: &str, items| {
+            let mut n = crate::test_helpers::objects::node_state(name);
+            n.host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources = items;
+            n
+        };
+        // node-3 holds a stale copy: planning against the whole cluster sees it, but
+        // only the new node is written
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![
+                with("node-1", vec![svc(2)]),
+                with("node-2", vec![]),
+                with("node-3", vec![svc(1)]),
+            ],
+        };
+        let new_node = MockNodeClient::new("node-2");
+        let conns = NodeClients {
+            clients: vec![Box::new(new_node.clone())],
+        };
+        let node = Node {
+            name: "node-2".to_string(),
+            ..Default::default()
+        };
+        propagate_static_resources(
+            &DefaultScheduler::with_admin_session(Arc::new(AdminSession::with_password(None))),
+            &conns,
+            &node,
+            &state,
+        )
+        .await
+        .unwrap();
+        let applied: Vec<_> = new_node
+            .calls()
+            .into_iter()
+            .filter(|(op, _)| op == "apply_resource")
+            .collect();
+        assert_eq!(applied.len(), 1, "{applied:?}");
+        assert!(
+            applied[0].1.contains("clusterIP: 10.30.0.9"),
+            "{}",
+            applied[0].1
+        );
+        assert!(applied[0].1.contains("generation: 2"), "{}", applied[0].1);
     }
 
     #[tokio::test]

@@ -1,5 +1,31 @@
 # Upgrading
 
+## One Service IP on every node
+
+Before, each node gave a Service its own IP, so a Service could have a different IP on each
+node. Now `skate` gives each Service one IP and sends it to every node. See "Service IPs" in
+the README.
+
+Skate now refuses a `spec.clusterIP` outside `10.30.0.0/16`, a reserved address, or an IP
+that another Service has. Before, the node ignored the IP that you set.
+
+Install the new `skate` and the new skatelet together. An old `skate` with a new skatelet
+gives an IP per node, as before. A new `skate` with an old skatelet keeps the IP that the
+old node gave.
+
+To give each existing Service one IP:
+
+1. Install the new `skate`.
+2. Run `skate upgrade node <name>` on every node.
+3. Run `skate cluster reschedule --dry-run`. Look at the Service lines.
+4. Run `skate cluster reschedule`.
+
+Step 4 writes every Service again once. A Service that has the same IP on every node keeps
+it. A Service with different IPs gets one IP: an IP that one of its nodes already has, when
+no other Service has it, else a free IP. On the nodes where the IP changes, traffic to the
+Service stops for a short time, and clients that saved the old IP must resolve the name
+again. If a node refuses an IP because another Service still has it there, run step 4 again.
+
 ## NodePort Services and the nftables package
 
 Skate now serves Services with `type: NodePort`, and refuses `type: LoadBalancer` and

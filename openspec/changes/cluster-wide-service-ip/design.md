@@ -70,7 +70,7 @@ The DNS entry is replaced on every apply, so the old name entry goes. The sync r
 
 ### 7. Show the IP
 
-`ServiceSummary` gets `cluster_ip`. The CLUSTER-IP column shows it, or `-`.
+`ServiceSummary` gets `cluster_ip`. The CLUSTER_IP column shows it, or `-`.
 
 ## Risks / Trade-offs
 

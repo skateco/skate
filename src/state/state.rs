@@ -202,8 +202,15 @@ impl NodeState {
     ) -> Result<ReconciledResult, Box<dyn Error>> {
         self.host_info.as_mut().and_then(|hi| {
             hi.system_info.as_mut().and_then(|si| {
-                if let Ok(resource) = ObjectListItem::try_from(object) {
-                    // the new version replaces the one the node reported
+                if let Ok(mut resource) = ObjectListItem::try_from(object) {
+                    // the new version replaces the one the node reported, and keeps its
+                    // creation time as the node does
+                    let replaced = si.resources.iter().find(|r| {
+                        r.resource_type == resource.resource_type && r.name == resource.name
+                    });
+                    resource.created_at = replaced
+                        .map(|r| r.created_at)
+                        .unwrap_or_else(chrono::Local::now);
                     si.resources.retain(|r| {
                         r.resource_type != resource.resource_type || r.name != resource.name
                     });

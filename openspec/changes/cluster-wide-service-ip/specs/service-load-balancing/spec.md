@@ -110,11 +110,11 @@ When the copies of one Service on different nodes have different IPs, the next a
 - **THEN** every node stores the same IP for the Service, and that IP is one that a copy held when no other Service holds it
 
 ### Requirement: The cluster IP is shown
-`skate get service` SHALL show the cluster IP of each Service in the CLUSTER-IP column.
+`skate get service` SHALL show the cluster IP of each Service in the CLUSTER_IP column.
 
 #### Scenario: List Services
 - **WHEN** `skate get service` runs on a cluster with a Service on `10.30.0.7`
-- **THEN** its row shows `10.30.0.7` in the CLUSTER-IP column
+- **THEN** its row shows `10.30.0.7` in the CLUSTER_IP column
 
 ### Requirement: Neat export omits the virtual IP
 A `--neat` export of a Service SHALL NOT contain `spec.clusterIP`.
