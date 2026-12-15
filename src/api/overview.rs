@@ -197,7 +197,8 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
     attention.extend(
         nodes
             .iter()
-            .filter(|n| n.status != "Healthy")
+            // a healthy node with a message has a warning, eg a missing route
+            .filter(|n| n.status != "Healthy" || !n.message.is_empty())
             .map(|n| Attention::Node {
                 name: n.name.clone(),
                 message: n.message.clone(),
@@ -441,6 +442,22 @@ mod tests {
             vec![Attention::Node {
                 name: "n2".to_string(),
                 message: "no system info".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_healthy_node_with_a_warning_is_listed() {
+        let mut n1 = node("n1", 4, 25.0, 1024, 4096);
+        n1.message = Some("Routes missing to n2 (20.2.0.0/16 via 192.168.1.12)".to_string());
+        let s = state(vec![n1, node("n2", 4, 25.0, 1024, 4096)]);
+        let o = overview(&s, &all(), RefreshOutcome::default());
+        assert_eq!(o.nodes.healthy, 2);
+        assert_eq!(
+            o.attention,
+            vec![Attention::Node {
+                name: "n1".to_string(),
+                message: "Routes missing to n2 (20.2.0.0/16 via 192.168.1.12)".to_string()
             }]
         );
     }

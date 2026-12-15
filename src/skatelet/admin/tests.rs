@@ -24,6 +24,8 @@ struct State {
     images: BTreeSet<String>,
     backend: String,
     selinux: String,
+    /// Each unit that `systemctl start` or `restart` ran, in order.
+    runs: Vec<String>,
 }
 
 /// A `ShellExec` standing in for the node's package manager, systemd, podman and
@@ -122,7 +124,11 @@ impl FakeNode {
                 Ok("".into())
             }
             ("systemctl", ["start" | "restart", u]) => {
-                s.active.insert(u.to_string());
+                // a oneshot without RemainAfterExit is inactive once it has run
+                if *u != "skate-routes.service" {
+                    s.active.insert(u.to_string());
+                }
+                s.runs.push(u.to_string());
                 Ok("".into())
             }
             ("systemctl", ["disable", "--now", u]) => {
@@ -384,6 +390,7 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "etc/rsyslog.d/10-skate.conf",
         "etc/keepalived/keepalived.conf",
         "etc/systemd/system/skate-routes.service",
+        "etc/systemd/system/skate-routes.timer",
         "etc/systemd/system/skate-gateway.socket",
         "etc/systemd/system/skate-gateway@.service",
         "etc/systemd/system/skate-ipvsmon.service",
@@ -408,12 +415,21 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
     for u in [
         "podman-restart.service",
         "keepalived.service",
-        "skate-routes.service",
+        "skate-routes.timer",
         "skate-gateway.socket",
         "skate-ipvsmon.timer",
     ] {
         assert!(s.enabled.contains(u) && s.active.contains(u), "{u}");
     }
+    // a oneshot: enabled for boot, and run once by setup to add the routes now
+    assert!(s.enabled.contains("skate-routes.service"));
+    assert_eq!(
+        s.runs
+            .iter()
+            .filter(|u| *u == "skate-routes.service")
+            .count(),
+        1
+    );
     assert!(!s.enabled.contains("skate-ipvsmon.service"));
     assert!(!s.enabled.contains("skate-gateway@.service"));
     assert!(!s.active.contains("skate-gateway@.service"));
@@ -601,6 +617,70 @@ async fn setup_config_change_restarts_only_the_affected_service() {
     );
     let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
     assert_eq!(mutating, vec!["systemctl restart keepalived.service"]);
+}
+
+#[tokio::test]
+async fn setup_peer_change_runs_the_routes_oneshot_again() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let mut spec = spec(Distribution::Ubuntu);
+    spec.peers.push(crate::node_spec::Peer {
+        node_name: "node-3".into(),
+        host: "10.0.0.3".into(),
+        subnet_cidr: "20.3.0.0/16".into(),
+    });
+
+    let results = run(root.path(), &node, &spec, false).await.unwrap();
+
+    let changed: Vec<_> = with(&results, Outcome::Changed)
+        .iter()
+        .map(|r| r.detail.clone())
+        .collect();
+    assert_eq!(
+        changed,
+        vec![
+            "set peers: node-2, node-3".to_string(),
+            "run skate-routes.service".to_string()
+        ]
+    );
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert_eq!(mutating, vec!["systemctl restart skate-routes.service"]);
+}
+
+#[tokio::test]
+async fn setup_upgrade_from_remain_after_exit_unit_runs_routes_and_starts_timer() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    // a node set up before the timer: the old unit file, and no timer
+    let units = root.path().join("etc/systemd/system");
+    fs::write(
+        units.join("skate-routes.service"),
+        "[Service]\nType=oneshot\nRemainAfterExit=yes\n",
+    )
+    .unwrap();
+    fs::remove_file(units.join("skate-routes.timer")).unwrap();
+    {
+        let mut s = node.state.lock().unwrap();
+        s.enabled.remove("skate-routes.timer");
+        s.active.remove("skate-routes.timer");
+    }
+    node.clear_calls();
+
+    run(root.path(), &node, &spec(Distribution::Ubuntu), false)
+        .await
+        .unwrap();
+
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert_eq!(
+        mutating,
+        vec![
+            "systemctl daemon-reload",
+            "systemctl restart skate-routes.service",
+            "systemctl enable skate-routes.timer",
+            "systemctl start skate-routes.timer",
+        ]
+    );
+    let s = node.state.lock().unwrap();
+    assert!(s.enabled.contains("skate-routes.timer") && s.active.contains("skate-routes.timer"));
 }
 
 #[tokio::test]

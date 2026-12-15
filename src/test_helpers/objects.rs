@@ -53,6 +53,7 @@ pub fn node_state(name: &str) -> NodeState {
                 pods: None,
                 resources: vec![],
                 tombstones: vec![],
+                routes: None,
                 cpu_freq_mhz: 2,
                 cpu_usage: 0.0,
                 cpu_brand: "Intel".to_string(),

@@ -1,5 +1,21 @@
 # Upgrading
 
+## Routes repaired each minute, and a route status on each node
+
+Each node now applies its routes to the other nodes' pod subnets each minute, through the new
+`skate-routes.timer`. Before, `skate-routes.service` added the routes only once, at boot. If
+the system removed a route later, nothing added it again. Each run writes
+`/var/lib/skate/routes.status`, with the time of the run and each route that it found.
+
+`skate get nodes` and `skate ui` show a node message when this file is missing, is older than
+5 minutes, or lists a missing route. The node stays Healthy, so it still gets pods.
+
+Run `skate upgrade node <name>` on every node. Setup installs and starts the timer, and runs
+`skate-routes.service` once. Until then, a node with the new skatelet shows "Routes status
+missing", and a node with an old skatelet shows no route message. `systemctl status
+skate-routes.service` now shows "inactive" between runs. Use
+`systemctl list-timers skate-routes.timer` to see the runs.
+
 ## Delete tombstones and gateway protocol 4
 
 A delete that can't reach every node now leaves a tombstone on the nodes it reaches, so a

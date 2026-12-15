@@ -517,13 +517,7 @@ impl ClusterState {
                 match host_info.iter().find(|h| h.node_name == node.node_name) {
                     Some(info) => {
                         updated += 1;
-                        (node.status, node.message) = match info.healthy() {
-                            Ok(_) => (Healthy, None),
-                            Err(errs) => {
-                                let err_string = errs.join(". ").to_string();
-                                (Unhealthy, Some(err_string))
-                            }
-                        };
+                        (node.status, node.message) = info.status_and_message();
                         node.host_info = Some(info.clone())
                     }
                     None => {
@@ -964,6 +958,50 @@ mod tests {
     use crate::skatelet::database::resource::ResourceType;
     use crate::state::state::{ClusterState, ConflictReason, NodeState, NodeStatus};
     use itertools::Itertools;
+
+    #[test]
+    fn refresh_keeps_a_route_warning_on_a_healthy_node() {
+        use crate::config::{Cluster, Config, Node};
+        use crate::skatelet::routes::RoutesReport;
+        let config = Config {
+            current_context: Some("c".into()),
+            clusters: vec![Cluster {
+                name: "c".into(),
+                nodes: vec![Node {
+                    name: "n1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let info = HostInfo {
+            node_name: "n1".into(),
+            skatelet_version: Some("1.0.0".into()),
+            system_info: Some(SystemInfo {
+                routes: Some(RoutesReport::Missing),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut state = ClusterState {
+            cluster_name: "c".into(),
+            pinned_region: None,
+            node_rates: Default::default(),
+            nodes: vec![],
+        };
+
+        state.reconcile_all_nodes("c", &config, &[info]).unwrap();
+
+        assert_eq!(state.nodes[0].status, NodeStatus::Healthy);
+        assert!(
+            state.nodes[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Routes status missing")),
+            "{:?}",
+            state.nodes[0].message
+        );
+    }
 
     #[test]
     fn should_detect_conflicts() {

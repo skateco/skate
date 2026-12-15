@@ -135,6 +135,10 @@ pub struct SystemInfo {
     pub cordoned: bool,
     #[serde(default)]
     pub tombstones: Vec<crate::skatelet::database::tombstone::Tombstone>,
+    /// The node's route status file (openspec change `node-route-heartbeat`). `None` from
+    /// a skatelet older than that change.
+    #[serde(default)]
+    pub routes: Option<crate::skatelet::routes::RoutesReport>,
 }
 
 // TODO - have more generic ObjectMeta type for explaining existing resources
@@ -297,6 +301,11 @@ pub(crate) async fn info_json(
         internal_ip_address: internal_ip_addr,
         cordoned: is_cordoned(),
         tombstones,
+        routes: Some(crate::skatelet::routes::read_routes_report(
+            &std::path::Path::new(crate::skatelet::VAR_PATH)
+                .join(crate::skatelet::routes::ROUTES_STATUS_FILE),
+            chrono::Utc::now(),
+        )),
     };
     Ok(serde_json::to_string(&info)?)
 }

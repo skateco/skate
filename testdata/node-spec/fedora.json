@@ -140,7 +140,13 @@
     },
     {
       "name": "skate-routes.service",
-      "content": "[Unit]\nDescription=Add static routes for skate\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/bin/skatelet routes\nUser=root\nGroup=root\n\n[Install]\nWantedBy=multi-user.target",
+      "content": "[Unit]\nDescription=Add static routes for skate\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\n# No RemainAfterExit: skate-routes.timer starts this unit again each minute, and\n# systemd starts only an inactive unit.\nType=oneshot\nExecStart=/usr/local/bin/skatelet routes\nUser=root\nGroup=root\n\n[Install]\nWantedBy=multi-user.target\n",
+      "enable": true,
+      "start": false
+    },
+    {
+      "name": "skate-routes.timer",
+      "content": "[Unit]\nDescription=Apply and check skate static routes each minute\n\n[Timer]\nOnCalendar=minutely\nAccuracySec=10s\nUnit=skate-routes.service\n\n[Install]\nWantedBy=timers.target\n",
       "enable": true,
       "start": true
     },

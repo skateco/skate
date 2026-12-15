@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply and check skate static routes each minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=10s
+Unit=skate-routes.service
+
+[Install]
+WantedBy=timers.target

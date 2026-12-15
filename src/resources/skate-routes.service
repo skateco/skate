@@ -4,8 +4,9 @@ Requires=network-online.target
 After=network-online.target
 
 [Service]
+# No RemainAfterExit: skate-routes.timer starts this unit again each minute, and
+# systemd starts only an inactive unit.
 Type=oneshot
-RemainAfterExit=yes
 ExecStart=/usr/local/bin/skatelet routes
 User=root
 Group=root

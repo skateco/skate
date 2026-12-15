@@ -46,6 +46,7 @@ const NETAVARK_NETWORK: &str = include_str!("resources/podman-network-netavark.j
 const RSYSLOG_CONF: &str = include_str!("resources/10-skate.conf");
 const KEEPALIVED_CONF: &str = include_str!("resources/keepalived.conf");
 const SKATE_ROUTES_UNIT: &str = include_str!("resources/skate-routes.service");
+const SKATE_ROUTES_TIMER: &str = include_str!("resources/skate-routes.timer");
 const SKATE_GATEWAY_SOCKET: &str = include_str!("resources/skate-gateway.socket");
 const SKATE_IPVSMON_SERVICE: &str = include_str!("resources/skate-ipvsmon.service");
 const SKATE_IPVSMON_TIMER: &str = include_str!("resources/skate-ipvsmon.timer");
@@ -230,6 +231,8 @@ pub struct Unit {
     /// Written to `/etc/systemd/system/<name>` when set. `None` for units the OS ships.
     pub content: Option<String>,
     pub enable: bool,
+    /// Keep the unit active. An enabled unit that isn't kept active is a oneshot: setup
+    /// runs it again (`systemctl restart`) when its file or its inputs change.
     pub start: bool,
 }
 
@@ -384,8 +387,16 @@ impl NodeSpec {
                     start: true,
                 },
                 Unit {
+                    // A oneshot: enabled so it runs at boot, run each minute by
+                    // skate-routes.timer, and run again by setup when the peers change.
                     name: "skate-routes.service".to_string(),
                     content: Some(SKATE_ROUTES_UNIT.to_string()),
+                    enable: true,
+                    start: false,
+                },
+                Unit {
+                    name: "skate-routes.timer".to_string(),
+                    content: Some(SKATE_ROUTES_TIMER.to_string()),
                     enable: true,
                     start: true,
                 },
