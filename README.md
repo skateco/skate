@@ -180,6 +180,23 @@ Know these limits:
   changes, restart coredns. A host with systemd-resolved always names `127.0.0.53`, so
   there this does not apply.
 
+### Service virtual IPs
+
+Each node gives each Service a virtual IP from `10.30.0.0/16`. `<svc>.<ns>.svc.cluster.skate`
+resolves to it on that node. Pods, the node and host-network pods, such as the ingress, can
+connect to it. The node balances the connections over the Service's pods on all nodes.
+
+- Each node makes all of `10.30.0.0/16` local, with a route in the `local` table on `lo`. A
+  connection to an address in the range that is not a Service virtual IP goes to the node
+  itself, for example to the ingress on port 80.
+- Each node keeps the nftables table `ip skate-services`. The table masquerades connections from
+  the node, and connections from a pod to a pod on the same node. The Service's pods see an
+  address of a node, not the address of the client pod.
+- The table `arp skate-services` drops ARP requests for `10.30.0.0/16`, so that no node answers
+  for another node's virtual IPs.
+- The tables use the mark bits `0x8000` and `0x10000`. Do not use these bits in other firewall
+  rules.
+
 ### NodePort Services
 
 A Service with `type: NodePort` is reachable from outside the cluster. Each node accepts TCP
