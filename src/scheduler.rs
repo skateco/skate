@@ -1,6 +1,7 @@
 mod filter;
 mod least_pods;
 mod node_name;
+pub(crate) mod node_ports;
 mod node_resources_fit;
 mod plugins;
 mod pod_scheduler;
@@ -8,6 +9,7 @@ mod priority_sort;
 mod resource_allocation;
 mod unschedulable;
 pub(crate) mod volume_locality;
+pub(crate) use node_ports::NODE_PORTS_FEATURE;
 
 use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::gateway_session::NODE_CONCURRENCY;
@@ -1278,9 +1280,16 @@ impl DefaultScheduler {
             }
         }
 
+        node_ports::validate(service)?;
+
         let mut actions = vec![];
 
         let mut new_service = service.clone();
+        // before hashing, so a re-apply that keeps the stored ports is unchanged
+        node_ports::assign(state, &mut new_service)?;
+        for warning in node_ports::old_skatelet_warnings(state, &new_service) {
+            eprintln!("{}", warning);
+        }
 
         let existing_service = state.catalogue(
             None,
@@ -5531,6 +5540,118 @@ volumes:
         )
         .await;
         assert_eq!(changes(&again), Vec::<String>::new());
+    }
+
+    /// The node ports in each planned Service, by node.
+    fn planned_node_ports(result: &ScheduleResult) -> Vec<(String, Vec<i32>)> {
+        result
+            .placements
+            .iter()
+            .filter_map(|op| match (&op.resource, &op.node) {
+                (SupportedResources::Service(s), Some(n)) if op.operation == OpType::Create => {
+                    Some((n.node_name.clone(), node_ports::node_ports(s)))
+                }
+                _ => None,
+            })
+            .sorted()
+            .collect()
+    }
+
+    /// The node gives each stored Service a cluster IP, as `ServiceController` does.
+    fn give_cluster_ips(state: &mut ClusterState) {
+        for n in state.nodes.iter_mut() {
+            let si = n.host_info.as_mut().unwrap().system_info.as_mut().unwrap();
+            for r in si.resources.iter_mut() {
+                if r.resource_type == ResourceType::Service
+                    && let Some(m) = r.manifest.as_mut()
+                {
+                    m["spec"]["clusterIP"] = serde_yaml::Value::from("10.1.2.3");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_port_service_gets_the_same_port_on_every_node() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let svc = SERVICE.replace("spec:\n", "spec:\n  type: NodePort\n");
+        let first = dry_apply(&mut state, &svc).await;
+        assert!(first.failures().is_empty(), "{:?}", first.failures());
+        assert_eq!(
+            planned_node_ports(&first),
+            vec![
+                ("node-1".to_string(), vec![30000]),
+                ("node-2".to_string(), vec![30000])
+            ]
+        );
+        give_cluster_ips(&mut state);
+
+        // a re-apply without nodePort keeps the port, so nothing changes
+        let again = dry_apply(&mut state, &svc).await;
+        assert_eq!(changes(&again), Vec::<String>::new());
+        let replanned = replan_records(&mut state, &[ResourceType::Service]).await;
+        assert_eq!(changes(&replanned), Vec::<String>::new());
+
+        // a second Service gets the next port
+        let other = svc.replace("name: web", "name: api");
+        let second = dry_apply(&mut state, &other).await;
+        assert_eq!(
+            planned_node_ports(&second),
+            vec![
+                ("node-1".to_string(), vec![30001]),
+                ("node-2".to_string(), vec![30001])
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn node_port_services_in_one_apply_get_different_ports() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let a = SERVICE.replace("spec:\n", "spec:\n  type: NodePort\n");
+        let b = a.replace("name: web", "name: api");
+        let result = dry_apply(&mut state, &format!("{a}---\n{b}")).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let ports: BTreeSet<_> = planned_node_ports(&result)
+            .into_iter()
+            .flat_map(|(_, p)| p)
+            .collect();
+        assert_eq!(ports, BTreeSet::from([30000, 30001]));
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_service_changes_no_node() {
+        for bad in [
+            SERVICE.replace("spec:\n", "spec:\n  type: LoadBalancer\n"),
+            SERVICE
+                .replace("spec:\n", "spec:\n  type: NodePort\n")
+                .replace("{port: 80}", "{port: 80, protocol: UDP}"),
+        ] {
+            let mut state = pvc_state(&["node-1", "node-2"]);
+            let result = dry_run_scheduler()
+                .schedule(
+                    &NodeClients { clients: vec![] },
+                    &mut state,
+                    fixed_up(&bad),
+                    true,
+                )
+                .await;
+            let errors = match result {
+                Err(e) => vec![e.to_string()],
+                Ok(r) => {
+                    assert!(planned_node_ports(&r).is_empty(), "{bad}");
+                    r.failures()
+                        .iter()
+                        .map(|f| f.error.clone().unwrap_or_default())
+                        .collect()
+                }
+            };
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("LoadBalancer") || e.contains("only TCP")),
+                "{errors:?}"
+            );
+        }
     }
 
     fn created_pods(result: &ScheduleResult) -> Vec<(Pod, String)> {

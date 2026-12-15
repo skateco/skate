@@ -568,7 +568,7 @@ async fn setup_dry_run_on_fresh_node_plans_and_touches_nothing() {
             .map(|r| format!("{}: {}", r.step, r.detail))
             .collect();
         for expect in [
-            "packages: install podman keepalived zstd",
+            "packages: install podman keepalived zstd nftables",
             "node name: write /var/lib/skate/node_name (missing)",
             "peers: set peers: node-2",
             "policy: write /etc/skate/policy.yaml (missing)",

@@ -1219,6 +1219,30 @@ volumes:
     }
 
     #[test]
+    fn neat_export_keeps_a_node_port() {
+        // the scheduler gave the node port: a re-apply of the export keeps it
+        let yaml = "apiVersion: v1\nkind: Service\nmetadata: {name: pg, namespace: data}\nspec:\n  type: NodePort\n  selector: {app: pg}\n  ports:\n  - {port: 5432, nodePort: 30002}\n";
+        let mut stored = parsed(yaml).fixup().unwrap();
+        let SupportedResources::Service(ref mut svc) = stored else {
+            unreachable!()
+        };
+        svc.spec.as_mut().unwrap().cluster_ip = Some("10.30.0.7".into());
+        let exported =
+            crate::api::manifest::try_export_manifest(&serde_yaml::to_value(&stored).unwrap())
+                .unwrap();
+        assert!(exported["spec"].get("clusterIP").is_none(), "{exported:?}");
+        assert_eq!(exported["spec"]["type"], "NodePort", "{exported:?}");
+        assert_eq!(
+            exported["spec"]["ports"][0]["nodePort"], 30002,
+            "{exported:?}"
+        );
+        assert_eq!(
+            parsed(&serde_yaml::to_string(&exported).unwrap()),
+            parsed(yaml)
+        );
+    }
+
+    #[test]
     fn unfixup_round_trips_an_ingress() {
         assert_round_trips(
             "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec:\n  rules:\n  - host: example.com\n    http:\n      paths:\n      - path: /\n        pathType: Prefix\n        backend: {service: {name: api, port: {number: 80}}}\n",
