@@ -3,7 +3,7 @@
 ## One Service IP on every node
 
 Before, each node gave a Service its own IP, so a Service could have a different IP on each
-node. Now `skate` gives each Service one IP and sends it to every node. See "Service IPs" in
+node. Now `skate` gives each Service one IP and sends it to every node. See "Service virtual IPs" in
 the README.
 
 Skate now refuses a `spec.clusterIP` outside `10.30.0.0/16`, a reserved address, or an IP
@@ -25,6 +25,24 @@ it. A Service with different IPs gets one IP: an IP that one of its nodes alread
 no other Service has it, else a free IP. On the nodes where the IP changes, traffic to the
 Service stops for a short time, and clients that saved the old IP must resolve the name
 again. If a node refuses an IP because another Service still has it there, run step 4 again.
+
+## Pods reach Service virtual IPs
+
+Before, a pod could not connect to a Service virtual IP (`10.30.0.0/16`). The connection
+failed with "No route to host". Now each node makes the virtual IP range local, and keeps the
+new nftables tables `ip skate-services` and `arp skate-services`. See "Service virtual IPs" in the README.
+
+Run `skate upgrade node <name>` on every node. The first IPVS sync after the upgrade adds the
+route and the tables, and applies the node-port table again. You do not need to apply the
+Services again.
+
+To roll back a node, install the old skatelet, then run these commands on the node:
+
+```shell
+sudo ip route del local 10.30.0.0/16 dev lo table local
+sudo nft delete table ip skate-services
+sudo nft delete table arp skate-services
+```
 
 ## NodePort Services and the nftables package
 

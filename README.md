@@ -152,10 +152,12 @@ skate rollout restart deployment/<name> -n <namespace>
 `binaryData` isn't supported, and a ConfigMap's data is limited to 1 MiB. See
 [hack/test-configmap.yaml](./hack/test-configmap.yaml) for an example.
 
-### Service IPs
+### Service virtual IPs
 
 Each Service gets one virtual IP from `10.30.0.0/16`. The IP is the same on every node, and
-`<name>.<namespace>.svc.cluster.skate` resolves to it.
+`<name>.<namespace>.svc.cluster.skate` resolves to it. Pods, the node and host-network pods,
+such as the ingress, can connect to it. The node balances the connections over the Service's
+pods on all nodes.
 
 - If you omit `spec.clusterIP`, skate gives the Service an IP from a hash of its namespace
   and name. If another Service has that IP, skate gives the lowest free IP.
@@ -165,6 +167,16 @@ Each Service gets one virtual IP from `10.30.0.0/16`. The IP is the same on ever
   addresses `10.30.0.0`, `10.30.0.1` and `10.30.255.255`, and an IP that another Service has.
 - An IP is free again when its Service is deleted from every node.
 - `skate get services` shows the IP in the `CLUSTERIP` column.
+- Each node makes all of `10.30.0.0/16` local, with a route in the `local` table on `lo`. A
+  connection to an address in the range that is not a Service virtual IP goes to the node
+  itself, for example to the ingress on port 80.
+- Each node keeps the nftables table `ip skate-services`. The table masquerades connections from
+  the node, and connections from a pod to a pod on the same node. The Service's pods see an
+  address of a node, not the address of the client pod.
+- The table `arp skate-services` drops ARP requests for `10.30.0.0/16`, so that no node answers
+  for another node's virtual IPs.
+- The tables use the mark bits `0x8000` and `0x10000`. Do not use these bits in other firewall
+  rules.
 
 ### NodePort Services
 

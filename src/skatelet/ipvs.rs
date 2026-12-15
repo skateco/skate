@@ -1,3 +1,4 @@
+use crate::controllers::service::SERVICE_VIP_CIDR;
 use crate::deps::{With, WithDB};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
@@ -32,8 +33,12 @@ const CLEANUP_INTERVAL: i64 = 30; //seconds
 pub(crate) const NODE_PORT_TABLE: &str = "skate-nodeports";
 /// The mark bit for node-port traffic; the bits below it hold `port - NODE_PORT_MIN`.
 const NODE_PORT_MARK: i32 = 0x4000;
-/// The last table the sync applied, in `run_dir`.
-const NODE_PORT_TABLE_FILE: &str = "skate-nodeports.nft";
+/// The nftables table that masquerades virtual IP traffic from the node, and from pods to
+/// a backend on the same bridge (openspec change `service-cluster-ip-from-pods`).
+pub(crate) const SERVICES_TABLE: &str = "skate-services";
+const VIP_MASQ_MARK: u32 = 0x8000;
+const VIP_POD_MARK: u32 = 0x10000;
+const POD_BRIDGE: &str = "podman1";
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Commands {
@@ -152,14 +157,111 @@ pub(crate) async fn sync_all(
     if changed {
         execer.exec("systemctl", &["reload", "keepalived"], None)?;
     }
-    // after keepalived, so a failing nft can't hold up the cluster IPs
-    if let Err(e) = sync_node_port_table(execer, paths, &ports) {
+    // after keepalived, so a failing ip or nft can't hold up the cluster IPs
+    if let Err(e) = ensure_vip_route(execer) {
+        error!(
+            "failed to add the local route for {}: {}",
+            SERVICE_VIP_CIDR, e
+        );
+    }
+    let services = render_services_table();
+    if let Err(e) = sync_nft_table(execer, paths, SERVICES_TABLE, &services, true) {
+        error!(
+            "failed to sync the {} nftables table: {}",
+            SERVICES_TABLE, e
+        );
+    }
+    let node_ports = render_node_port_table(&ports);
+    if let Err(e) = sync_nft_table(
+        execer,
+        paths,
+        NODE_PORT_TABLE,
+        &node_ports,
+        !ports.is_empty(),
+    ) {
         error!(
             "failed to sync the {} nftables table: {}",
             NODE_PORT_TABLE, e
         );
     }
     Ok(())
+}
+
+/// Makes the whole virtual IP range local, so IPVS takes pod traffic to it in `LOCAL_IN`.
+fn ensure_vip_route(execer: &dyn ShellExec) -> Result<(), SkateError> {
+    let shown = execer
+        .exec(
+            "ip",
+            &[
+                "-4",
+                "route",
+                "show",
+                "table",
+                "local",
+                "type",
+                "local",
+                "exact",
+                SERVICE_VIP_CIDR,
+            ],
+            None,
+        )
+        .map_err(|e| anyhow!("ip route show: {}", e))?;
+    if !shown.trim().is_empty() {
+        return Ok(());
+    }
+    info!("adding the local route for {}", SERVICE_VIP_CIDR);
+    execer
+        .exec(
+            "ip",
+            &[
+                "route",
+                "replace",
+                "local",
+                SERVICE_VIP_CIDR,
+                "dev",
+                "lo",
+                "table",
+                "local",
+            ],
+            None,
+        )
+        .map_err(|e| anyhow!("ip route replace: {}", e))?;
+    Ok(())
+}
+
+/// The `nft -f` script that replaces the virtual IP tables. The range is local, so the
+/// node would otherwise answer ARP for it and draw in another node's virtual IP traffic.
+pub(crate) fn render_services_table() -> String {
+    let t = SERVICES_TABLE;
+    let vip = SERVICE_VIP_CIDR;
+    let br = POD_BRIDGE;
+    let masq = VIP_MASQ_MARK;
+    let pod = VIP_POD_MARK;
+    format!(
+        "table ip {t}\ndelete table ip {t}\ntable arp {t}\ndelete table arp {t}\ntable ip {t} {{
+\tchain prerouting {{
+\t\ttype filter hook prerouting priority mangle; policy accept;
+\t\tip daddr {vip} iifname \"{br}\" meta mark set meta mark or {pod:#x}
+\t\tip daddr {vip} iifname != \"{br}\" meta mark set meta mark or {masq:#x}
+\t}}
+\tchain output {{
+\t\ttype route hook output priority mangle; policy accept;
+\t\tip daddr {vip} meta mark set meta mark or {masq:#x}
+\t}}
+\tchain postrouting {{
+\t\ttype nat hook postrouting priority srcnat; policy accept;
+\t\tmeta mark & {masq:#x} == {masq:#x} masquerade
+\t\tmeta mark & {pod:#x} == {pod:#x} oifname \"{br}\" masquerade
+\t}}
+}}
+table arp {t} {{
+\tchain input {{
+\t\ttype filter hook input priority filter; policy accept;
+\t\tarp operation request arp daddr ip {vip} drop
+\t}}
+}}
+"
+    )
 }
 
 /// One node port of a Service, as the keepalived template uses it.
@@ -220,7 +322,7 @@ pub(crate) fn render_node_port_table(ports: &[i32]) -> String {
             .iter()
             .map(|p| {
                 format!(
-                    "{indent}ip daddr != 127.0.0.0/8 fib daddr type local tcp dport {p} meta mark set {:#x}\n",
+                    "{indent}ip daddr != {{ 127.0.0.0/8, {SERVICE_VIP_CIDR} }} fib daddr type local tcp dport {p} meta mark set {:#x}\n",
                     node_port_mark(*p)
                 )
             })
@@ -245,38 +347,36 @@ pub(crate) fn render_node_port_table(ports: &[i32]) -> String {
     out
 }
 
-/// Applies the node-port table when it differs from the last one applied, or when it
-/// is gone (a reboot or a firewall flush). A node that never had a node port never runs
-/// `nft`.
-fn sync_node_port_table(
+/// Applies a skate-owned table, whose last applied text is `<table>.nft` in `run_dir`, when it differs from the last one applied, or when it is
+/// gone (a reboot or a firewall flush). An unwanted table is only deleted when an earlier
+/// run applied it, so a node that never had it never runs `nft`.
+fn sync_nft_table(
     execer: &dyn ShellExec,
     paths: &IpvsPaths,
-    ports: &[i32],
+    table: &str,
+    rendered: &str,
+    wanted: bool,
 ) -> Result<(), SkateError> {
-    let applied = paths.run_dir.join(NODE_PORT_TABLE_FILE);
+    let file = format!("{table}.nft");
+    let applied = paths.run_dir.join(&file);
     let previous = fs::read_to_string(&applied).ok();
-    let rendered = render_node_port_table(ports);
-    let stale = previous.as_deref() != Some(rendered.as_str());
-    if ports.is_empty() {
-        // nothing to remove unless an earlier run added ports
+    let stale = previous.as_deref() != Some(rendered);
+    if !wanted {
         if previous.is_none() || !stale {
             return Ok(());
         }
     } else if !stale
         && execer
-            .exec("nft", &["list", "table", "ip", NODE_PORT_TABLE], None)
+            .exec("nft", &["list", "table", "ip", table], None)
             .is_ok()
     {
         return Ok(());
     }
 
-    info!(
-        "applying the {} nftables table: {:?}",
-        NODE_PORT_TABLE, ports
-    );
+    info!("applying the {} nftables table", table);
     fs::create_dir_all(&paths.run_dir)?;
-    let pending = paths.run_dir.join(format!("{NODE_PORT_TABLE_FILE}.new"));
-    fs::write(&pending, &rendered)?;
+    let pending = paths.run_dir.join(format!("{file}.new"));
+    fs::write(&pending, rendered)?;
     let path = pending.to_string_lossy().to_string();
     if let Err(e) = execer.exec("nft", &["-f", &path], None) {
         // a record no table matches, so the next run tries again, also to delete it
@@ -802,12 +902,18 @@ mod tests {
     fn nft_applies(exec: &RecordingExec) -> usize {
         exec.calls()
             .iter()
-            .filter(|c| c.starts_with("nft -f "))
+            .filter(|c| c.starts_with("nft -f ") && c.contains(NODE_PORT_TABLE))
             .count()
     }
 
+    fn touches_node_port_table(exec: &RecordingExec) -> bool {
+        exec.calls()
+            .iter()
+            .any(|c| c.starts_with("nft") && c.contains(NODE_PORT_TABLE))
+    }
+
     fn applied_table(p: &IpvsPaths) -> Option<String> {
-        std::fs::read_to_string(p.run_dir.join(NODE_PORT_TABLE_FILE)).ok()
+        std::fs::read_to_string(p.run_dir.join(format!("{NODE_PORT_TABLE}.nft"))).ok()
     }
 
     #[test]
@@ -820,11 +926,11 @@ mod tests {
                 "{empty}table ip skate-nodeports {{
 \tchain prerouting {{
 \t\ttype filter hook prerouting priority mangle; policy accept;
-\t\tip daddr != 127.0.0.0/8 fib daddr type local tcp dport 30002 meta mark set 0x4002
+\t\tip daddr != {{ 127.0.0.0/8, 10.30.0.0/16 }} fib daddr type local tcp dport 30002 meta mark set 0x4002
 \t}}
 \tchain output {{
 \t\ttype route hook output priority mangle; policy accept;
-\t\tip daddr != 127.0.0.0/8 fib daddr type local tcp dport 30002 meta mark set 0x4002
+\t\tip daddr != {{ 127.0.0.0/8, 10.30.0.0/16 }} fib daddr type local tcp dport 30002 meta mark set 0x4002
 \t}}
 \tchain postrouting {{
 \t\ttype nat hook postrouting priority srcnat; policy accept;
@@ -962,11 +1068,11 @@ mod tests {
             assert_eq!(nft_applies(&exec), 1, "{change}: {:?}", exec.calls());
             assert_eq!(applied_table(&p).unwrap(), render_node_port_table(&[]));
 
-            // with no node port left, later runs leave nft alone
+            // with no node port left, later runs leave the node-port table alone
             let exec = RecordingExec::default();
             sync_all(&db, &exec, &p, &ips).await.unwrap();
             assert!(
-                !exec.calls().iter().any(|c| c.starts_with("nft")),
+                !touches_node_port_table(&exec),
                 "{change}: {:?}",
                 exec.calls()
             );
@@ -1033,7 +1139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_without_node_ports_never_runs_nft() {
+    async fn a_node_without_node_ports_never_touches_the_node_port_table() {
         let db = test_db().await;
         let dir = TempDir::new();
         let p = paths(&dir);
@@ -1041,11 +1147,182 @@ mod tests {
         store_service(&db, "a", Some("10.30.0.2"), true).await;
         let exec = RecordingExec::default();
         sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert!(!touches_node_port_table(&exec), "{:?}", exec.calls());
+    }
+
+    /// Answers `ip route show` with `route`, records every call, and fails commands that
+    /// start with `fail`.
+    #[derive(Default)]
+    struct RouteExec {
+        route: String,
+        fail: Option<String>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ShellExec for RouteExec {
+        fn exec(
+            &self,
+            command: &str,
+            args: &[&str],
+            _stdin: Option<String>,
+        ) -> Result<String, Box<dyn std::error::Error>> {
+            let line = [vec![command], args.to_vec()].concat().join(" ");
+            self.calls.lock().unwrap().push(line.clone());
+            if self
+                .fail
+                .as_ref()
+                .is_some_and(|f| line.starts_with(f.as_str()))
+            {
+                return Err("failed".into());
+            }
+            Ok(match line.starts_with("ip -4 route show") {
+                true => self.route.clone(),
+                false => String::new(),
+            })
+        }
+
+        fn exec_stdout(
+            &self,
+            command: &str,
+            args: &[&str],
+            stdin: Option<String>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.exec(command, args, stdin).map(|_| ())
+        }
+    }
+
+    const ROUTE_SHOW: &str = "ip -4 route show table local type local exact 10.30.0.0/16";
+    const ROUTE_ADD: &str = "ip route replace local 10.30.0.0/16 dev lo table local";
+
+    #[tokio::test]
+    async fn sync_all_adds_a_missing_vip_route() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        let exec = RouteExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        let calls = exec.calls.lock().unwrap().clone();
+        assert!(calls.contains(&ROUTE_SHOW.to_string()), "{calls:?}");
+        assert!(calls.contains(&ROUTE_ADD.to_string()), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn sync_all_leaves_a_present_vip_route() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        let exec = RouteExec {
+            route: "local 10.30.0.0/16 dev lo scope host\n".to_string(),
+            ..Default::default()
+        };
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        let calls = exec.calls.lock().unwrap().clone();
         assert!(
-            !exec.calls().iter().any(|c| c.starts_with("nft")),
-            "{:?}",
-            exec.calls()
+            !calls.iter().any(|c| c.starts_with("ip route replace")),
+            "{calls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failing_ip_does_not_stop_the_sync() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_service(&db, "a", Some("10.30.0.2"), true).await;
+        let exec = RouteExec {
+            fail: Some("ip".to_string()),
+            ..Default::default()
+        };
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        let calls = exec.calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"systemctl reload keepalived".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("nft -f ") && c.contains(SERVICES_TABLE)),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn renders_the_services_table() {
+        assert_eq!(
+            render_services_table(),
+            "table ip skate-services
+delete table ip skate-services
+table arp skate-services
+delete table arp skate-services
+table ip skate-services {
+\tchain prerouting {
+\t\ttype filter hook prerouting priority mangle; policy accept;
+\t\tip daddr 10.30.0.0/16 iifname \"podman1\" meta mark set meta mark or 0x10000
+\t\tip daddr 10.30.0.0/16 iifname != \"podman1\" meta mark set meta mark or 0x8000
+\t}
+\tchain output {
+\t\ttype route hook output priority mangle; policy accept;
+\t\tip daddr 10.30.0.0/16 meta mark set meta mark or 0x8000
+\t}
+\tchain postrouting {
+\t\ttype nat hook postrouting priority srcnat; policy accept;
+\t\tmeta mark & 0x8000 == 0x8000 masquerade
+\t\tmeta mark & 0x10000 == 0x10000 oifname \"podman1\" masquerade
+\t}
+}
+table arp skate-services {
+\tchain input {
+\t\ttype filter hook input priority filter; policy accept;
+\t\tarp operation request arp daddr ip 10.30.0.0/16 drop
+\t}
+}
+"
+        );
+        // never the node-port bit, so it can't select a node-port virtual server
+        assert_eq!((VIP_MASQ_MARK | VIP_POD_MARK) & NODE_PORT_MARK as u32, 0);
+    }
+
+    fn services_applies(exec: &RecordingExec) -> usize {
+        exec.calls()
+            .iter()
+            .filter(|c| c.starts_with("nft -f ") && c.contains(SERVICES_TABLE))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn sync_all_keeps_the_services_table() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(services_applies(&exec), 1, "{:?}", exec.calls());
+        let applied = std::fs::read_to_string(p.run_dir.join("skate-services.nft")).unwrap();
+        assert_eq!(applied, render_services_table());
+
+        // present and unchanged: checked, not applied
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(services_applies(&exec), 0, "{:?}", exec.calls());
+        assert!(
+            exec.calls()
+                .contains(&"nft list table ip skate-services".to_string())
+        );
+
+        // eg a reboot or a firewall flush
+        let exec = RecordingExec::default().fail_on("nft list table ip skate-services");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(services_applies(&exec), 1, "{:?}", exec.calls());
+
+        // a failed apply is tried again
+        let exec = RecordingExec::default().fail_on("nft");
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &|_| HashSet::new()).await.unwrap();
+        assert_eq!(services_applies(&exec), 1, "{:?}", exec.calls());
     }
 
     #[test]
