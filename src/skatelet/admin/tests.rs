@@ -408,10 +408,17 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
     ] {
         assert!(r.join(f).exists(), "{f} missing");
     }
-    let registries = fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap();
-    assert!(registries.starts_with("unqualified-search-registries = [\"docker.io\"]\n"));
+    let registries =
+        fs::read_to_string(r.join("etc/containers/registries.conf.d/99-skate.conf")).unwrap();
     // Ubuntu leaves short-name-mode alone
-    assert!(registries.contains("#short-name-mode = \"enforcing\""));
+    assert_eq!(
+        registries,
+        "unqualified-search-registries = [\"docker.io\"]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap(),
+        "# registries\n#short-name-mode = \"enforcing\"\n"
+    );
 
     let s = node.state.lock().unwrap();
     assert!(s.packages.contains("podman") && s.packages.contains("keepalived"));
@@ -498,10 +505,11 @@ async fn setup_fedora_converges_then_second_run_changes_nothing() {
         fs::read_to_string(r.join("etc/selinux/config")).unwrap(),
         "SELINUXTYPE=targeted\nSELINUX=permissive\n"
     );
-    let registries = fs::read_to_string(r.join("etc/containers/registries.conf")).unwrap();
-    assert!(
-        registries.contains("\nshort-name-mode=\"permissive\"\n"),
-        "{registries}"
+    let registries =
+        fs::read_to_string(r.join("etc/containers/registries.conf.d/99-skate.conf")).unwrap();
+    assert_eq!(
+        registries,
+        "unqualified-search-registries = [\"docker.io\"]\nshort-name-mode = \"permissive\"\n"
     );
     let s = node.state.lock().unwrap();
     assert_eq!(s.selinux, "Permissive");

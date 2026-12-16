@@ -181,9 +181,9 @@ pub struct Containers {
     pub containers_conf: String,
     /// Podman's network backend. A node on another backend is reset.
     pub network_backend: String,
-    /// Ensured in `/etc/containers/registries.conf` if no such setting exists.
+    /// Set in skatelet's drop-in `/etc/containers/registries.conf.d/99-skate.conf`.
     pub unqualified_search_registries: Vec<String>,
-    /// Replaces an existing `short-name-mode` setting in `registries.conf`.
+    /// Set in the same drop-in.
     pub short_name_mode: Option<String>,
 }
 
