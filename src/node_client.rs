@@ -2,7 +2,7 @@ use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
     ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession, LeaseOutcome,
-    NODE_CONCURRENCY, SignAnswer,
+    NODE_CONCURRENCY, SignAnswer, WriteStep,
 };
 use crate::github;
 use crate::skate::{Distribution, Platform};
@@ -205,6 +205,9 @@ pub struct RealSsh {
 pub(crate) struct SshExecChannel {
     read: russh::ChannelReadHalf,
     write: russh::ChannelWriteHalf<russh::client::Msg>,
+    /// Kept for `write_some`: it holds a packet whose write was cut short until the
+    /// next call sends it.
+    writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
     pending: std::collections::VecDeque<ChannelEvent>,
     read_closed: bool,
 }
@@ -214,6 +217,7 @@ impl SshExecChannel {
         let (read, write) = ch.split();
         SshExecChannel {
             read,
+            writer: Box::pin(write.make_writer()),
             write,
             pending: Default::default(),
             read_closed: false,
@@ -240,6 +244,7 @@ impl ExecChannel for SshExecChannel {
             write,
             pending,
             read_closed,
+            ..
         } = self;
         for chunk in data.chunks(STDIN_CHUNK) {
             let send = write.data(chunk);
@@ -261,6 +266,32 @@ impl ExecChannel for SshExecChannel {
             }
         }
         Ok(())
+    }
+
+    async fn write_some(&mut self, data: &[u8]) -> anyhow::Result<WriteStep> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(WriteStep::Event(event));
+        }
+        if data.is_empty() {
+            return Ok(WriteStep::Wrote(0));
+        }
+        loop {
+            if self.read_closed {
+                anyhow::bail!("channel closed");
+            }
+            tokio::select! {
+                n = self.writer.write(data) => return Ok(WriteStep::Wrote(n?)),
+                msg = self.read.wait() => match msg {
+                    Some(msg) => {
+                        if let Some(event) = Self::to_event(msg) {
+                            return Ok(WriteStep::Event(event));
+                        }
+                    }
+                    None => self.read_closed = true,
+                },
+            }
+        }
     }
 
     async fn close_stdin(&mut self) -> anyhow::Result<()> {

@@ -1,7 +1,7 @@
 use crate::config::{Cluster, Config};
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::gateway_session::{ChannelEvent, ExecChannel};
+use crate::gateway_session::{ChannelEvent, ExecChannel, WriteStep};
 use crate::skate::ConfigFileArgs;
 use anyhow::anyhow;
 use clap::Args;
@@ -59,9 +59,11 @@ impl<D: NodeShellDeps> NodeShell<D> {
             .ok_or("failed to find node".to_string())?;
         let conn = ssh_mgr.node_connect_admin(cluster, node).await?;
         let mut ch = conn.exec_channel(&cmd.join(" ")).await?;
+        // OpenSSH sends no exit status when a signal ends the command
         match pump(ch.as_mut(), stdin, out, err).await? {
-            None | Some(0) => Ok(()),
+            Some(0) => Ok(()),
             Some(code) => Err(anyhow!("exit status {}", code).into()),
+            None => Err(anyhow!("remote command ended without an exit status").into()),
         }
     }
 }
@@ -98,9 +100,9 @@ fn read_stdin() -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// Sends `stdin` to the channel and copies its output to `out` and `err` until the
-/// channel closes. Returns the remote exit status, if the node sent one. The remote
-/// command can end before it reads all its input, so a failed stdin write only stops
-/// the forwarding.
+/// channel closes. Returns the remote exit status, if the node sent one. Output is
+/// copied while a write waits for the remote to read. The remote command can end before
+/// it reads all its input, so a failed stdin write only stops the forwarding.
 async fn pump(
     ch: &mut dyn ExecChannel,
     stdin: mpsc::Receiver<Vec<u8>>,
@@ -108,32 +110,51 @@ async fn pump(
     err: &mut (impl AsyncWrite + Unpin + Send),
 ) -> anyhow::Result<Option<u32>> {
     let mut stdin = Some(stdin);
+    // the chunk being sent, and how much of it has been sent
+    let mut input: Option<(Vec<u8>, usize)> = None;
     let mut exit = None;
     loop {
-        tokio::select! {
-            chunk = next_chunk(&mut stdin) => match chunk {
-                Some(data) => {
-                    if ch.write_stdin(&data).await.is_err() {
-                        stdin = None;
+        let event = match &mut input {
+            Some((data, sent)) => match ch.write_some(&data[*sent..]).await {
+                Ok(WriteStep::Wrote(n)) => {
+                    *sent += n;
+                    if *sent == data.len() {
+                        input = None;
                     }
+                    continue;
                 }
-                None => {
+                Ok(WriteStep::Event(event)) => Some(event),
+                Err(_) => {
+                    input = None;
                     stdin = None;
-                    let _ = ch.close_stdin().await;
+                    continue;
                 }
             },
-            event = ch.next_event() => match event {
-                Some(ChannelEvent::Stdout(data)) => {
-                    out.write_all(&data).await?;
-                    out.flush().await?;
+            None => tokio::select! {
+                chunk = next_chunk(&mut stdin) => {
+                    match chunk {
+                        Some(data) => input = Some((data, 0)),
+                        None => {
+                            stdin = None;
+                            let _ = ch.close_stdin().await;
+                        }
+                    }
+                    continue;
                 }
-                Some(ChannelEvent::Stderr(data)) => {
-                    err.write_all(&data).await?;
-                    err.flush().await?;
-                }
-                Some(ChannelEvent::Exit(code)) => exit = Some(code),
-                None => break,
+                event = ch.next_event() => event,
             },
+        };
+        match event {
+            Some(ChannelEvent::Stdout(data)) => {
+                out.write_all(&data).await?;
+                out.flush().await?;
+            }
+            Some(ChannelEvent::Stderr(data)) => {
+                err.write_all(&data).await?;
+                err.flush().await?;
+            }
+            Some(ChannelEvent::Exit(code)) => exit = Some(code),
+            None => break,
         }
     }
     Ok(exit)
@@ -292,5 +313,84 @@ mod tests {
             .await;
 
         assert!(res.unwrap_err().to_string().contains("exit status 3"));
+    }
+
+    #[tokio::test]
+    async fn node_shell_fails_without_an_exit_status() {
+        let transport = MockTransport::with_events(vec![]);
+        let client = MockNodeClient::new("node-1").with_admin_transport(transport);
+        let shell = NodeShell { deps: Deps(client) };
+
+        let res = shell
+            .run(
+                &cluster(),
+                "node-1",
+                &["kill -9 $$".into()],
+                stdin_of(&[]),
+                &mut vec![],
+                &mut vec![],
+            )
+            .await;
+
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("without an exit status")
+        );
+    }
+
+    /// A remote command that never reads its stdin, sends `events` and then closes.
+    struct NotReading {
+        events: std::collections::VecDeque<ChannelEvent>,
+        closed: bool,
+    }
+
+    #[async_trait]
+    impl ExecChannel for NotReading {
+        async fn write_stdin(&mut self, _: &[u8]) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn write_some(&mut self, _: &[u8]) -> anyhow::Result<WriteStep> {
+            match self.events.pop_front() {
+                Some(event) => Ok(WriteStep::Event(event)),
+                None => {
+                    self.closed = true;
+                    anyhow::bail!("channel closed")
+                }
+            }
+        }
+        async fn close_stdin(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn next_event(&mut self) -> Option<ChannelEvent> {
+            if self.closed {
+                return None;
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_copies_output_while_the_remote_does_not_read_stdin() {
+        let mut ch = NotReading {
+            events: vec![ChannelEvent::Stdout(b"y\n".to_vec()), ChannelEvent::Exit(0)].into(),
+            closed: false,
+        };
+        // never ends, as `yes` would
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(b"y\n".to_vec()).await.unwrap();
+        let (mut out, mut err) = (vec![], vec![]);
+
+        let exit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pump(&mut ch, rx, &mut out, &mut err),
+        )
+        .await
+        .expect("pump hung")
+        .unwrap();
+
+        assert_eq!(exit, Some(0));
+        assert_eq!(out, b"y\n");
+        drop(tx);
     }
 }
