@@ -839,7 +839,9 @@ mod tests {
     }
 
     fn scope(kinds: &str, pods: bool, host: bool) -> String {
-        format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+        format!(
+            "Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host}, pod_names: None }})"
+        )
     }
 
     #[tokio::test]

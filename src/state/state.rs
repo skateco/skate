@@ -153,7 +153,7 @@ impl NodeState {
                 /* nothing to do */
                 Ok(ReconciledResult::default())
             }
-            SupportedResources::DaemonSet(_) => {
+            SupportedResources::DaemonSet(_) | SupportedResources::StatefulSet(_) => {
                 /* nothing to do */
                 Ok(ReconciledResult::default())
             }
@@ -575,6 +575,15 @@ impl ClusterState {
             .strip_prefix(format!("{}.", namespace).as_str())
             .unwrap_or(name);
         self.filter_pods(&|p| p.deployment() == name && p.namespace() == namespace)
+    }
+
+    /// The pods of StatefulSet `name` in `namespace`, on every node.
+    pub fn locate_statefulset_pods(
+        &self,
+        name: &str,
+        namespace: &str,
+    ) -> Vec<(PodmanPodInfo, &NodeState)> {
+        self.filter_pods(&|p| p.statefulset() == name && p.namespace() == namespace)
     }
 
     // the catalogue is the list of 'applied' resources.

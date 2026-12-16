@@ -13,6 +13,9 @@ use std::path::Path;
 
 /// Per-call limit for `podman inspect`, which is slow when many pods start at once.
 const PODMAN_INSPECT_TIMEOUT: &str = "5";
+/// How many times, a second apart, `dns enable` checks a pod's containers: 5 minutes, the
+/// time a StatefulSet readiness gate waits (statefulsets design D3, D6).
+const ENABLE_POLLS: usize = 300;
 
 /// Next to the dns directory: the address other nodes use to reach this node.
 pub const NODE_ADDRESS_FILE: &str = "node_address";
@@ -186,32 +189,12 @@ impl<'a> DnsService<'a> {
         let ns = labels[&SkateLabels::Namespace.to_string()]
             .as_str()
             .ok_or_else(|| anyhow!("missing {} label", SkateLabels::Namespace))?;
+        let label = |l: SkateLabels| labels.get(&l.to_string()).and_then(|v| v.as_str());
 
-        // only add for daemonsets or deployments
-        let parent_resource = {
-            if labels.contains_key(&SkateLabels::Daemonset.to_string()) {
-                Some("daemonset")
-            } else if labels.contains_key(&SkateLabels::Deployment.to_string()) {
-                Some("deployment")
-            } else {
-                None
-            }
-        };
-
-        if parent_resource.is_none() {
-            info!("not a daemonset or deployment, skipping");
+        let Some(domains) = Self::record_names(ns, label) else {
+            info!("not a daemonset, deployment or statefulset, skipping");
             return Ok(());
-        }
-
-        let parent_identifier_label = format!("skate.io/{}", parent_resource.unwrap());
-
-        let app = labels
-            .get(&parent_identifier_label)
-            .unwrap()
-            .as_str()
-            .unwrap();
-
-        let domain = format!("{}.{}.pod.cluster.skate", app, ns);
+        };
         let addnhosts_path = Path::new(&self.conf_path).join("addnhosts");
 
         let container_id_cpy = container_id.clone();
@@ -228,8 +211,10 @@ impl<'a> DnsService<'a> {
                     .map_err(|e| anyhow!("failed to open addnhosts file: {}", e))?;
 
                 // write with comment for now
-                writeln!(addhosts_file, "#{} {} # {}", ip, domain, container_id_cpy)
-                    .map_err(|e| anyhow!("failed to write host to file: {}", e))?;
+                for domain in &domains {
+                    writeln!(addhosts_file, "#{} {} # {}", ip, domain, container_id_cpy)
+                        .map_err(|e| anyhow!("failed to write host to file: {}", e))?;
+                }
             }
 
             Ok(())
@@ -239,6 +224,25 @@ impl<'a> DnsService<'a> {
             spawn_orphan_process("skatelet", ["dns", "enable", &container_id]);
         }
         result
+    }
+
+    /// The names a pod in namespace `ns` gets, from its labels (`label` reads one): its
+    /// workload's `<app>.<ns>.pod.cluster.skate`, and for a StatefulSet pod also its own
+    /// `<app>-<n>.<app>.<ns>.pod.cluster.skate` (statefulsets design D3). `None` for a pod
+    /// of no DaemonSet, Deployment or StatefulSet.
+    fn record_names<'l>(
+        ns: &str,
+        label: impl Fn(SkateLabels) -> Option<&'l str>,
+    ) -> Option<Vec<String>> {
+        if let Some(app) = label(SkateLabels::Statefulset) {
+            let mut names = vec![format!("{}.{}.pod.cluster.skate", app, ns)];
+            if let Some(n) = label(SkateLabels::Replica) {
+                names.push(format!("{}-{}.{}.{}.pod.cluster.skate", app, n, app, ns));
+            }
+            return Some(names);
+        }
+        let app = label(SkateLabels::Daemonset).or_else(|| label(SkateLabels::Deployment))?;
+        Some(vec![format!("{}.{}.pod.cluster.skate", app, ns)])
     }
 
     /// The address a pod's DNS record points at: its skate network address, or for a
@@ -339,7 +343,8 @@ impl<'a> DnsService<'a> {
         .concat();
 
         let mut healthy = false;
-        for _ in 0..60 {
+        // as long as a readiness gate waits for the pod (statefulsets design D3, D6)
+        for _ in 0..ENABLE_POLLS {
             debug!("{} inspecting all pod containers", log_tag);
             // a failed or timed out inspect just means not healthy yet
             let json = match self
@@ -358,7 +363,7 @@ impl<'a> DnsService<'a> {
             };
 
             // Check json for [*].State.Health.Status == "healthy"
-            let mut containers = json
+            let statuses: Vec<&str> = json
                 .as_array()
                 .ok_or_else(|| anyhow!("no containers found while inspecting {}", containers_str))?
                 .iter()
@@ -369,19 +374,23 @@ impl<'a> DnsService<'a> {
                             "unknown"
                         }),
                     )
-                });
+                })
+                .collect();
 
-            if containers.any(|c| c == "unhealthy") {
-                debug!("{} at least one container unhealthy", log_tag);
-                // do nothing
-                return Ok(());
-            };
-
-            if containers.all(|c| c == "healthy" || c.is_empty()) {
+            // without a health check, a container reports an empty health status, or
+            // (older podman) none, so its state; `starting` and `unhealthy` wait
+            if statuses
+                .iter()
+                .all(|c| matches!(*c, "healthy" | "" | "running"))
+            {
                 debug!("{} all containers healthy or no healthcheck", log_tag);
                 healthy = true;
                 break;
             };
+            debug!(
+                "{} not every container is healthy yet: {:?}",
+                log_tag, statuses
+            );
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
 
@@ -487,6 +496,8 @@ impl<'a> DnsService<'a> {
                 let reader = BufReader::new(&addhosts_file);
                 let mut writer = BufWriter::new(&newaddhosts_file);
 
+                // a StatefulSet pod has two lines with the same address
+                let mut printed = std::collections::HashSet::new();
                 for line in reader.lines() {
                     let line = line?;
                     if !line.ends_with(&tag) {
@@ -494,7 +505,9 @@ impl<'a> DnsService<'a> {
                     } else {
                         // ip is first column
                         let ip = line.split_whitespace().next().unwrap();
-                        println!("{}", ip);
+                        if printed.insert(ip.trim_start_matches('#').to_string()) {
+                            println!("{}", ip);
+                        }
                     }
                 }
             }
@@ -579,6 +592,68 @@ mod tests {
             .fail_first("podman inspect C D", 1);
         run(&dir, &exec).unwrap();
         assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn enable_waits_while_a_container_is_starting() {
+        let dir = setup();
+        let starting = r#"[{"State":{"Status":"running"}},{"State":{"Status":"running","Health":{"Status":"starting"}}}]"#;
+        let healthy = r#"[{"State":{"Status":"running"}},{"State":{"Status":"running","Health":{"Status":"healthy"}}}]"#;
+        let exec =
+            RecordingExec::with_responses(&[container_json(), pod_json(), starting, healthy]);
+        run(&dir, &exec).unwrap();
+        let inspects = exec
+            .calls()
+            .iter()
+            .filter(|c| c.ends_with("podman inspect C D"))
+            .count();
+        assert_eq!(inspects, 2, "enabled while starting: {:?}", exec.calls());
+        assert_eq!(hosts(&dir).trim(), ENTRY.trim_start_matches('#'));
+    }
+
+    #[test]
+    fn enable_and_remove_handle_both_lines_of_a_statefulset_pod() {
+        let dir = TempDir::new();
+        let lines = "#10.0.0.1 db.web.pod.cluster.skate # C\n#10.0.0.1 db-0.db.web.pod.cluster.skate # C\n#10.0.0.2 app.web.pod.cluster.skate # X\n";
+        fs::write(dir.path().join("addnhosts"), lines).unwrap();
+        let exec = RecordingExec::with_responses(&[container_json(), pod_json(), health_json()]);
+        run(&dir, &exec).unwrap();
+        assert_eq!(
+            hosts(&dir),
+            "10.0.0.1 db.web.pod.cluster.skate # C\n10.0.0.1 db-0.db.web.pod.cluster.skate # C\n#10.0.0.2 app.web.pod.cluster.skate # X\n"
+        );
+        let boxed: Box<dyn ShellExec> = Box::new(RecordingExec::default());
+        DnsService::new(dir.path().to_str().unwrap(), &boxed)
+            .remove(Some("C".into()), None)
+            .unwrap();
+        assert_eq!(hosts(&dir), "#10.0.0.2 app.web.pod.cluster.skate # X\n");
+    }
+
+    #[test]
+    fn a_statefulset_pod_gets_its_own_name_and_its_workload_s() {
+        let labels = |pairs: &'static [(&'static str, &'static str)]| {
+            move |l: SkateLabels| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == l.to_string())
+                    .map(|(_, v)| *v)
+            }
+        };
+        assert_eq!(
+            DnsService::record_names(
+                "web",
+                labels(&[("skate.io/statefulset", "db"), ("skate.io/replica", "1")])
+            ),
+            Some(vec![
+                "db.web.pod.cluster.skate".to_string(),
+                "db-1.db.web.pod.cluster.skate".to_string()
+            ])
+        );
+        assert_eq!(
+            DnsService::record_names("web", labels(&[("skate.io/deployment", "api")])),
+            Some(vec!["api.web.pod.cluster.skate".to_string()])
+        );
+        assert_eq!(DnsService::record_names("web", labels(&[])), None);
     }
 
     #[test]

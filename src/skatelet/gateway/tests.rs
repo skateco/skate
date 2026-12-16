@@ -805,6 +805,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![]),
         pods: true,
         host: false,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "sudo podman pod ps"), "{calls:?}");
@@ -819,6 +820,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![ResourceType::Secret]),
         pods: false,
         host: false,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "podman secret ls"), "{calls:?}");
@@ -829,6 +831,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![ResourceType::Deployment]),
         pods: false,
         host: true,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "podman --version"), "{calls:?}");
@@ -1102,6 +1105,20 @@ async fn apply_deployment_whose_template_targets_skate_is_rejected() {
     );
     if let SupportedResources::Deployment(d) = &mut r {
         let meta = d.spec.as_mut().unwrap().template.metadata.as_mut().unwrap();
+        meta.namespace = Some("skate".into());
+    }
+    let s = h.run(&apply(serde_yaml::to_string(&r).unwrap())).await;
+    assert_reserved(&s, &h);
+}
+
+#[tokio::test]
+async fn apply_statefulset_whose_template_targets_skate_is_rejected() {
+    let h = Harness::new().await;
+    let mut r = fixed_up(&crate::test_helpers::objects::statefulset_yaml(
+        "db", "web", 1, "",
+    ));
+    if let SupportedResources::StatefulSet(s) = &mut r {
+        let meta = s.spec.as_mut().unwrap().template.metadata.as_mut().unwrap();
         meta.namespace = Some("skate".into());
     }
     let s = h.run(&apply(serde_yaml::to_string(&r).unwrap())).await;

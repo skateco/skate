@@ -321,6 +321,7 @@ mod tests {
             args: Some(vec!["sleep 1".to_string()]),
             working_dir: Some("/app".to_string()),
             infra: false,
+            health: None,
         })
     }
 

@@ -8,6 +8,7 @@ mod plugins;
 mod pod_scheduler;
 mod priority_sort;
 mod resource_allocation;
+mod statefulset;
 mod unschedulable;
 pub(crate) mod volume_locality;
 pub(crate) use node_ports::NODE_PORTS_FEATURE;
@@ -16,6 +17,7 @@ use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::gateway_session::NODE_CONCURRENCY;
 use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
+pub(crate) use crate::scheduler::statefulset::Gate;
 use crate::scheduler::volume_locality::{DEFAULT_VOLUME_SIZE, VolumeLocality};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
@@ -117,6 +119,8 @@ pub struct DefaultScheduler {
     lease: crate::write_lease::LeaseWatch,
     /// Plans against the whole cluster but keeps only this node's operations.
     only_on: Option<String>,
+    /// How long, and how often, a readiness gate asks for its pod (statefulsets D6).
+    ready_wait: (std::time::Duration, std::time::Duration),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,6 +171,8 @@ pub struct ScheduledOperation {
     /// Set in planning on a pod (or CronJob) create: the PVC records it makes its node the
     /// home of, written to every node once the create succeeds (design D7).
     pub(crate) home_records: Vec<SupportedResources>,
+    /// What must happen before the operation starts (statefulsets design D5).
+    pub(crate) gate: Option<Gate>,
 }
 
 impl ScheduledOperation {
@@ -179,6 +185,7 @@ impl ScheduledOperation {
             silent: false,
             volume_move: None,
             home_records: vec![],
+            gate: None,
         }
     }
     pub fn silent(mut self) -> Self {
@@ -305,6 +312,7 @@ impl DefaultScheduler {
             rebalance: false,
             lease: Default::default(),
             only_on: None,
+            ready_wait: (statefulset::READY_TIMEOUT, statefulset::READY_POLL),
         }
     }
 
@@ -324,12 +332,24 @@ impl DefaultScheduler {
             rebalance: self.rebalance,
             lease: self.lease.clone(),
             only_on: Some(node.to_string()),
+            ready_wait: self.ready_wait,
         }
     }
 
     /// Spreads each Deployment's replicas evenly over the nodes as it plans them.
     pub fn rebalancing(mut self, rebalance: bool) -> Self {
         self.rebalance = rebalance;
+        self
+    }
+
+    /// Waits at most `timeout` for a gated pod to be ready, asking every `poll`.
+    #[cfg(test)]
+    pub(crate) fn with_ready_wait(
+        mut self,
+        timeout: std::time::Duration,
+        poll: std::time::Duration,
+    ) -> Self {
+        self.ready_wait = (timeout, poll);
         self
     }
 
@@ -753,41 +773,21 @@ impl DefaultScheduler {
         }
 
         for i in 0..replicas {
-            let pod_spec = d
-                .spec
-                .clone()
-                .map(|s| s.template)
-                .and_then(|t| t.spec)
-                .unwrap_or_default();
-
-            // inherit deployment labels
-            let mut meta = d
-                .spec
-                .as_ref()
-                .and_then(|s| s.template.metadata.clone())
-                .unwrap_or_default();
             // name format needs to be <type>.<fqn>.<replica>
             let name = format!("dpl-{}-{}", deployment_name, i);
             let ns_name = NamespacedName {
                 name: name.clone(),
                 namespace: ns.clone(),
             };
-            // needs to be the fqn for kube play, since that's what it'll call the pod
-            meta.name = Some(ns_name.to_string());
-            meta.namespace = Some(ns.clone());
-
-            let mut labels = meta.labels.unwrap_or_default();
-            labels.insert(SkateLabels::Name.to_string(), name);
-            labels.insert(SkateLabels::Deployment.to_string(), deployment_name.clone());
-            labels.insert(SkateLabels::Replica.to_string(), i.to_string());
-            labels.insert(SkateLabels::TemplateHash.to_string(), template_hash.clone());
-            meta.labels = Some(labels);
-
-            let mut pod = Pod {
-                metadata: meta,
-                spec: Some(pod_spec),
-                status: None,
-            };
+            let mut pod = Self::replica_pod(
+                d.spec.as_ref().map(|s| &s.template),
+                &ns_name,
+                [
+                    (SkateLabels::Deployment.to_string(), deployment_name.clone()),
+                    (SkateLabels::Replica.to_string(), i.to_string()),
+                    (SkateLabels::TemplateHash.to_string(), template_hash.clone()),
+                ],
+            );
             // each replica gets its own volume per claim (design D5)
             Self::bind_claims(state, &mut pod, Some(i as u32))?;
 
@@ -806,6 +806,29 @@ impl DefaultScheduler {
         }
 
         Ok(ApplyPlan { actions })
+    }
+
+    /// A workload's pod built from its `template`: named `<name>.<ns>` (the name kube play
+    /// gives the podman pod), with the template's labels plus `skate.io/name` and `labels`.
+    fn replica_pod(
+        template: Option<&PodTemplateSpec>,
+        name: &NamespacedName,
+        labels: impl IntoIterator<Item = (String, String)>,
+    ) -> Pod {
+        let mut meta = template
+            .and_then(|t| t.metadata.clone())
+            .unwrap_or_default();
+        meta.name = Some(name.to_string());
+        meta.namespace = Some(name.namespace.clone());
+        let mut all = meta.labels.unwrap_or_default();
+        all.insert(SkateLabels::Name.to_string(), name.name.clone());
+        all.extend(labels);
+        meta.labels = Some(all);
+        Pod {
+            metadata: meta,
+            spec: Some(template.and_then(|t| t.spec.clone()).unwrap_or_default()),
+            status: None,
+        }
     }
 
     /// Spreads a Deployment's replicas: a node may run at most `ceil(replicas / nodes)` of
@@ -985,6 +1008,7 @@ impl DefaultScheduler {
             silent: false,
             volume_move: None,
             home_records: vec![],
+            gate: None,
         };
         let existing_node = existing_pod.map(|(_, node)| (**node).clone());
         let actions = match (unchanged, placement) {
@@ -1521,6 +1545,7 @@ impl DefaultScheduler {
                 Self::plan_deployment_with(state, deployment, rebalance)
             }
             SupportedResources::DaemonSet(ds) => Self::plan_daemonset(state, ds),
+            SupportedResources::StatefulSet(sts) => Self::plan_statefulset(state, sts),
             SupportedResources::Ingress(ingress) => Self::plan_ingress(state, ingress),
             SupportedResources::CronJob(cron) => Self::plan_cronjob(state, cron),
             SupportedResources::Secret(secret) => Self::plan_secret(state, secret),
@@ -1810,9 +1835,30 @@ impl DefaultScheduler {
                     .and_then(|s| s.job_template.spec.as_ref())
                     .and_then(|s| s.template.spec.as_ref()),
             ),
+            // the claims its template mounts directly; its own PVCs come from its claim
+            // templates (statefulsets design D4)
+            SupportedResources::StatefulSet(s) => (
+                metadata_name(s).namespace,
+                s.spec.as_ref().and_then(|s| s.template.spec.as_ref()),
+            ),
             _ => return None,
         };
         Some((ns, claim_names(spec?).into_iter().collect()))
+    }
+
+    /// The claims each pod of `object` mounts together, by namespace: one group per
+    /// StatefulSet ordinal (statefulsets design D4), else `mounted_claims`' one group.
+    fn claim_groups(object: &SupportedResources) -> Vec<(String, BTreeSet<String>)> {
+        match object {
+            SupportedResources::StatefulSet(sts) => {
+                let ns = metadata_name(sts).namespace;
+                Self::statefulset_claim_groups(sts)
+                    .into_iter()
+                    .map(|g| (ns.clone(), g))
+                    .collect()
+            }
+            _ => Self::mounted_claims(object).into_iter().collect(),
+        }
     }
 
     /// For each claim the applied `objects` mount, the other claims mounted with it by
@@ -1821,7 +1867,7 @@ impl DefaultScheduler {
         objects: &[SupportedResources],
     ) -> BTreeMap<(String, String), BTreeSet<String>> {
         let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-        for (ns, claims) in objects.iter().filter_map(Self::mounted_claims) {
+        for (ns, claims) in objects.iter().flat_map(Self::claim_groups) {
             for c in &claims {
                 out.entry((ns.clone(), c.clone()))
                     .or_default()
@@ -1905,6 +1951,17 @@ impl DefaultScheduler {
         pod: &mut Pod,
         ordinal: Option<u32>,
     ) -> Result<(), Box<dyn Error>> {
+        Self::bind_claims_with(state, pod, &|_| ordinal)
+    }
+
+    /// `bind_claims` with the ordinal of each claim's volume given by `ordinal_of`: a
+    /// StatefulSet pod's own PVCs (from its claim templates) have none, the claims its
+    /// template mounts directly have the pod's (statefulsets design D4).
+    fn bind_claims_with(
+        state: &ClusterState,
+        pod: &mut Pod,
+        ordinal_of: &dyn Fn(&str) -> Option<u32>,
+    ) -> Result<(), Box<dyn Error>> {
         let ns = pod
             .metadata
             .namespace
@@ -1926,7 +1983,7 @@ impl DefaultScheduler {
             let base = pvc_uid_base(&record)
                 .ok_or_else(|| anyhow!("PersistentVolumeClaim {}/{} has no UID base", ns, claim))?;
             bases.entry(base).or_default().push(claim.clone());
-            c.claim_name = volume_name(&ns, &claim, ordinal);
+            c.claim_name = volume_name(&ns, &claim, ordinal_of(&claim));
         }
         if bases.is_empty() {
             return Ok(());
@@ -2640,7 +2697,7 @@ impl DefaultScheduler {
                 .unwrap_or(&none)
         };
         // existing PVCs a pod mounts must already share a UID base: new ones can't fix that
-        if let Some((ns, claims)) = Self::mounted_claims(&object) {
+        for (ns, claims) in Self::claim_groups(&object) {
             let bases = Self::claim_uid_bases(state, &ns, claims.iter()).map_err(|e| anyhow!(e))?;
             if bases.len() > 1 {
                 return Err(anyhow!(
@@ -2650,6 +2707,13 @@ impl DefaultScheduler {
                     Self::describe_bases(&bases)
                 )
                 .into());
+            }
+        }
+        if let SupportedResources::StatefulSet(sts) = &object {
+            for p in Self::template_pvcs(state, sts)? {
+                let name = metadata_name(&p);
+                let plan = Self::plan_pvc(state, &p, siblings_of(&name.namespace, &name.name))?;
+                result.extend(self.apply(plan, conns, state, quiet).await?);
             }
         }
         for pvc in Self::implicit_pvcs(state, &object)? {
@@ -2708,6 +2772,27 @@ pub(crate) struct PlannedOp {
     /// the create succeeds (`record_home_node`).
     pub home_records: Vec<SupportedResources>,
     pub expect: Option<crate::skatelet::protocol::Expected>,
+    /// What must happen before the operation starts (statefulsets design D5).
+    pub gate: Option<PlannedGate>,
+}
+
+/// A `Gate` resolved against the plan (statefulsets design D5): the operation waits for
+/// the operations `after` (the gate pod's earlier ones) to finish without an error, then,
+/// when `ready`, for the pod to be ready on `node`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlannedGate {
+    pub pod: NamespacedName,
+    pub ready: bool,
+    pub after: Vec<usize>,
+    pub node: Option<String>,
+}
+
+/// What a running step of `execute_plan` finished with.
+enum Finished {
+    /// An operation ran: its `seq`, step, whether it took the admin path, and outcomes.
+    Op(usize, ObjectStep, bool, Vec<ScheduledOperation>),
+    /// A readiness gate finished waiting for an operation's gate pod.
+    Gate(Box<PlannedOp>, ObjectStep, Result<(), String>),
 }
 
 /// What a planned operation does to its object, for ordering operations on one object
@@ -2788,6 +2873,10 @@ impl DefaultScheduler {
                         let key = (op.resource.to_string(), name.namespace, name.name);
                         let expect =
                             Self::expected_copy(&before, &op, &fetched, &key, &mut touched);
+                        let gate = op
+                            .gate
+                            .take()
+                            .map(|g| Self::resolve_gate(&before, &planned, g));
                         planned.push(PlannedOp {
                             stage: op.resource.apply_rank(),
                             key,
@@ -2795,6 +2884,7 @@ impl DefaultScheduler {
                             group: group.clone(),
                             home_records: std::mem::take(&mut op.home_records),
                             expect,
+                            gate,
                             op,
                         });
                     }
@@ -2814,6 +2904,35 @@ impl DefaultScheduler {
             }
         }
         (planned, failed)
+    }
+
+    /// `gate` against the operations planned so far (statefulsets design D5): it waits
+    /// for every earlier operation on its pod, and the pod is where the last of them
+    /// creates it, or else where it runs now.
+    fn resolve_gate(before: &ClusterState, planned: &[PlannedOp], gate: Gate) -> PlannedGate {
+        let key = (
+            "Pod".to_string(),
+            gate.pod.namespace.clone(),
+            gate.pod.name.clone(),
+        );
+        let earlier: Vec<&PlannedOp> = planned.iter().filter(|p| p.key == key).collect();
+        let node = earlier
+            .iter()
+            .rev()
+            .find(|p| p.op.operation != OpType::Delete)
+            .and_then(|p| p.op.node.as_ref().map(|n| n.node_name.clone()))
+            .or_else(|| {
+                before
+                    .locate_pods(&gate.pod.name, &gate.pod.namespace)
+                    .first()
+                    .map(|(_, n)| n.node_name.clone())
+            });
+        PlannedGate {
+            after: earlier.iter().map(|p| p.seq).collect(),
+            pod: gate.pod,
+            ready: gate.ready,
+            node,
+        }
     }
 
     fn expected_copy(
@@ -2891,10 +3010,13 @@ impl DefaultScheduler {
                 }
                 continue;
             }
-            let mut running = FuturesUnordered::new();
+            let mut running: FuturesUnordered<
+                std::pin::Pin<Box<dyn std::future::Future<Output = Finished> + '_>>,
+            > = FuturesUnordered::new();
             let mut on_node: HashMap<String, usize> = HashMap::new();
             let mut busy: Vec<ObjectStep> = vec![];
             let mut admin_running = false;
+            let (ready_timeout, ready_poll) = self.ready_wait;
             loop {
                 // start every pending op that may start, in plan order
                 let mut waiting: Vec<ObjectStep> = vec![];
@@ -2907,8 +3029,50 @@ impl DefaultScheduler {
                         continue;
                     }
                     let step = ObjectStep::of(p);
+                    let conflicts = waiting.iter().chain(&busy).any(|s| s.conflicts(&step));
+                    // a gate first waits for its pod's earlier operations (statefulsets D5)
+                    if let Some(gate) = p.gate.clone() {
+                        if conflicts || !gate.after.iter().all(|s| outcomes.contains_key(s)) {
+                            waiting.push(step);
+                            i += 1;
+                            continue;
+                        }
+                        let failed = gate
+                            .after
+                            .iter()
+                            .flat_map(|s| &outcomes[s])
+                            .any(|o| o.error.is_some());
+                        if failed {
+                            let p = pending.remove(i);
+                            let err = format!("waits for pod {}, which failed", gate.pod.name);
+                            outcomes.insert(p.seq, Self::report_unrun(p.op.error(err)));
+                            continue;
+                        }
+                        if gate.ready {
+                            // holds its object, but no node slot, while it waits
+                            let p = pending.remove(i);
+                            busy.push(step.clone());
+                            running.push(Box::pin(async move {
+                                let ready = match &gate.node {
+                                    Some(node) => {
+                                        statefulset::wait_ready(
+                                            conns,
+                                            node,
+                                            &gate.pod,
+                                            ready_timeout,
+                                            ready_poll,
+                                        )
+                                        .await
+                                    }
+                                    None => Err(format!("pod {} not found", gate.pod.name)),
+                                };
+                                Finished::Gate(Box::new(p), step, ready)
+                            }));
+                            continue;
+                        }
+                    }
                     let needs_admin = needs_admin_path(&p.op.resource);
-                    let startable = !waiting.iter().chain(&busy).any(|s| s.conflicts(&step))
+                    let startable = !conflicts
                         && on_node.get(&step.node).copied().unwrap_or(0) < NODE_CONCURRENCY
                         && !(needs_admin && admin_running);
                     if !startable {
@@ -2920,23 +3084,46 @@ impl DefaultScheduler {
                     *on_node.entry(step.node.clone()).or_default() += 1;
                     busy.push(step.clone());
                     admin_running |= needs_admin;
-                    running.push(async move {
+                    running.push(Box::pin(async move {
                         let seq = p.seq;
                         let ops = Self::run_planned(conns, admin, state, p).await;
-                        (seq, step, needs_admin, ops)
-                    });
+                        Finished::Op(seq, step, needs_admin, ops)
+                    }));
                 }
-                let Some((seq, step, was_admin, ops)) = running.next().await else {
-                    // nothing running, so the first pending op, if any, could start
-                    debug_assert!(pending.is_empty());
+                let Some(finished) = running.next().await else {
+                    // nothing running, so nothing pending can start any more
+                    for p in pending.drain(..) {
+                        let err = "internal scheduler error: waits for an operation that never ran";
+                        outcomes.insert(p.seq, Self::report_unrun(p.op.error(err.to_string())));
+                    }
                     break;
                 };
-                *on_node.entry(step.node.clone()).or_default() -= 1;
-                if let Some(i) = busy.iter().position(|s| *s == step) {
-                    busy.remove(i);
+                match finished {
+                    Finished::Op(seq, step, was_admin, ops) => {
+                        *on_node.entry(step.node.clone()).or_default() -= 1;
+                        if let Some(i) = busy.iter().position(|s| *s == step) {
+                            busy.remove(i);
+                        }
+                        admin_running &= !was_admin;
+                        outcomes.insert(seq, ops);
+                    }
+                    Finished::Gate(p, step, ready) => {
+                        if let Some(i) = busy.iter().position(|s| *s == step) {
+                            busy.remove(i);
+                        }
+                        let mut p = *p;
+                        match ready {
+                            Ok(()) => {
+                                p.gate = None;
+                                let at = pending.partition_point(|q| q.seq < p.seq);
+                                pending.insert(at, p);
+                            }
+                            Err(err) => {
+                                outcomes.insert(p.seq, Self::report_unrun(p.op.error(err)));
+                            }
+                        }
+                    }
                 }
-                admin_running &= !was_admin;
-                outcomes.insert(seq, ops);
             }
         }
         outcomes.into_values().flatten().collect()
@@ -4768,6 +4955,7 @@ volumes:
             group: None,
             home_records: vec![],
             expect: None,
+            gate: None,
         };
         let plan = vec![
             planned(0, OpType::Delete, "node-1"),
@@ -7933,5 +8121,535 @@ volumes:
             );
             assert_eq!(pvc_home_node(&records(&run.state, "slop")[0]), Some("slop"));
         }
+    }
+
+    // ---- StatefulSets (openspec change `statefulsets`) ----
+
+    fn sts_yaml(replicas: u32, image: &str, extra: &str) -> String {
+        test_helpers::objects::statefulset_yaml("db", "web", replicas, extra)
+            .replace("busybox", image)
+    }
+
+    /// The pod operations of a StatefulSet plan in plan order, as (operation, pod, gate),
+    /// the gate written `<pod>` (ready) or `<pod>!` (gone).
+    fn sts_ops(state: &mut ClusterState, yaml: &str) -> Vec<(OpType, String, String)> {
+        let object = fixed_up(yaml).remove(0);
+        let plan = DefaultScheduler::plan(state, &object, false).unwrap();
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.actions.keys());
+        plan.actions
+            .into_values()
+            .flatten()
+            .filter(|op| matches!(op.resource, SupportedResources::Pod(_)))
+            .map(|op| {
+                let gate = match &op.gate {
+                    Some(g) if g.ready => g.pod.name.clone(),
+                    Some(g) => format!("{}!", g.pod.name),
+                    None => String::new(),
+                };
+                (op.operation.clone(), op.resource.name().name, gate)
+            })
+            .collect()
+    }
+
+    /// A cluster running `replicas` pods of StatefulSet `web/db` with `image`.
+    async fn running_sts(nodes: &[&str], replicas: u32, image: &str, extra: &str) -> ClusterState {
+        let mut state = pvc_state(nodes);
+        let result = dry_apply(&mut state, &sts_yaml(replicas, image, extra)).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        mark_running(&mut state);
+        state
+    }
+
+    fn op(o: OpType, pod: &str, gate: &str) -> (OpType, String, String) {
+        (o, pod.to_string(), gate.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_new_statefulset_creates_its_pods_in_order() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let ops = sts_ops(&mut state, &sts_yaml(3, "busybox", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Create, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-1", "sts-db-0"),
+                op(OpType::Create, "sts-db-2", "sts-db-1"),
+            ]
+        );
+        let result = dry_apply(&mut state, &sts_yaml(3, "busybox", "")).await;
+        let pods = created_pods(&result);
+        assert_eq!(pods.len(), 3);
+        let p = pods
+            .iter()
+            .map(|(p, _)| p)
+            .find(|p| metadata_name(*p).name == "sts-db-1")
+            .unwrap();
+        let spec = p.spec.as_ref().unwrap();
+        assert_eq!(spec.hostname.as_deref(), Some("db-1"));
+        assert_eq!(spec.subdomain.as_deref(), Some("db"));
+        let labels = p.metadata.labels.as_ref().unwrap();
+        assert_eq!(labels["skate.io/statefulset"], "db");
+        assert_eq!(labels["skate.io/replica"], "1");
+        assert_eq!(p.metadata.name.as_deref(), Some("sts-db-1.web"));
+    }
+
+    #[tokio::test]
+    async fn a_parallel_statefulset_has_no_gates() {
+        let mut state = pvc_state(&["node-1"]);
+        let ops = sts_ops(
+            &mut state,
+            &sts_yaml(2, "busybox", "  podManagementPolicy: Parallel\n"),
+        );
+        assert!(ops.iter().all(|(_, _, g)| g.is_empty()), "{ops:?}");
+    }
+
+    #[tokio::test]
+    async fn a_host_network_statefulset_pod_keeps_the_node_hostname() {
+        let mut state = pvc_state(&["node-1"]);
+        let yaml = sts_yaml(1, "busybox", "").replace(
+            "      containers:",
+            "      hostNetwork: true\n      containers:",
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        let (pod, _) = &created_pods(&result)[0];
+        assert_eq!(pod.spec.as_ref().unwrap().hostname, None);
+    }
+
+    #[tokio::test]
+    async fn scale_down_removes_the_highest_ordinals_one_at_a_time() {
+        let mut state = running_sts(&["node-1"], 3, "busybox", "").await;
+        let ops = sts_ops(&mut state, &sts_yaml(1, "busybox", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-2", ""),
+                op(OpType::Delete, "sts-db-1", "sts-db-2!"),
+                op(OpType::Unchanged, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_up_waits_for_each_pod_below_even_an_unchanged_one() {
+        let mut state = running_sts(&["node-1"], 1, "busybox", "").await;
+        let ops = sts_ops(&mut state, &sts_yaml(3, "busybox", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Create, "sts-db-1", "sts-db-0"),
+                op(OpType::Create, "sts-db-2", "sts-db-1"),
+                op(OpType::Unchanged, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_up_with_an_image_change_creates_first_then_replaces_downwards() {
+        let mut state = running_sts(&["node-1"], 1, "busybox", "").await;
+        let ops = sts_ops(&mut state, &sts_yaml(3, "alpine", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Create, "sts-db-1", "sts-db-0"),
+                op(OpType::Create, "sts-db-2", "sts-db-1"),
+                op(OpType::Delete, "sts-db-0", "sts-db-2"),
+                op(OpType::Create, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_change_replaces_pods_from_the_highest_ordinal_down() {
+        let mut state = running_sts(&["node-1"], 3, "busybox", "").await;
+        let ops = sts_ops(&mut state, &sts_yaml(3, "alpine", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-2", ""),
+                op(OpType::Create, "sts-db-2", ""),
+                op(OpType::Delete, "sts-db-1", "sts-db-2"),
+                op(OpType::Create, "sts-db-1", ""),
+                op(OpType::Delete, "sts-db-0", "sts-db-1"),
+                op(OpType::Create, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partition_keeps_the_ordinals_below_it() {
+        let extra = "  updateStrategy: {type: RollingUpdate, rollingUpdate: {partition: 2}}\n";
+        let mut state = running_sts(&["node-1"], 3, "busybox", extra).await;
+        let ops = sts_ops(&mut state, &sts_yaml(3, "alpine", extra));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-2", ""),
+                op(OpType::Create, "sts-db-2", ""),
+                op(OpType::Unchanged, "sts-db-0", ""),
+                op(OpType::Unchanged, "sts-db-1", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn on_delete_replaces_only_lost_pods() {
+        let extra = "  updateStrategy: {type: OnDelete}\n";
+        let mut state = running_sts(&["node-1"], 2, "busybox", extra).await;
+        // the user removed pod 1
+        for n in state.nodes.iter_mut() {
+            if let Some(pods) = n
+                .host_info
+                .as_mut()
+                .and_then(|h| h.system_info.as_mut())
+                .and_then(|s| s.pods.as_mut())
+            {
+                pods.retain(|p| p.name != "sts-db-1.web");
+            }
+        }
+        let ops = sts_ops(&mut state, &sts_yaml(2, "alpine", extra));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Create, "sts-db-1", "sts-db-0"),
+                op(OpType::Unchanged, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restarted_pod_is_replaced() {
+        let mut state = running_sts(&["node-1"], 2, "busybox", "").await;
+        // what `rollout restart` does to the pods
+        for n in state.nodes.iter_mut() {
+            for p in n
+                .host_info
+                .as_mut()
+                .and_then(|h| h.system_info.as_mut())
+                .and_then(|s| s.pods.as_mut())
+                .into_iter()
+                .flatten()
+            {
+                p.labels
+                    .insert(SkateLabels::Hash.to_string(), String::new());
+            }
+        }
+        let ops = sts_ops(&mut state, &sts_yaml(2, "busybox", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-1", ""),
+                op(OpType::Create, "sts-db-1", ""),
+                op(OpType::Delete, "sts-db-0", "sts-db-1"),
+                op(OpType::Create, "sts-db-0", ""),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pod_on_a_cordoned_node_is_replaced_elsewhere() {
+        let mut state = running_sts(&["node-1", "node-2"], 1, "busybox", "").await;
+        let node = state
+            .locate_pods("sts-db-0", "web")
+            .first()
+            .unwrap()
+            .1
+            .node_name
+            .clone();
+        cordon(&mut state, &node);
+        let result = dry_apply(&mut state, &sts_yaml(1, "busybox", "")).await;
+        let changes = pod_changes(&result);
+        assert_eq!(changes.len(), 2, "{changes:?}");
+        assert_eq!(changes[0].0, OpType::Create);
+        assert_ne!(changes[0].2, node);
+        assert_eq!(changes[1], (OpType::Delete, "sts-db-0".to_string(), node));
+    }
+
+    const STS_CLAIMS: &str = "  volumeClaimTemplates:\n  - metadata: {name: data}\n    spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}\n";
+
+    #[tokio::test]
+    async fn claim_templates_make_one_pvc_per_ordinal_with_its_own_home() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let yaml = sts_yaml(2, "busybox", STS_CLAIMS);
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        for (pod, node) in created_pods(&result) {
+            let n = &pod.metadata.labels.as_ref().unwrap()["skate.io/replica"];
+            assert_eq!(
+                claim_names_of(&pod),
+                [format!("skate-web_data-db-{n}")],
+                "{pod:?}"
+            );
+            for each in ["node-1", "node-2"] {
+                let record = records(&state, each)
+                    .into_iter()
+                    .find(|r| r.metadata.name.as_deref() == Some(&format!("data-db-{n}")))
+                    .unwrap_or_else(|| panic!("no data-db-{n} on {each}"));
+                assert_eq!(pvc_home_node(&record), Some(node.as_str()));
+                assert_eq!(
+                    record.metadata.labels.as_ref().unwrap()["skate.io/statefulset"],
+                    "db"
+                );
+            }
+        }
+
+        // applied again: the same records, no UID-base failure, nothing changes
+        mark_running(&mut state);
+        let again = dry_apply(&mut state, &yaml).await;
+        assert!(again.failures().is_empty(), "{:?}", again.failures());
+        assert!(pod_changes(&again).is_empty(), "{:?}", pod_changes(&again));
+        assert_eq!(records(&state, "node-1").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_pod_s_claim_template_pvcs_share_a_uid_base() {
+        let mut state = pvc_state(&["node-1"]);
+        let claims = format!(
+            "{STS_CLAIMS}  - metadata: {{name: logs}}\n    spec: {{accessModes: [ReadWriteOnce]}}\n"
+        );
+        let result = dry_apply(&mut state, &sts_yaml(2, "busybox", &claims)).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        for n in 0..2 {
+            assert_eq!(
+                uid_base_of(&state, &format!("data-db-{n}")),
+                uid_base_of(&state, &format!("logs-db-{n}"))
+            );
+        }
+        let again = dry_apply(&mut state, &sts_yaml(2, "busybox", &claims)).await;
+        assert!(again.failures().is_empty(), "{:?}", again.failures());
+    }
+
+    #[tokio::test]
+    async fn a_claim_the_template_mounts_directly_gets_a_volume_per_ordinal() {
+        let mut state = pvc_state(&["node-1"]);
+        let yaml = sts_yaml(2, "busybox", "").replace(
+            "      containers:",
+            "      volumes:\n      - {name: shared, persistentVolumeClaim: {claimName: shared}}\n      containers:",
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let mut volumes: Vec<_> = created_pods(&result)
+            .iter()
+            .flat_map(|(p, _)| claim_names_of(p))
+            .collect();
+        volumes.sort();
+        assert_eq!(volumes, ["skate-web_shared_0", "skate-web_shared_1"]);
+    }
+
+    // ---- StatefulSet readiness gates (statefulsets design D5, D6) ----
+
+    /// A pod `name` (podman name) as a node reports it: running, with one container whose
+    /// health check reports `health`.
+    fn reported_pod(
+        name: &str,
+        health: Option<&str>,
+    ) -> crate::skatelet::system::podman::PodmanPodInfo {
+        use crate::skatelet::system::podman::{
+            ContainerRuntimeSpec, PodmanContainerInfo, PodmanPodInfo,
+        };
+        PodmanPodInfo {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            status: PodmanPodStatus::Running,
+            created: chrono::Local::now(),
+            labels: Default::default(),
+            containers: Some(vec![PodmanContainerInfo {
+                id: format!("c-{name}"),
+                names: format!("{name}-app"),
+                status: "running".to_string(),
+                restart_count: None,
+                runtime: Some(ContainerRuntimeSpec {
+                    health: health.map(str::to_string),
+                    ..Default::default()
+                }),
+            }]),
+        }
+    }
+
+    /// One node, `node-1`, whose info reports `pods`.
+    fn gate_node(
+        pods: Vec<crate::skatelet::system::podman::PodmanPodInfo>,
+    ) -> (NodeClients, test_helpers::ssh_mocks::MockNodeClient) {
+        let mut host = test_helpers::objects::node_state("node-1")
+            .host_info
+            .unwrap();
+        host.system_info.as_mut().unwrap().pods = Some(pods);
+        let client = test_helpers::ssh_mocks::MockNodeClient::new("node-1").with_host_info(host);
+        let conns = NodeClients {
+            clients: vec![Box::new(client.clone()) as Box<dyn NodeClient>],
+        };
+        (conns, client)
+    }
+
+    fn gated_scheduler() -> DefaultScheduler {
+        dry_run_scheduler().with_ready_wait(
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(10),
+        )
+    }
+
+    /// (pod, error) of each pod operation of `result` that isn't unchanged.
+    fn pod_outcomes(result: &ScheduleResult) -> Vec<(String, Option<String>)> {
+        result
+            .placements
+            .iter()
+            .filter(|o| matches!(o.resource, SupportedResources::Pod(_)))
+            .filter(|o| o.operation != OpType::Unchanged)
+            .map(|o| (o.resource.name().name, o.error.clone()))
+            .collect()
+    }
+
+    /// The pods `client` was asked to create, in order.
+    fn applied_pods(client: &test_helpers::ssh_mocks::MockNodeClient) -> Vec<String> {
+        client
+            .calls()
+            .into_iter()
+            .filter(|(call, m)| call == "apply_resource" && m.contains("kind: Pod"))
+            .filter_map(|(_, m)| {
+                m.lines()
+                    .find_map(|l| l.trim().strip_prefix("skate.io/name: ").map(str::to_string))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_gated_pod_starts_once_the_pod_below_is_ready() {
+        let (conns, client) = gate_node(vec![reported_pod("sts-db-0.web", Some("healthy"))]);
+        let mut state = pvc_state(&["node-1"]);
+        let result = gated_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&sts_yaml(2, "busybox", "")),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pod_outcomes(&result),
+            [
+                ("sts-db-0".to_string(), None),
+                ("sts-db-1".to_string(), None)
+            ]
+        );
+        assert_eq!(applied_pods(&client), ["sts-db-0", "sts-db-1"]);
+        // the readiness check asked for that pod only
+        let info: Vec<_> = client
+            .calls()
+            .into_iter()
+            .filter(|(c, _)| c == "get_node_system_info")
+            .collect();
+        assert!(!info.is_empty());
+        assert!(info[0].1.contains("sts-db-0.web"), "{info:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pod_that_is_never_ready_stops_the_chain_but_not_other_objects() {
+        let (conns, client) = gate_node(vec![reported_pod("sts-db-0.web", Some("starting"))]);
+        let mut state = pvc_state(&["node-1"]);
+        let mut objects = fixed_up(&sts_yaml(3, "busybox", ""));
+        objects.extend(single_pod_deployments(1, None));
+        let result = gated_scheduler()
+            .schedule(&conns, &mut state, objects, false)
+            .await
+            .unwrap();
+        let outcomes = pod_outcomes(&result);
+        assert!(
+            outcomes.contains(&("sts-db-0".to_string(), None)),
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&(
+                "sts-db-1".to_string(),
+                Some("pod sts-db-0 not ready after 60ms".to_string())
+            )),
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&(
+                "sts-db-2".to_string(),
+                Some("waits for pod sts-db-1, which failed".to_string())
+            )),
+            "{outcomes:?}"
+        );
+        let applied = applied_pods(&client);
+        assert!(applied.contains(&"dpl-app-01-0".to_string()), "{applied:?}");
+        assert!(!applied.contains(&"sts-db-1".to_string()), "{applied:?}");
+        assert!(result.check().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_pod_that_is_not_ready_blocks_the_next_ordinal() {
+        let mut state = running_sts(&["node-1"], 1, "busybox", "").await;
+        let (conns, client) = gate_node(vec![reported_pod("sts-db-0.web", Some("unhealthy"))]);
+        let result = gated_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&sts_yaml(2, "busybox", "")),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pod_outcomes(&result),
+            [(
+                "sts-db-1".to_string(),
+                Some("pod sts-db-0 not ready after 60ms".to_string())
+            )]
+        );
+        assert!(applied_pods(&client).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_pod_create_stops_the_chain() {
+        let mut host = test_helpers::objects::node_state("node-1")
+            .host_info
+            .unwrap();
+        host.system_info.as_mut().unwrap().pods = Some(vec![]);
+        let client = test_helpers::ssh_mocks::MockNodeClient::new("node-1")
+            .with_host_info(host)
+            .rejecting_apply("sts-db-0");
+        let conns = NodeClients {
+            clients: vec![Box::new(client.clone()) as Box<dyn NodeClient>],
+        };
+        let mut state = pvc_state(&["node-1"]);
+        let result = gated_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&sts_yaml(2, "busybox", "")),
+                false,
+            )
+            .await
+            .unwrap();
+        let outcomes = pod_outcomes(&result);
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(outcomes[0].1.is_some(), "{outcomes:?}");
+        assert_eq!(
+            outcomes[1],
+            (
+                "sts-db-1".to_string(),
+                Some("waits for pod sts-db-0, which failed".to_string())
+            )
+        );
+        assert!(!applied_pods(&client).contains(&"sts-db-1".to_string()));
+    }
+
+    #[test]
+    fn readiness_follows_each_container_state() {
+        use crate::scheduler::statefulset::pod_ready;
+        assert!(pod_ready(&reported_pod("p.web", None)));
+        assert!(pod_ready(&reported_pod("p.web", Some("healthy"))));
+        assert!(!pod_ready(&reported_pod("p.web", Some("starting"))));
+        assert!(!pod_ready(&reported_pod("p.web", Some("unhealthy"))));
+        let mut exited = reported_pod("p.web", None);
+        exited.containers.as_mut().unwrap()[0].status = "exited".into();
+        assert!(!pod_ready(&exited));
+        let mut stopped = reported_pod("p.web", None);
+        stopped.status = PodmanPodStatus::Exited;
+        assert!(!pod_ready(&stopped));
+        let mut empty = reported_pod("p.web", None);
+        empty.containers = Some(vec![]);
+        assert!(!pod_ready(&empty));
     }
 }

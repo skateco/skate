@@ -217,6 +217,7 @@ fn resource_metadata(r: &SupportedResources) -> &ObjectMeta {
         SupportedResources::Pod(r) => &r.metadata,
         SupportedResources::Deployment(r) => &r.metadata,
         SupportedResources::DaemonSet(r) => &r.metadata,
+        SupportedResources::StatefulSet(r) => &r.metadata,
         SupportedResources::Ingress(r) => &r.metadata,
         SupportedResources::CronJob(r) => &r.metadata,
         SupportedResources::Secret(r) => &r.metadata,
@@ -234,6 +235,7 @@ fn template_metadata(r: &SupportedResources) -> Option<&ObjectMeta> {
     match r {
         SupportedResources::Deployment(d) => d.spec.as_ref()?.template.metadata.as_ref(),
         SupportedResources::DaemonSet(d) => d.spec.as_ref()?.template.metadata.as_ref(),
+        SupportedResources::StatefulSet(d) => d.spec.as_ref()?.template.metadata.as_ref(),
         SupportedResources::CronJob(c) => c
             .spec
             .as_ref()?

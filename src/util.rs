@@ -48,6 +48,7 @@ pub enum SkateLabels {
     Arch,
     Daemonset,
     Deployment,
+    Statefulset,
     Nodename,
     Hostname,
     Cronjob,
@@ -726,6 +727,7 @@ mod tests {
     fn test_skate_labels_serialize() {
         assert_eq!("skate.io/name", SkateLabels::Name.to_string());
         assert_eq!("skate.io/daemonset", SkateLabels::Daemonset.to_string());
+        assert_eq!("skate.io/statefulset", SkateLabels::Statefulset.to_string());
         assert_eq!(
             "skate.io/template-hash",
             SkateLabels::TemplateHash.to_string()

@@ -86,6 +86,7 @@ pub struct PodmanPodInfo {
 pub enum PodParent {
     DaemonSet,
     Deployment,
+    StatefulSet,
 }
 
 impl PodmanPodInfo {
@@ -106,6 +107,12 @@ impl PodmanPodInfo {
             .get(&SkateLabels::Deployment.to_string())
             .cloned()
             .unwrap_or("".to_string())
+    }
+    pub fn statefulset(&self) -> String {
+        self.labels
+            .get(&SkateLabels::Statefulset.to_string())
+            .cloned()
+            .unwrap_or_default()
     }
     pub fn daemonset(&self) -> String {
         self.labels
@@ -138,6 +145,11 @@ impl PodmanPodInfo {
                 }
                 PodParent::Deployment => {
                     if self.deployment() != parent_name {
+                        return false;
+                    }
+                }
+                PodParent::StatefulSet => {
+                    if self.statefulset() != parent_name {
                         return false;
                     }
                 }
@@ -380,6 +392,10 @@ pub struct ContainerRuntimeSpec {
     pub args: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
+    /// The container's health check status from `podman container inspect`
+    /// (`healthy`, `starting`, `unhealthy`), `None` without a health check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
 }
 
 /// `Entrypoint` is an array in newer podman and a space-joined string in older ones.
@@ -409,6 +425,23 @@ pub(crate) struct PodmanContainerInspect {
     pub is_infra: bool,
     #[serde(default)]
     pub config: PodmanContainerInspectConfig,
+    #[serde(default)]
+    pub state: PodmanContainerInspectState,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct PodmanContainerInspectState {
+    /// `Healthcheck` in podman before 4.3.
+    #[serde(default, alias = "Healthcheck")]
+    health: Option<PodmanContainerInspectHealth>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct PodmanContainerInspectHealth {
+    #[serde(default)]
+    status: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -437,6 +470,7 @@ impl From<PodmanContainerInspect> for ContainerRuntimeSpec {
                 .and_then(non_empty),
             args: c.config.cmd.and_then(non_empty),
             working_dir: c.config.working_dir.filter(|w| !w.is_empty() && w != "/"),
+            health: c.state.health.map(|h| h.status).filter(|s| !s.is_empty()),
         }
     }
 }
@@ -497,6 +531,25 @@ mod tests {
         assert_eq!(c.args, Some(vec!["sleep 3600".to_string()]));
         assert_eq!(c.working_dir.as_deref(), Some("/srv"));
         assert!(c.env.is_none());
+    }
+
+    #[test]
+    fn container_health_is_read_from_inspect() {
+        let inspect = r#"[
+          {"Id":"a","Config":{},"State":{"Health":{"Status":"healthy"}}},
+          {"Id":"b","Config":{},"State":{"Healthcheck":{"Status":"unhealthy"}}},
+          {"Id":"c","Config":{},"State":{"Health":{"Status":""}}},
+          {"Id":"d","Config":{},"State":{"Status":"running"}}
+        ]"#;
+        let inspected: Vec<PodmanContainerInspect> = serde_json::from_str(inspect).unwrap();
+        let health: Vec<Option<String>> = inspected
+            .into_iter()
+            .map(|c| ContainerRuntimeSpec::from(c).health)
+            .collect();
+        assert_eq!(
+            health,
+            [Some("healthy".into()), Some("unhealthy".into()), None, None]
+        );
     }
 
     #[test]

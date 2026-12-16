@@ -113,6 +113,39 @@ async fn deleting_a_namespace_deletes_its_pvcs() {
 }
 
 #[tokio::test]
+async fn deleting_a_namespace_removes_statefulset_pods_before_volumes() {
+    let mut deps = deps_with_pvc(&[]).await;
+    deps.policy =
+        Some(crate::admission::Policy::parse("version: 1\ndefaults: {}\n", "test").unwrap());
+    let sts = resource(&crate::test_helpers::objects::statefulset_yaml(
+        "db", "web", 2, "",
+    ));
+    apply_supported_resource(deps.clone(), &sts).await.unwrap();
+    deps.exec = RecordingExec::with_responses(&[]);
+    Deleter { deps: deps.clone() }
+        .delete(DeleteArgs::named("namespace", "web", "web").unwrap())
+        .await
+        .unwrap();
+    let calls = deps.exec.calls();
+    let at = |needle: &str| {
+        calls
+            .iter()
+            .position(|c| c.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle}: {calls:?}"))
+    };
+    assert!(
+        at("label=skate.io/statefulset=db") < at("label=skate.io/claim=data"),
+        "{calls:?}"
+    );
+    assert!(
+        get_resource(&deps.db, &ResourceType::StatefulSet, "db", "web")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn deleting_a_deployment_or_pod_keeps_volumes() {
     let deps = deps_with_pvc(&["pod-a\npod-b\n"]).await;
     Deleter { deps: deps.clone() }

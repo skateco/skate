@@ -117,9 +117,10 @@ impl<D: RefreshDeps> Refresh<D> {
 }
 
 /// Workload kinds: placing or removing one involves pods, PVCs and node capacity.
-const WORKLOADS: [ResourceType; 4] = [
+const WORKLOADS: [ResourceType; 5] = [
     ResourceType::Pod,
     ResourceType::Deployment,
+    ResourceType::StatefulSet,
     ResourceType::DaemonSet,
     ResourceType::CronJob,
 ];
@@ -133,6 +134,7 @@ impl InfoScope {
             kinds: Some(dedup(kinds.to_vec())),
             pods: false,
             host: false,
+            pod_names: None,
         }
     }
 
@@ -146,6 +148,7 @@ impl InfoScope {
                 ..InfoScope::of(&WORKLOADS)
             },
             ResourceType::Deployment
+            | ResourceType::StatefulSet
             | ResourceType::DaemonSet
             | ResourceType::CronJob
             | ResourceType::PersistentVolumeClaim => InfoScope {
@@ -238,7 +241,10 @@ mod tests {
         assert!(s.pods);
         // a pod's source is its workload's stored manifest
         let s = InfoScope::listing(Pod);
-        assert_eq!(kinds(&s), vec![Pod, Deployment, DaemonSet, CronJob]);
+        assert_eq!(
+            kinds(&s),
+            vec![Pod, Deployment, StatefulSet, DaemonSet, CronJob]
+        );
         assert!(s.pods && !s.host);
         let s = InfoScope::listing(Node);
         assert_eq!((kinds(&s), s.pods, s.host), (vec![], true, true));

@@ -18,6 +18,9 @@ pub struct InfoScope {
     pub pods: bool,
     /// Report memory, CPU, disk, the internal IP and the podman and OVS versions.
     pub host: bool,
+    /// With `pods`, list only the pods with these podman names (`<name>.<namespace>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_names: Option<Vec<String>>,
 }
 
 impl InfoScope {
@@ -27,6 +30,18 @@ impl InfoScope {
             kinds: None,
             pods: true,
             host: true,
+            pod_names: None,
+        }
+    }
+
+    /// What the readiness check of pod `name` (a podman name) asks its node: that pod,
+    /// and no objects or host figures (statefulsets design D6).
+    pub fn one_pod(name: &str) -> Self {
+        InfoScope {
+            kinds: Some(vec![]),
+            pods: true,
+            host: false,
+            pod_names: Some(vec![name.to_string()]),
         }
     }
 
@@ -384,6 +399,20 @@ pub fn check_hello(hello: &Hello) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_one_pod_scope_carries_its_pod_name() {
+        let json = serde_json::to_string(&InfoScope::one_pod("sts-db-0.web")).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kinds":[],"pods":true,"host":false,"pod_names":["sts-db-0.web"]}"#
+        );
+        let back: InfoScope = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, InfoScope::one_pod("sts-db-0.web"));
+        // a scope without a filter leaves the field out
+        let all = serde_json::to_string(&InfoScope::everything()).unwrap();
+        assert!(!all.contains("pod_names"), "{all}");
+    }
 
     #[test]
     fn every_request_variant_rejects_extra_fields() {

@@ -711,6 +711,23 @@ spec:
 }
 
 #[test]
+fn statefulset_template_admitted_at_apply() {
+    let yaml = crate::test_helpers::objects::statefulset_yaml("db", "web", 2, "").replace(
+        "      containers:",
+        "      hostNetwork: true\n      containers:",
+    );
+    let r = load_manifest(&yaml, None).remove(0);
+    let e = admit_resource(&no_grants(), &r).unwrap_err();
+    assert_eq!(e.missing, vec![Privilege::HostNetwork]);
+    let ok = load_manifest(
+        &crate::test_helpers::objects::statefulset_yaml("db", "web", 2, ""),
+        None,
+    )
+    .remove(0);
+    admit_resource(&no_grants(), &ok).unwrap();
+}
+
+#[test]
 fn deployment_template_admitted_at_apply() {
     let yaml = r#"
 apiVersion: apps/v1

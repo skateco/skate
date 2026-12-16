@@ -487,7 +487,9 @@ mod tests {
         }
 
         fn scope(kinds: &str, pods: bool, host: bool) -> String {
-            format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+            format!(
+                "Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host}, pod_names: None }})"
+            )
         }
 
         #[tokio::test]
@@ -496,7 +498,11 @@ mod tests {
                 (
                     &["get", "pods"],
                     "",
-                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                    scope(
+                        "Some([Pod, Deployment, StatefulSet, DaemonSet, CronJob])",
+                        true,
+                        false,
+                    ),
                 ),
                 (
                     &["get", "secrets"],
@@ -580,7 +586,11 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                    scope(
+                        "Some([Pod, Deployment, StatefulSet, DaemonSet, CronJob])",
+                        true,
+                        false
+                    ),
                     "details".to_string()
                 ]
             );

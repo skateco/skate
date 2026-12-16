@@ -81,6 +81,7 @@ fn resource_metadata(resource: &SupportedResources) -> &ObjectMeta {
         SupportedResources::Pod(r) => &r.metadata,
         SupportedResources::Deployment(r) => &r.metadata,
         SupportedResources::DaemonSet(r) => &r.metadata,
+        SupportedResources::StatefulSet(r) => &r.metadata,
         SupportedResources::Ingress(r) => &r.metadata,
         SupportedResources::CronJob(r) => &r.metadata,
         SupportedResources::Secret(r) => &r.metadata,

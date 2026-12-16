@@ -21,6 +21,7 @@ use crate::controllers::pod::PodController;
 use crate::controllers::pvc::{PvcController, StorageClassController};
 use crate::controllers::secret::SecretController;
 use crate::controllers::service::ServiceController;
+use crate::controllers::statefulset::StatefulSetController;
 use crate::deps::{With, WithDB};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
@@ -359,6 +360,12 @@ impl<D: DeleteDeps> Deleter<D> {
                 let ctrl =
                     DeploymentController::new(self.deps.get_db(), self.execer(), pod_controller);
                 ctrl.delete(d, grace_period).await?;
+            }
+            SupportedResources::StatefulSet(s) => {
+                let pod_controller = PodController::new(self.execer());
+                let ctrl =
+                    StatefulSetController::new(self.deps.get_db(), self.execer(), pod_controller);
+                ctrl.delete(s, grace_period).await?;
             }
             SupportedResources::DaemonSet(d) => {
                 let pod_controller = PodController::new(self.execer());

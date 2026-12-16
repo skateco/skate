@@ -12,6 +12,7 @@ use crate::controllers::pod::PodController;
 use crate::controllers::pvc::{PvcController, StorageClassController};
 use crate::controllers::secret::SecretController;
 use crate::controllers::service::ServiceController;
+use crate::controllers::statefulset::StatefulSetController;
 use crate::deps::{With, WithDB, WithPolicy};
 use crate::errors::SkateError;
 use crate::exec::ShellExec;
@@ -95,6 +96,11 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = DeploymentController::new(deps.get_db(), execer(&deps), pod_controller);
             ctrl.apply(deployment, &policy()?).await?;
+        }
+        SupportedResources::StatefulSet(sts) => {
+            let pod_controller = PodController::new(execer(&deps));
+            let ctrl = StatefulSetController::new(deps.get_db(), execer(&deps), pod_controller);
+            ctrl.apply(sts, &policy()?).await?;
         }
         SupportedResources::DaemonSet(daemonset) => {
             let pod_controller = PodController::new(execer(&deps));
