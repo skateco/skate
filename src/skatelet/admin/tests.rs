@@ -364,6 +364,10 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         fs::read_to_string(r.join("var/lib/skate/peer_host")).unwrap(),
         ""
     );
+    assert_eq!(
+        fs::read_to_string(r.join("var/lib/skate/node_address")).unwrap(),
+        "10.0.0.1"
+    );
 
     let subuid = fs::read_to_string(r.join("etc/subuid")).unwrap();
     assert_eq!(
@@ -538,6 +542,10 @@ async fn setup_persists_dual_nic_peer_host_idempotently() {
     run(root.path(), &node, &spec, false).await.unwrap();
     assert_eq!(
         fs::read_to_string(root.path().join("var/lib/skate/peer_host")).unwrap(),
+        "192.168.104.1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("var/lib/skate/node_address")).unwrap(),
         "192.168.104.1"
     );
 

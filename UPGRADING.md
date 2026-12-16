@@ -1,5 +1,21 @@
 # Upgrading
 
+## Services select host-network pods
+
+A Service can now select a `hostNetwork` pod. Before, such a pod got no DNS record, so the
+Service had no backend for it. Now its backend is its node's address and the `targetPort`.
+
+1. Run `skate upgrade node <name>` on every node. Setup writes `/var/lib/skate/node_address`.
+2. Create the host-network pods again, for example with
+   `skate rollout restart -n <namespace> deployment/<name>`. A pod gets its DNS record only
+   when it starts.
+
+A host-network DaemonSet, such as coredns or node exporter, now also gets a record in
+`pod.cluster.skate`.
+
+If you change a node's `peer_host` later, create its host-network pods again after
+`skate upgrade node`. Their records keep the old address until they start again.
+
 ## One Service IP on every node
 
 Before, each node gave a Service its own IP, so a Service could have a different IP on each

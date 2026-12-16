@@ -14,6 +14,9 @@ use std::path::Path;
 /// Per-call limit for `podman inspect`, which is slow when many pods start at once.
 const PODMAN_INSPECT_TIMEOUT: &str = "5";
 
+/// Next to the dns directory: the address other nodes use to reach this node.
+pub const NODE_ADDRESS_FILE: &str = "node_address";
+
 pub struct DnsService<'a> {
     conf_path: String,
     execer: &'a Box<dyn ShellExec>,
@@ -123,7 +126,7 @@ impl<'a> DnsService<'a> {
                 return Err((false, "not infra container".into()));
             }
 
-            let ip = Self::extract_skate_ip(container_json[0].clone());
+            let ip = Self::pod_ip(&container_json[0], || self.node_address());
 
             let pod = container_json[0]["Pod"].as_str();
             if pod.is_none() {
@@ -238,27 +241,34 @@ impl<'a> DnsService<'a> {
         result
     }
 
+    /// The address a pod's DNS record points at: its skate network address, or for a
+    /// host-network pod the node's address, as in Kubernetes.
+    fn pod_ip(container: &Value, node_address: impl FnOnce() -> Option<String>) -> Option<String> {
+        Self::extract_skate_ip(container.clone()).or_else(|| {
+            if container["HostConfig"]["NetworkMode"].as_str() == Some("host") {
+                node_address()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn node_address(&self) -> Option<String> {
+        let path = Path::new(&self.conf_path).with_file_name(NODE_ADDRESS_FILE);
+        let address = fs::read_to_string(&path).unwrap_or_default();
+        let address = address.trim();
+        if address.is_empty() {
+            warn!("no node address in {}", path.display());
+            return None;
+        }
+        Some(address.to_string())
+    }
+
     fn extract_skate_ip(json: Value) -> Option<String> {
-        json["NetworkSettings"]["Networks"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter_map(|(k, v)| {
-                if k.eq("skate") {
-                    match v["IPAddress"].as_str() {
-                        Some(ip) => match ip {
-                            "" => None,
-                            _ => Some(ip.to_string()),
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<String>>()
-            .first()
-            .cloned()
+        json["NetworkSettings"]["Networks"]["skate"]["IPAddress"]
+            .as_str()
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
     }
 
     pub fn wait_and_enable_healthy(&self, container_id: String) -> Result<(), SkateError> {
@@ -441,7 +451,7 @@ impl<'a> DnsService<'a> {
                     .map_err(|e| anyhow!("failed to parse podman inspect output: {}", e))?;
                 match infra_container_id(&json) {
                     Some(id) => id,
-                    // a pod on the host network has no infra container, and no DNS entry
+                    // a pod without an infra container has no DNS entry
                     None => return Ok(()),
                 }
             } else {
@@ -579,6 +589,69 @@ mod tests {
         let calls = exec.calls();
         assert_eq!(calls.len(), 3);
         assert!(calls.iter().all(|c| c.starts_with("timeout 5 podman ")));
+    }
+
+    fn infra(network_mode: &str, networks: serde_json::Value) -> Value {
+        serde_json::json!({
+            "HostConfig": {"NetworkMode": network_mode},
+            "NetworkSettings": {"Networks": networks},
+        })
+    }
+
+    // podman 4.9 and 5.8 print this for the infra container of a hostNetwork pod
+    fn host_network() -> Value {
+        infra(
+            "host",
+            serde_json::json!({"host": {"IPAddress": "", "NetworkID": "host", "Gateway": ""}}),
+        )
+    }
+
+    #[test]
+    fn a_pod_on_the_skate_network_uses_its_own_address() {
+        let pod = infra(
+            "bridge",
+            serde_json::json!({"skate": {"IPAddress": "20.1.0.5"}}),
+        );
+        let ip = DnsService::pod_ip(&pod, || panic!("node address read"));
+        assert_eq!(ip.as_deref(), Some("20.1.0.5"));
+    }
+
+    #[test]
+    fn a_host_network_pod_uses_the_node_address() {
+        let ip = DnsService::pod_ip(&host_network(), || Some("192.168.1.216".into()));
+        assert_eq!(ip.as_deref(), Some("192.168.1.216"));
+    }
+
+    #[test]
+    fn a_container_without_networks_gets_no_record() {
+        let container = serde_json::json!({"HostConfig": {"NetworkMode": "none"}});
+        assert_eq!(
+            DnsService::pod_ip(&container, || panic!("node address read")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pod_on_another_network_gets_no_record() {
+        let pod = infra(
+            "bridge",
+            serde_json::json!({"podman": {"IPAddress": "10.88.0.2"}}),
+        );
+        assert_eq!(
+            DnsService::pod_ip(&pod, || Some("192.168.1.216".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn node_address_is_read_next_to_the_dns_directory() {
+        let dir = TempDir::new();
+        let dns = dir.path().join("dns");
+        let exec: Box<dyn ShellExec> = Box::new(RecordingExec::with_responses(&[]));
+        let svc = DnsService::new(dns.to_str().unwrap(), &exec);
+        assert_eq!(svc.node_address(), None);
+        fs::write(dir.path().join(NODE_ADDRESS_FILE), "192.168.1.216\n").unwrap();
+        assert_eq!(svc.node_address().as_deref(), Some("192.168.1.216"));
     }
 }
 
