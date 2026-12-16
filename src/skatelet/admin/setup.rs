@@ -11,6 +11,7 @@ use crate::node_spec::{
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::peer::{Peer, delete_peers, list_peers, upsert_peer};
 use crate::skatelet::database::resource::{ResourceType, get_resource, upsert_resource};
+use crate::skatelet::services::dns::NODE_ADDRESS_FILE;
 use crate::storage::pinned_region_entry;
 use anyhow::{Context, anyhow};
 use regex::Regex;
@@ -60,6 +61,13 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     )? {
         h.needs_restart("skate-routes.service", Restart::Required);
     }
+    h.ensure_file(
+        "node address",
+        &format!("{VAR_PATH}/{NODE_ADDRESS_FILE}"),
+        spec.node_address().as_bytes(),
+        0o644,
+        ROOT,
+    )?;
     // the gateway's volume import accepts only moves planned to this node by name
     h.ensure_file(
         "node name",

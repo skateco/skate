@@ -197,6 +197,9 @@ pods on all nodes.
   addresses `10.30.0.0`, `10.30.0.1` and `10.30.255.255`, and an IP that another Service has.
 - An IP is free again when its Service is deleted from every node.
 - `skate get services` shows the IP in the `CLUSTERIP` column.
+- A Service can select a `hostNetwork` pod. The pod's backend address is the address that other
+  nodes use to reach its node (`peer_host`, else `host`), and the port is the `targetPort` on
+  that node. Two such pods on one node cannot use the same port.
 - Each node makes all of `10.30.0.0/16` local, with a route in the `local` table on `lo`. A
   connection to an address in the range that is not a Service virtual IP goes to the node
   itself, for example to the ingress on port 80.
