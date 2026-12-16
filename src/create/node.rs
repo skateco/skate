@@ -893,6 +893,7 @@ pod.cluster.skate:53 {
     bind 169.254.53.53
     forward . /etc/host-resolv.conf
     cache 30
+    loop
 }
 "#;
         assert_eq!(core_file.value.clone().unwrap().as_str(), expect);

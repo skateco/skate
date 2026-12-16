@@ -1,0 +1,10 @@
+[Unit]
+Description=Repair the skate cluster DNS address
+
+[Timer]
+OnCalendar=*-*-* *:*:0/10
+AccuracySec=1s
+Unit=skate-dns.service
+
+[Install]
+WantedBy=timers.target

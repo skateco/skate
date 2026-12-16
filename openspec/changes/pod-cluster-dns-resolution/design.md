@@ -22,7 +22,7 @@
 
 ### D1: A fixed link-local address on a dummy interface
 
-Each node gets `169.254.53.53/32` on a dummy interface `skate-dns`. The oneshot `skate-dns.service` creates it. The unit runs before `podman-restart.service`, so the address exists before coredns starts at boot. A pod sends a packet to this address through its default route, the node's gateway. The node delivers it locally, because the address is a local address.
+Each node gets `169.254.53.53/32` on a dummy interface `skate-dns`. The oneshot `skate-dns.service` creates it. The unit runs before `podman-restart.service`, so the address exists before coredns starts at boot. `skate-dns.timer` runs the unit again every 10 seconds. If the address goes, coredns cannot bind it and exits, also on port 5053, so the timer adds the address again. A pod sends a packet to this address through its default route, the node's gateway. The node delivers it locally, because the address is a local address.
 
 Alternatives:
 - Bind coredns to the pod gateway `20.x.0.1`. The gateway is different on each node, but the Corefile is the same on all nodes. The gateway also exists only while a container is on the skate network, so coredns cannot bind it at boot without `net.ipv4.ip_nonlocal_bind`.

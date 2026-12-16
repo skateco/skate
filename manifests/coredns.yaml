@@ -108,5 +108,6 @@ spec:
                 bind %%cluster_dns%%
                 forward . /etc/host-resolv.conf
                 cache 30
+                loop
             }
 

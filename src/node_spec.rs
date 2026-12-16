@@ -51,6 +51,7 @@ const SKATE_GATEWAY_SOCKET: &str = include_str!("resources/skate-gateway.socket"
 const SKATE_IPVSMON_SERVICE: &str = include_str!("resources/skate-ipvsmon.service");
 const SKATE_IPVSMON_TIMER: &str = include_str!("resources/skate-ipvsmon.timer");
 const SKATE_DNS_SERVICE: &str = include_str!("resources/skate-dns.service");
+const SKATE_DNS_TIMER: &str = include_str!("resources/skate-dns.timer");
 const SKATE_GATEWAY_SERVICE: &str = include_str!("resources/skate-gateway@.service");
 const DEFAULT_POLICY: &str = include_str!("resources/default-policy.yaml");
 
@@ -65,7 +66,7 @@ const SSH_KEY_TYPES: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
-/// The address on every node where coredns answers pods (design.md D1).
+/// The address on every node where coredns answers pods.
 pub const CLUSTER_DNS_IP: &str = "169.254.53.53";
 pub const CLUSTER_DNS_INTERFACE: &str = "skate-dns";
 
@@ -393,6 +394,12 @@ impl NodeSpec {
                             .replace("%%interface%%", CLUSTER_DNS_INTERFACE)
                             .replace("%%address%%", CLUSTER_DNS_IP),
                     ),
+                    enable: true,
+                    start: false,
+                },
+                Unit {
+                    name: "skate-dns.timer".to_string(),
+                    content: Some(SKATE_DNS_TIMER.to_string()),
                     enable: true,
                     start: true,
                 },
@@ -1006,7 +1013,14 @@ mod tests {
             "ip addr replace {CLUSTER_DNS_IP}/32 dev {CLUSTER_DNS_INTERFACE}"
         )));
         assert!(content.contains("Before=podman-restart.service"));
-        assert!(unit.enable && unit.start);
+        assert!(unit.enable && !unit.start);
+        assert!(!content.contains("RemainAfterExit"));
+        let timer = spec
+            .units
+            .iter()
+            .find(|u| u.name == "skate-dns.timer")
+            .unwrap();
+        assert!(timer.enable && timer.start);
         assert!(
             spec.dns
                 .dnsmasq_dropin

@@ -11,7 +11,8 @@ its nameserver. See "Cluster DNS" in the README.
 Do these steps in this order:
 
 1. Install the new `skate`.
-2. Run `skate upgrade node <name>` on every node. Setup adds `skate-dns.service`, sets
+2. Run `skate upgrade node <name>` on every node. Setup adds `skate-dns.service` and
+   `skate-dns.timer`, sets
    `dns_servers` in `/etc/containers/containers.conf`, and lets the `skate` namespace mount
    `/etc/resolv.conf` read-only.
 3. Run `skate create cluster-resources` to apply the new coredns manifest.
@@ -26,6 +27,9 @@ Do steps 2 and 3 together, and do step 3 only after step 2 on every node:
 - After step 2, new containers use `169.254.53.53`, but only the new coredns answers there.
   Until step 3, containers that start on the node cannot resolve any name. This includes
   CronJob pods. Create them again after step 3.
+
+The kernel must have the `dummy` module. Without it, step 2 fails with "load the dummy kernel
+module". On some minimal kernels, install the extra kernel modules package.
 
 If the node runs a standalone dnsmasq, the skate drop-in `/etc/dnsmasq.d/skate.conf` now
 sets `bind-dynamic` and `except-interface=skate-dns`. dnsmasq then listens on each address

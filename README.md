@@ -160,6 +160,8 @@ Pods find Services and other pods by name:
 - `<pod>.<namespace>.pod.cluster.skate`
 
 Each node runs coredns on the address `169.254.53.53`, on the dummy interface `skate-dns`.
+`skate-dns.timer` adds the interface and the address again every 10 seconds if they are
+missing. The kernel must have the `dummy` module.
 Podman gives each new container this address as its nameserver. coredns answers the
 cluster names for all nodes. It sends other names to the resolvers in the node's
 `/etc/resolv.conf`. Short names such as `<service>.<namespace>` do not resolve.

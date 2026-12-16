@@ -135,7 +135,13 @@
     },
     {
       "name": "skate-dns.service",
-      "content": "[Unit]\nDescription=Add the skate cluster DNS address\nBefore=podman-restart.service\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh -c 'ip link show skate-dns >/dev/null 2>&1 || ip link add skate-dns type dummy'\nExecStart=/bin/sh -c 'ip addr replace 169.254.53.53/32 dev skate-dns && ip link set skate-dns up'\n\n[Install]\nWantedBy=multi-user.target\n",
+      "content": "[Unit]\nDescription=Add the skate cluster DNS address\nBefore=podman-restart.service\n\n[Service]\nType=oneshot\nExecStart=/bin/sh -c 'ip link show skate-dns >/dev/null 2>&1 || ip link add skate-dns type dummy || { echo \"cannot add skate-dns: load the dummy kernel module\" >&2; exit 1; }'\nExecStart=/bin/sh -c 'ip addr replace 169.254.53.53/32 dev skate-dns && ip link set skate-dns up'\n\n[Install]\nWantedBy=multi-user.target\n",
+      "enable": true,
+      "start": false
+    },
+    {
+      "name": "skate-dns.timer",
+      "content": "[Unit]\nDescription=Repair the skate cluster DNS address\n\n[Timer]\nOnCalendar=*-*-* *:*:0/10\nAccuracySec=1s\nUnit=skate-dns.service\n\n[Install]\nWantedBy=timers.target\n",
       "enable": true,
       "start": true
     },
