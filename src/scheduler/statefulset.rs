@@ -414,7 +414,9 @@ impl DefaultScheduler {
                     chain = gate(&pod_name(&me.name, n), true);
                 }
                 Outcome::Replaced => replaced.push((n, pod_ops)),
-                Outcome::Unchanged | Outcome::Move | Outcome::Error => rest.extend(pod_ops),
+                // before the pod above it, so that pod's gate sees the failure
+                Outcome::Error => ops.extend(pod_ops),
+                Outcome::Unchanged | Outcome::Move => rest.extend(pod_ops),
             }
         }
         // changed pods are replaced from the highest ordinal down, each after the step

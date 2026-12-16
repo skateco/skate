@@ -8657,6 +8657,40 @@ volumes:
         assert!(!applied_pods(&client).contains(&"sts-db-1".to_string()));
     }
 
+    #[tokio::test]
+    async fn a_pod_that_cannot_be_placed_stops_the_chain() {
+        let (conns, client) = gate_node(vec![]);
+        let mut state = pvc_state(&["node-1"]);
+        with_record(
+            &mut state,
+            "node-1",
+            pvc_record_item("data-db-0", "web", BASE, Some("gone")),
+        );
+        let result = gated_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&sts_yaml(2, "busybox", STS_CLAIMS)),
+                false,
+            )
+            .await
+            .unwrap();
+        let outcomes = pod_outcomes(&result);
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(
+            outcomes[0].1.as_ref().is_some_and(|e| e.contains("gone")),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[1],
+            (
+                "sts-db-1".to_string(),
+                Some("waits for pod sts-db-0, which failed".to_string())
+            )
+        );
+        assert!(applied_pods(&client).is_empty());
+    }
+
     #[test]
     fn readiness_follows_each_container_state() {
         use crate::scheduler::statefulset::pod_ready;
