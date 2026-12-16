@@ -1,14 +1,16 @@
 use crate::exec::ShellExec;
 
+use crate::scheduler::cluster_ips::{in_range, usable};
 use crate::skatelet::database::resource::{
-    Resource, ResourceType, delete_resource, get_resource, upsert_resource,
+    Resource, ResourceType, delete_resource, get_resource, list_resources_by_type, upsert_resource,
 };
 use crate::skatelet::services::dns::DnsService;
-use crate::util::{SkateLabels, get_skate_label_value, lock_file, metadata_name};
+use crate::util::{NamespacedName, SkateLabels, get_skate_label_value, lock_file, metadata_name};
 use anyhow::anyhow;
 use k8s_openapi::api::core::v1::Service;
-use log::{error, info};
+use log::{error, info, warn};
 use sqlx::SqlitePool;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -16,7 +18,7 @@ use std::str::FromStr;
 
 /// Service VIP range advertised by keepalived and used by IPVS.
 pub const SERVICE_VIP_CIDR: &str = "10.30.0.0/16";
-const SERVICE_VIP_START: &str = "10.30.0.1";
+const SERVICE_VIP_START: Ipv4Addr = Ipv4Addr::new(10, 30, 0, 1);
 
 pub struct ServiceController {
     db: SqlitePool,
@@ -39,7 +41,6 @@ impl ServiceController {
             return Err(anyhow!("invalid name or namespace: {}", name).into());
         }
 
-        // the node keeps the VIP it gave the service; any applied clusterIP is replaced
         let stored = get_resource(
             &self.db,
             &ResourceType::Service,
@@ -47,10 +48,52 @@ impl ServiceController {
             &name.namespace,
         )
         .await?;
-        let ip = match stored.as_ref().and_then(stored_vip) {
-            Some(ip) => ip,
-            None => self.allocate_vip()?,
+        let stored_ip = stored.as_ref().and_then(stored_vip);
+        let local = list_resources_by_type(&self.db, &ResourceType::Service).await?;
+        let held_by = |ip: Ipv4Addr| {
+            local
+                .iter()
+                .filter(|r| r.name != name.name || r.namespace != name.namespace)
+                .find(|r| stored_vip(r) == Some(ip))
+                .map(|r| NamespacedName::new(&r.name, &r.namespace))
         };
+
+        let applied = service
+            .spec
+            .as_ref()
+            .and_then(|s| s.cluster_ip.as_deref())
+            .filter(|ip| !ip.is_empty());
+        let ip = match applied.and_then(|ip| Ipv4Addr::from_str(ip).ok()) {
+            // the scheduler gives the IP; a Service that already clashes here keeps it
+            Some(ip) if usable(ip) => {
+                if stored_ip != Some(ip)
+                    && let Some(other) = held_by(ip)
+                {
+                    return Err(anyhow!(
+                        "service {}: clusterIP {} is already used by service {} on this node",
+                        name,
+                        ip,
+                        other
+                    )
+                    .into());
+                }
+                ip
+            }
+            // an older CLI sends no IP, or the user's, which it didn't check
+            _ => {
+                if let Some(ip) = applied {
+                    warn!("service {}: ignoring clusterIP {}", name, ip);
+                }
+                match stored_ip {
+                    Some(ip) => ip,
+                    None => {
+                        let used: HashSet<Ipv4Addr> = local.iter().filter_map(stored_vip).collect();
+                        self.allocate_vip(used)?
+                    }
+                }
+            }
+        };
+        let ip = ip.to_string();
         let mut service = service.clone();
         let spec = service.spec.get_or_insert_with(Default::default);
         spec.cluster_ip = Some(ip.clone());
@@ -84,39 +127,30 @@ impl ServiceController {
         Ok(())
     }
 
-    /// The next VIP from the node's counter. 10.30.0.1 is reserved for the empty lvs in
-    /// the root keepalived conf that makes it start.
-    fn allocate_vip(&self) -> Result<String, Box<dyn Error>> {
+    /// The next VIP from the node's counter that no local Service holds. Only for a
+    /// manifest without an IP, which an older CLI sends.
+    fn allocate_vip(&self, used: HashSet<Ipv4Addr>) -> Result<Ipv4Addr, Box<dyn Error>> {
         let lock_path = format!("{}/keepalived/service-ips.lock", self.skate_var_path);
         let ips_path = format!("{}/keepalived/service-ips", self.skate_var_path);
 
         lock_file(
             &lock_path,
             Box::new(move || {
-                let last_ip = fs::read_to_string(&ips_path).unwrap_or_default();
-                let last_ip = Ipv4Addr::from_str(last_ip.trim())
-                    .unwrap_or_else(|_| Ipv4Addr::from_str(SERVICE_VIP_START).unwrap());
-
-                let mut octets = last_ip.octets();
-
-                if octets[3] == 255 {
-                    if octets[2] == 255 {
-                        return Err(anyhow!(
-                            "no more ips available on subnet {}",
-                            SERVICE_VIP_CIDR
-                        )
-                        .into());
-                    }
-                    octets[2] += 1;
-                    octets[3] = 0;
-                } else {
-                    octets[3] += 1;
-                }
-
-                let ip = Ipv4Addr::from(octets);
+                let last = fs::read_to_string(&ips_path)
+                    .ok()
+                    .and_then(|s| Ipv4Addr::from_str(s.trim()).ok())
+                    .map(u32::from)
+                    .unwrap_or_else(|| u32::from(SERVICE_VIP_START));
+                let ip = (last + 1..)
+                    .take_while(|n| in_range(Ipv4Addr::from(*n)))
+                    .map(Ipv4Addr::from)
+                    .find(|ip| usable(*ip) && !used.contains(ip))
+                    .ok_or_else(|| {
+                        anyhow!("no more ips available on subnet {}", SERVICE_VIP_CIDR)
+                    })?;
                 info!("allocated service ip {}", ip);
                 fs::write(&ips_path, ip.to_string())?;
-                Ok(ip.to_string())
+                Ok(ip)
             }),
         )
     }
@@ -161,13 +195,9 @@ impl ServiceController {
 pub const IPVSMON_UNIT: &str = "skate-ipvsmon.service";
 
 /// The VIP a stored service record holds, if it is one of ours.
-fn stored_vip(record: &Resource) -> Option<String> {
+fn stored_vip(record: &Resource) -> Option<Ipv4Addr> {
     let ip = record.manifest["spec"]["clusterIP"].as_str()?;
-    let ip = Ipv4Addr::from_str(ip).ok()?;
-    let [a, b, ..] = ip.octets();
-    let start = Ipv4Addr::from_str(SERVICE_VIP_START).ok()?;
-    let [sa, sb, ..] = start.octets();
-    (a == sa && b == sb && ip != start).then(|| ip.to_string())
+    Some(Ipv4Addr::from_str(ip).ok()?).filter(|ip| usable(*ip))
 }
 
 #[cfg(test)]
@@ -180,12 +210,16 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn service(cluster_ip: Option<&str>) -> Service {
+        named("web", cluster_ip)
+    }
+
+    fn named(name: &str, cluster_ip: Option<&str>) -> Service {
         Service {
             metadata: ObjectMeta {
-                name: Some("web".into()),
+                name: Some(name.into()),
                 namespace: Some("default".into()),
                 labels: Some(BTreeMap::from([
-                    ("skate.io/name".to_string(), "web".to_string()),
+                    ("skate.io/name".to_string(), name.to_string()),
                     ("skate.io/namespace".to_string(), "default".to_string()),
                 ])),
                 ..Default::default()
@@ -243,7 +277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn applied_cluster_ip_is_replaced() {
+    async fn an_applied_ip_outside_the_range_is_ignored() {
         let deps = TestDeps::new(None).await;
         let dir = TempDir::new();
         controller(&deps, &dir)
@@ -251,6 +285,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored_ip(&deps).await.as_deref(), Some("10.30.0.2"));
+    }
+
+    #[tokio::test]
+    async fn the_applied_ip_is_stored_and_resolved() {
+        let deps = TestDeps::new(None).await;
+        let dir = TempDir::new();
+        let ctrl = controller(&deps, &dir);
+        ctrl.apply(&service(Some("10.30.4.4"))).await.unwrap();
+        assert_eq!(stored_ip(&deps).await.as_deref(), Some("10.30.4.4"));
+        assert_eq!(
+            dns_lines(&dir),
+            ["10.30.4.4 web.default.svc.cluster.skate # web.default.svc.cluster.skate"]
+        );
+
+        // a new IP replaces the old one and its DNS entry
+        ctrl.apply(&service(Some("10.30.0.9"))).await.unwrap();
+        assert_eq!(stored_ip(&deps).await.as_deref(), Some("10.30.0.9"));
+        assert_eq!(
+            dns_lines(&dir),
+            ["10.30.0.9 web.default.svc.cluster.skate # web.default.svc.cluster.skate"]
+        );
+        // a manifest without an IP keeps it
+        ctrl.apply(&service(None)).await.unwrap();
+        assert_eq!(stored_ip(&deps).await.as_deref(), Some("10.30.0.9"));
+    }
+
+    #[tokio::test]
+    async fn an_ip_another_local_service_holds_is_refused() {
+        let deps = TestDeps::new(None).await;
+        let dir = TempDir::new();
+        let ctrl = controller(&deps, &dir);
+        ctrl.apply(&named("db", Some("10.30.0.9"))).await.unwrap();
+        let err = ctrl
+            .apply(&service(Some("10.30.0.9")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("10.30.0.9") && err.contains("db.default"),
+            "{err}"
+        );
+        assert!(stored_ip(&deps).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_service_that_already_clashes_can_be_applied_again() {
+        let deps = TestDeps::new(None).await;
+        let dir = TempDir::new();
+        let ctrl = controller(&deps, &dir);
+        ctrl.apply(&service(Some("10.30.0.9"))).await.unwrap();
+        // stored by an older skatelet, which didn't check
+        let db = named("db", Some("10.30.0.9"));
+        upsert_resource(
+            &deps.db,
+            &Resource {
+                name: "db".into(),
+                namespace: "default".into(),
+                resource_type: ResourceType::Service,
+                manifest: serde_json::to_value(&db).unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        ctrl.apply(&service(Some("10.30.0.9"))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_counter_skips_ips_local_services_hold() {
+        let deps = TestDeps::new(None).await;
+        let dir = TempDir::new();
+        let ctrl = controller(&deps, &dir);
+        ctrl.apply(&named("db", Some("10.30.0.2"))).await.unwrap();
+        ctrl.apply(&named("api", Some("10.30.0.3"))).await.unwrap();
+        ctrl.apply(&service(None)).await.unwrap();
+        assert_eq!(stored_ip(&deps).await.as_deref(), Some("10.30.0.4"));
     }
 
     #[tokio::test]

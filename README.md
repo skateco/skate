@@ -184,10 +184,19 @@ Know these limits:
 
 ### Service virtual IPs
 
-Each node gives each Service a virtual IP from `10.30.0.0/16`. `<svc>.<ns>.svc.cluster.skate`
-resolves to it on that node. Pods, the node and host-network pods, such as the ingress, can
-connect to it. The node balances the connections over the Service's pods on all nodes.
+Each Service gets one virtual IP from `10.30.0.0/16`. The IP is the same on every node, and
+`<name>.<namespace>.svc.cluster.skate` resolves to it. Pods, the node and host-network pods,
+such as the ingress, can connect to it. The node balances the connections over the Service's
+pods on all nodes.
 
+- If you omit `spec.clusterIP`, skate gives the Service an IP from a hash of its namespace
+  and name. If another Service has that IP, skate gives the lowest free IP.
+- A re-apply keeps the IP. A Service that has its preferred IP gets the same IP when you
+  delete it and apply it again, unless another Service took the IP.
+- You can set `spec.clusterIP`. Skate refuses an IP outside `10.30.0.0/16`, the reserved
+  addresses `10.30.0.0`, `10.30.0.1` and `10.30.255.255`, and an IP that another Service has.
+- An IP is free again when its Service is deleted from every node.
+- `skate get services` shows the IP in the `CLUSTERIP` column.
 - Each node makes all of `10.30.0.0/16` local, with a route in the `local` table on `lo`. A
   connection to an address in the range that is not a Service virtual IP goes to the node
   itself, for example to the ingress on port 80.

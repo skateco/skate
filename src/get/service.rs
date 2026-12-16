@@ -32,13 +32,12 @@ pub struct ServiceListItem {
 impl From<ServiceSummary> for ServiceListItem {
     fn from(s: ServiceSummary) -> Self {
         let ports = port_column(&s);
-        // TODO get the cluster ip
         ServiceListItem {
             namespace: s.namespace,
             name: s.name,
             ports,
             service_type: s.service_type,
-            cluster_ip: "-".to_string(),
+            cluster_ip: s.cluster_ip.unwrap_or_else(|| "-".to_string()),
             external_ip: "-".to_string(),
             age: age(s.created_at),
             manifest: s.manifest,
@@ -90,6 +89,7 @@ mod tests {
             service_type: service_type.into(),
             ports,
             node_ports,
+            cluster_ip: Some("10.30.0.7".into()),
             created_at: Local::now(),
             manifest: Default::default(),
         }
@@ -104,6 +104,7 @@ mod tests {
         let table = tabled::Table::new([item]).to_string();
         assert!(table.contains("TYPE"), "{table}");
         assert!(table.contains("5432:30432/TCP"), "{table}");
+        assert!(table.contains("10.30.0.7"), "{table}");
     }
 
     #[test]

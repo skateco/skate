@@ -1,3 +1,4 @@
+pub(crate) mod cluster_ips;
 mod filter;
 mod least_pods;
 mod node_name;
@@ -114,6 +115,8 @@ pub struct DefaultScheduler {
     /// (`cluster reschedule --rebalance`); see `rebalance_replicas`.
     rebalance: bool,
     lease: crate::write_lease::LeaseWatch,
+    /// Plans against the whole cluster but keeps only this node's operations.
+    only_on: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,12 +304,27 @@ impl DefaultScheduler {
             transfer: Arc::new(NodeTransfer),
             rebalance: false,
             lease: Default::default(),
+            only_on: None,
         }
     }
 
     pub fn watching(mut self, lease: Option<crate::write_lease::LeaseWatch>) -> Self {
         self.lease = lease.unwrap_or_default();
         self
+    }
+
+    /// A scheduler like this one that plans against the whole cluster state but runs
+    /// only the operations on `node` (`skate create node`), so the new node gets what the
+    /// other nodes have.
+    pub(crate) fn only_on(&self, node: &str) -> Self {
+        DefaultScheduler {
+            pod_scheduler: PodScheduler::new(),
+            admin: self.admin.clone(),
+            transfer: self.transfer.clone(),
+            rebalance: self.rebalance,
+            lease: self.lease.clone(),
+            only_on: Some(node.to_string()),
+        }
     }
 
     /// Spreads each Deployment's replicas evenly over the nodes as it plans them.
@@ -1282,11 +1300,10 @@ impl DefaultScheduler {
 
         node_ports::validate(service)?;
 
-        let mut actions = vec![];
-
         let mut new_service = service.clone();
-        // before hashing, so a re-apply that keeps the stored ports is unchanged
+        // before hashing, so a re-apply that keeps the stored ports and IP is unchanged
         node_ports::assign(state, &mut new_service)?;
+        cluster_ips::assign(state, &mut new_service)?;
         for warning in node_ports::old_skatelet_warnings(state, &new_service) {
             eprintln!("{}", warning);
         }
@@ -1304,48 +1321,14 @@ impl DefaultScheduler {
             service.metadata.generation,
         ));
 
-        for node in state.nodes.iter() {
-            let existing_service = state.catalogue(
-                Some(&node.node_name),
-                &[ResourceType::Service],
-                Some(&name.namespace),
-                Some(&name.name),
-            );
-
-            let existing_service = existing_service.first();
-
-            let op_types = match existing_service {
-                Some(existing_service) => {
-                    if !node.schedulable() {
-                        vec![OpType::Delete]
-                    } else if existing_service.object.manifest_hash == new_hash {
-                        vec![OpType::Unchanged]
-                    } else {
-                        vec![OpType::Delete, OpType::Create]
-                    }
-                }
-                None => {
-                    if node.schedulable() {
-                        vec![OpType::Create]
-                    } else {
-                        vec![]
-                    }
-                }
-            };
-            op_types.into_iter().for_each(|op_type| {
-                actions.push(
-                    ScheduledOperation::new(
-                        op_type,
-                        SupportedResources::Service(new_service.clone()),
-                    )
-                    .node(node.clone()),
-                )
-            });
-        }
-
-        Ok(ApplyPlan {
-            actions: HashMap::from([(name, actions)]),
-        })
+        // replaced, not deleted and created again, so each node keeps the Service's IP
+        Ok(Self::plan_on_every_node(
+            state,
+            ResourceType::Service,
+            name,
+            &new_hash,
+            SupportedResources::Service(new_service),
+        ))
     }
 
     fn plan_ingress(state: &ClusterState, ingress: &Ingress) -> Result<ApplyPlan, Box<dyn Error>> {
@@ -2271,7 +2254,10 @@ impl DefaultScheduler {
         let cluster_name = state.cluster_name.clone();
         let admin = self.admin.cluster(&cluster_name);
 
-        for (_name, ops) in plan.actions {
+        for (_name, mut ops) in plan.actions {
+            if let Some(only) = &self.only_on {
+                ops.retain(|op| op.node.as_ref().is_none_or(|n| &n.node_name == only));
+            }
             for mut op in ops {
                 if let Some(err) = &op.error {
                     if !quiet {
@@ -5600,6 +5586,149 @@ volumes:
             vec![
                 ("node-1".to_string(), vec![30001]),
                 ("node-2".to_string(), vec![30001])
+            ]
+        );
+    }
+
+    /// The cluster IP of each planned Service, by node.
+    fn planned_ips(result: &ScheduleResult) -> Vec<(String, String, String)> {
+        result
+            .placements
+            .iter()
+            .filter_map(|op| match (&op.resource, &op.node) {
+                (SupportedResources::Service(s), Some(n)) if op.operation != OpType::Delete => {
+                    Some((
+                        n.node_name.clone(),
+                        metadata_name(s).name,
+                        s.spec.as_ref()?.cluster_ip.clone()?,
+                    ))
+                }
+                _ => None,
+            })
+            .sorted()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_updated_service_is_replaced_not_deleted() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let first = dry_apply(&mut state, SERVICE).await;
+        assert!(first.failures().is_empty(), "{:?}", first.failures());
+        let changed = dry_apply(&mut state, &SERVICE.replace("port: 80", "port: 81")).await;
+        assert_eq!(
+            changes(&changed),
+            vec![
+                "Clobber web.apps".to_string(),
+                "Clobber web.apps".to_string()
+            ]
+        );
+        assert_eq!(planned_ips(&changed), planned_ips(&first));
+    }
+
+    #[tokio::test]
+    async fn a_service_gets_one_ip_on_every_node_and_keeps_it() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let ip = cluster_ips::preferred(&NamespacedName::new("web", "apps")).to_string();
+        let first = dry_apply(&mut state, SERVICE).await;
+        assert_eq!(
+            planned_ips(&first),
+            vec![
+                ("node-1".into(), "web".into(), ip.clone()),
+                ("node-2".into(), "web".into(), ip.clone())
+            ]
+        );
+        let again = dry_apply(&mut state, SERVICE).await;
+        assert_eq!(changes(&again), Vec::<String>::new());
+        let replanned = replan_records(&mut state, &[ResourceType::Service]).await;
+        assert_eq!(changes(&replanned), Vec::<String>::new());
+
+        // a second Service in the cluster never gets the same IP
+        let other = dry_apply(&mut state, &SERVICE.replace("name: web", "name: api")).await;
+        let ips: BTreeSet<_> = planned_ips(&other)
+            .into_iter()
+            .map(|(_, _, ip)| ip)
+            .collect();
+        assert_eq!(ips.len(), 1);
+        assert!(!ips.contains(&ip));
+    }
+
+    #[tokio::test]
+    async fn a_user_cluster_ip_of_another_service_fails_the_apply() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        dry_apply(&mut state, SERVICE).await;
+        let ip = cluster_ips::preferred(&NamespacedName::new("web", "apps")).to_string();
+        let api = SERVICE
+            .replace("name: web", "name: api")
+            .replace("spec:\n", &format!("spec:\n  clusterIP: {ip}\n"));
+        let result = dry_apply(&mut state, &api).await;
+        let errors: Vec<_> = result
+            .failures()
+            .iter()
+            .filter_map(|f| f.error.clone())
+            .collect();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(&ip) && e.contains("web.apps")),
+            "{errors:?}"
+        );
+        assert!(planned_ips(&result).is_empty());
+    }
+
+    #[tokio::test]
+    async fn divergent_service_ips_converge_on_replan() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let record = |name: &str, ip: &str| {
+            test_helpers::objects::stored_record(
+                &SERVICE
+                    .replace("name: web", &format!("name: {name}"))
+                    .replace("spec:\n", &format!("spec:\n  clusterIP: {ip}\n")),
+                |_| {},
+            )
+        };
+        // each node gave web its own IP; db holds web's IP of node-2 on node-1
+        with_record(&mut state, "node-1", record("web", "10.30.0.5"));
+        with_record(&mut state, "node-2", record("web", "10.30.0.9"));
+        with_record(&mut state, "node-1", record("db", "10.30.0.9"));
+        with_record(&mut state, "node-2", record("db", "10.30.0.9"));
+        let replanned = replan_records(&mut state, &[ResourceType::Service]).await;
+        assert!(
+            replanned.failures().is_empty(),
+            "{:?}",
+            replanned.failures()
+        );
+        // web keeps the IP of node-1, which db doesn't hold; db is unchanged
+        assert_eq!(changes(&replanned), vec!["Clobber web.apps".to_string()]);
+        assert_eq!(
+            planned_ips(&replanned),
+            vec![("node-2".into(), "web".into(), "10.30.0.5".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_partition_the_older_service_keeps_a_shared_ip() {
+        let mut state = pvc_state(&["node-1", "node-2"]);
+        let record = |name: &str, days_ago: i64| {
+            let mut item = test_helpers::objects::stored_record(
+                &SERVICE
+                    .replace("name: web", &format!("name: {name}"))
+                    .replace("spec:\n", "spec:\n  clusterIP: 10.30.0.7\n"),
+                |_| {},
+            );
+            item.created_at = chrono::Local::now() - chrono::Duration::days(days_ago);
+            item
+        };
+        for node in ["node-1", "node-2"] {
+            with_record(&mut state, node, record("web", 1));
+            with_record(&mut state, node, record("db", 5));
+        }
+        let replanned = replan_records(&mut state, &[ResourceType::Service]).await;
+        let ip = cluster_ips::preferred(&NamespacedName::new("web", "apps")).to_string();
+        assert_eq!(
+            planned_ips(&replanned),
+            vec![
+                ("node-1".into(), "web".into(), ip.clone()),
+                ("node-2".into(), "web".into(), ip)
             ]
         );
     }

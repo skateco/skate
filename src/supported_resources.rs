@@ -716,10 +716,19 @@ impl SupportedResources {
 
     /// The manifest a stored record was applied as, fixed up again: what to replan the
     /// record from (reschedule, drain, a new node). Replanning the record as stored would
-    /// hash what the scheduler and node added (a Service's cluster IP, a CronJob's bound
-    /// claims and template hash) and recreate it every time.
+    /// hash what the scheduler added (a CronJob's bound claims and template hash) and
+    /// recreate it every time. A Service keeps its cluster IP, so the replan keeps it.
     pub fn from_record(item: &ObjectListItem) -> Result<Self, Box<dyn Error>> {
-        Self::try_from(item)?.unfixup().fixup()
+        let stored = Self::try_from(item)?;
+        let cluster_ip = match &stored {
+            SupportedResources::Service(s) => s.spec.as_ref().and_then(|s| s.cluster_ip.clone()),
+            _ => None,
+        };
+        let mut replanned = stored.unfixup().fixup()?;
+        if let (SupportedResources::Service(s), Some(ip)) = (&mut replanned, cluster_ip) {
+            s.spec.get_or_insert_with(Default::default).cluster_ip = Some(ip);
+        }
+        Ok(replanned)
     }
 
     /// Inverse of `fixup`: turns a stored resource back into the manifest the user applied,
@@ -801,7 +810,7 @@ impl SupportedResources {
             }
             SupportedResources::Service(ref mut s) => {
                 s.metadata = Self::unfixup_metadata(s.metadata.clone());
-                // the VIP the node gave the service, not the user's
+                // the scheduler's, not the user's: a --neat export leaves it out
                 if let Some(spec) = s.spec.as_mut() {
                     spec.cluster_ip = None;
                     spec.cluster_ips = None;
@@ -1216,6 +1225,20 @@ volumes:
             parsed(&serde_yaml::to_string(&exported).unwrap()),
             parsed(yaml)
         );
+    }
+
+    #[test]
+    fn from_record_keeps_a_services_cluster_ip() {
+        let yaml = "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  clusterIP: 10.30.0.7\n  selector: {app: api}\n  ports:\n  - {port: 80}\n";
+        let item = crate::test_helpers::objects::stored_record(yaml, |_| {});
+        let SupportedResources::Service(svc) = SupportedResources::from_record(&item).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(svc.spec.unwrap().cluster_ip.as_deref(), Some("10.30.0.7"));
+        let exported =
+            crate::api::manifest::try_export_manifest(item.manifest.as_ref().unwrap()).unwrap();
+        assert!(exported["spec"].get("clusterIP").is_none(), "{exported:?}");
     }
 
     #[test]

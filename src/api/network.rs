@@ -19,6 +19,8 @@ pub(crate) struct ServiceSummary {
     pub ports: Vec<i32>,
     /// The node port of each of `ports`, for a NodePort Service.
     pub node_ports: Vec<Option<i32>>,
+    /// The virtual IP, the same on every node.
+    pub cluster_ip: Option<String>,
     pub created_at: DateTime<Local>,
     /// The stored manifest.
     #[serde(skip)]
@@ -37,6 +39,7 @@ impl From<&ObjectListItem> for ServiceSummary {
             service_type: spec.type_.unwrap_or_else(|| "ClusterIP".to_string()),
             ports: ports.iter().map(|p| p.port).collect(),
             node_ports: ports.iter().map(|p| p.node_port).collect(),
+            cluster_ip: spec.cluster_ip.filter(|ip| !ip.is_empty()),
             created_at: item.created_at,
             manifest,
         }

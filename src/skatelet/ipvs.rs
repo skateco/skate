@@ -460,11 +460,20 @@ fn sync_service(
 
     let terminating = paths.terminated_list(&fqn.to_string())?;
 
+    // the IP and ports too, so a changed IP replaces the old virtual server
+    let frontend = format!(
+        "{host}|{}",
+        serde_json::to_string(&spec.ports).unwrap_or_default()
+    );
     // the hash is kept per service (several services can share a selector)
-    let something_changed =
-        paths.hash_changed(&addrs, &terminating, node_ports, &svc_name.to_string())?
-            || cleaned
-            || !out.exists();
+    let something_changed = paths.hash_changed(
+        &addrs,
+        &terminating,
+        node_ports,
+        &frontend,
+        &svc_name.to_string(),
+    )? || cleaned
+        || !out.exists();
     if !something_changed {
         info!("no changes detected: {:?}", &addrs.into_iter().sorted());
         return Ok(false);
@@ -535,6 +544,7 @@ impl IpvsPaths {
         addrs: &HashSet<String>,
         terminating: &HashSet<String>,
         node_ports: &[NodePort],
+        frontend: &str,
         service_name: &str,
     ) -> Result<bool, SkateError> {
         let mut addrs_hasher = DefaultHasher::new();
@@ -547,6 +557,7 @@ impl IpvsPaths {
 
         let mut node_ports_hasher = DefaultHasher::new();
         node_ports.hash(&mut node_ports_hasher);
+        frontend.hash(&mut node_ports_hasher);
 
         let new_hash = format!(
             "{:x}|{:x}|{:x}",
@@ -784,6 +795,44 @@ mod tests {
         };
         sync_all(&db, &exec, &p, &changed).await.unwrap();
         assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+    }
+
+    #[tokio::test]
+    async fn a_changed_ip_or_port_replaces_the_virtual_server() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let p = paths(&dir);
+        std::fs::create_dir_all(&p.run_dir).unwrap();
+        store_service(&db, "a", Some("10.30.0.5"), true).await;
+        let ips = |_: &str| HashSet::from(["20.1.0.5".to_string()]);
+        sync_all(&db, &RecordingExec::default(), &p, &ips)
+            .await
+            .unwrap();
+
+        store_service(&db, "a", Some("10.30.0.9"), true).await;
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &ips).await.unwrap();
+        assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+        let conf = std::fs::read_to_string(p.keepalived_dir.join("a.web.conf")).unwrap();
+        assert!(conf.contains("virtual_server 10.30.0.9 80"), "{conf}");
+        assert!(!conf.contains("10.30.0.5"), "{conf}");
+
+        let mut record = crate::skatelet::database::resource::get_resource(
+            &db,
+            &ResourceType::Service,
+            "a",
+            "web",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        record.manifest["spec"]["ports"] = serde_json::json!([{"port": 81}]);
+        upsert_resource(&db, &record).await.unwrap();
+        let exec = RecordingExec::default();
+        sync_all(&db, &exec, &p, &ips).await.unwrap();
+        assert_eq!(reloads(&exec), 1, "{:?}", exec.calls());
+        let conf = std::fs::read_to_string(p.keepalived_dir.join("a.web.conf")).unwrap();
+        assert!(conf.contains("virtual_server 10.30.0.9 81"), "{conf}");
     }
 
     #[tokio::test]
