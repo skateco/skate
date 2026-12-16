@@ -179,13 +179,7 @@ impl ServiceController {
         )
         .await?;
 
-        let conf = format!("{}/keepalived/{}.conf", self.skate_var_path, ns_name);
-        match fs::remove_file(&conf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => error!("failed to remove {}: {}", conf, e),
-        }
-
+        // the sync removes the keepalived config and reloads keepalived
         self.start_sync();
         Ok(())
     }
@@ -386,7 +380,7 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("skate-ipvsmon")
         }));
-        assert!(!conf.exists());
+        assert!(conf.exists());
         assert!(stored_ip(&deps).await.is_none());
         assert!(dns_lines(&dir).is_empty());
     }
