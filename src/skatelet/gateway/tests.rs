@@ -650,6 +650,27 @@ async fn logs_deployment_lists_pods_by_label_without_a_shell() {
 }
 
 #[tokio::test]
+async fn logs_statefulset_lists_pods_by_label() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&Request::Logs {
+            kind: "statefulset".into(),
+            name: "db".into(),
+            namespace: "web".into(),
+            follow: false,
+            tail: None,
+        })
+        .await;
+    s.assert_ok();
+    assert_eq!(
+        h.deps.exec.calls(),
+        vec![
+            "podman pod ls --filter label=skate.io/statefulset=db --filter label=skate.io/namespace=web -q"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn logs_failure_is_reported() {
     let mut h = Harness::new().await;
     h.config.podman = "/nonexistent/podman".into();

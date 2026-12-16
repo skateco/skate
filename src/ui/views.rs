@@ -12,6 +12,7 @@ use crate::get::pod::PodListItem;
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
+use crate::get::statefulset::StatefulSetListItem;
 use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
 use serde::Serialize;
@@ -71,6 +72,7 @@ pub(crate) enum Listing {
     Overview,
     Nodes,
     Deployments,
+    StatefulSets,
     DaemonSets,
     CronJobs,
     Pods,
@@ -83,10 +85,11 @@ pub(crate) enum Listing {
 
 impl Listing {
     /// Every list page, in sidebar order.
-    pub(crate) const ALL: [Listing; 11] = [
+    pub(crate) const ALL: [Listing; 12] = [
         Listing::Overview,
         Listing::Nodes,
         Listing::Deployments,
+        Listing::StatefulSets,
         Listing::DaemonSets,
         Listing::CronJobs,
         Listing::Pods,
@@ -103,6 +106,7 @@ impl Listing {
             Listing::Overview => "overview",
             Listing::Nodes => "nodes",
             Listing::Deployments => "deployments",
+            Listing::StatefulSets => "statefulsets",
             Listing::DaemonSets => "daemonsets",
             Listing::CronJobs => "cronjobs",
             Listing::Pods => "pods",
@@ -119,6 +123,7 @@ impl Listing {
             Listing::Overview => "Overview",
             Listing::Nodes => "Nodes",
             Listing::Deployments => "Deployments",
+            Listing::StatefulSets => "StatefulSets",
             Listing::DaemonSets => "DaemonSets",
             Listing::CronJobs => "CronJobs",
             Listing::Pods => "Pods",
@@ -133,9 +138,11 @@ impl Listing {
     pub(crate) fn group(self) -> Group {
         match self {
             Listing::Overview | Listing::Nodes => Group::Cluster,
-            Listing::Deployments | Listing::DaemonSets | Listing::CronJobs | Listing::Pods => {
-                Group::Workloads
-            }
+            Listing::Deployments
+            | Listing::StatefulSets
+            | Listing::DaemonSets
+            | Listing::CronJobs
+            | Listing::Pods => Group::Workloads,
             Listing::Services | Listing::Ingresses => Group::Network,
             Listing::Pvcs => Group::Storage,
             Listing::ConfigMaps | Listing::Secrets => Group::Config,
@@ -252,6 +259,7 @@ pub(crate) fn status_tone(status: &str) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Deployment,
+    StatefulSet,
     DaemonSet,
     CronJob,
     Pod,
@@ -262,8 +270,9 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) const ALL: [Kind; 8] = [
+    pub(crate) const ALL: [Kind; 9] = [
         Kind::Deployment,
+        Kind::StatefulSet,
         Kind::DaemonSet,
         Kind::CronJob,
         Kind::Pod,
@@ -276,6 +285,7 @@ impl Kind {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Kind::Deployment => "deployment",
+            Kind::StatefulSet => "statefulset",
             Kind::DaemonSet => "daemonset",
             Kind::CronJob => "cronjob",
             Kind::Pod => "pod",
@@ -293,6 +303,7 @@ impl Kind {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Kind::Deployment => "Deployment",
+            Kind::StatefulSet => "StatefulSet",
             Kind::DaemonSet => "DaemonSet",
             Kind::CronJob => "CronJob",
             Kind::Pod => "Pod",
@@ -307,6 +318,7 @@ impl Kind {
     pub(crate) fn listing(self) -> Listing {
         match self {
             Kind::Deployment => Listing::Deployments,
+            Kind::StatefulSet => Listing::StatefulSets,
             Kind::DaemonSet => Listing::DaemonSets,
             Kind::CronJob => Listing::CronJobs,
             Kind::Pod => Listing::Pods,
@@ -321,13 +333,14 @@ impl Kind {
     pub(crate) fn has_logs(self) -> bool {
         matches!(
             self,
-            Kind::Pod | Kind::Deployment | Kind::DaemonSet | Kind::CronJob
+            Kind::Pod | Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet | Kind::CronJob
         )
     }
 
     pub(crate) fn resource_type(self) -> ResourceType {
         match self {
             Kind::Deployment => ResourceType::Deployment,
+            Kind::StatefulSet => ResourceType::StatefulSet,
             Kind::DaemonSet => ResourceType::DaemonSet,
             Kind::CronJob => ResourceType::CronJob,
             Kind::Pod => ResourceType::Pod,
@@ -499,6 +512,13 @@ fn kind_section(kind: Kind, state: &ClusterState, filter: &Filter, usage: &Usage
             &[],
             link,
         ),
+        Kind::StatefulSet => section::<_, StatefulSetListItem>(
+            "StatefulSets",
+            api::statefulsets(state, filter),
+            filter,
+            &[],
+            link,
+        ),
         Kind::DaemonSet => section::<_, DaemonsetListItem>(
             "DaemonSets",
             api::daemonsets(state, filter),
@@ -563,6 +583,7 @@ pub(crate) fn listing_section(
             });
         }
         Listing::Deployments => Kind::Deployment,
+        Listing::StatefulSets => Kind::StatefulSet,
         Listing::DaemonSets => Kind::DaemonSet,
         Listing::CronJobs => Kind::CronJob,
         Listing::Pods => Kind::Pod,
@@ -694,7 +715,7 @@ pub(crate) fn detail(
         name: None,
     };
     let pods = match kind {
-        Kind::Deployment | Kind::DaemonSet | Kind::CronJob => {
+        Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet | Kind::CronJob => {
             let pods = api::workload_pods(state, kind.id(), namespace, name);
             let note = usage_total(&pods, usage);
             Some(keep_namespace(
@@ -800,6 +821,7 @@ pub(crate) fn items_json(
         "nodes" => serde_json::to_value(api::node_summaries(state)),
         "pods" => serde_json::to_value(api::with_usage(api::pods(state, filter), usage)),
         "deployments" => serde_json::to_value(api::deployments(state, filter)),
+        "statefulsets" => serde_json::to_value(api::statefulsets(state, filter)),
         "daemonsets" => serde_json::to_value(api::daemonsets(state, filter)),
         "cronjobs" => serde_json::to_value(api::cronjobs(state, filter)),
         "services" => serde_json::to_value(api::services(state, filter)),
@@ -977,9 +999,10 @@ pub(crate) fn overview_view(o: &api::Overview, namespace: &str) -> OverviewView 
     let workloads = Stat {
         title: "Workloads",
         href: Listing::Deployments.url(namespace),
-        total: w.deployments + w.daemonsets + w.cronjobs,
+        total: w.deployments + w.statefulsets + w.daemonsets + w.cronjobs,
         parts: [
             (Listing::Deployments, w.deployments),
+            (Listing::StatefulSets, w.statefulsets),
             (Listing::DaemonSets, w.daemonsets),
             (Listing::CronJobs, w.cronjobs),
         ]
@@ -1246,7 +1269,13 @@ mod tests {
                 ("Cluster", vec!["Overview", "Nodes"]),
                 (
                     "Workloads",
-                    vec!["Deployments", "DaemonSets", "CronJobs", "Pods"]
+                    vec![
+                        "Deployments",
+                        "StatefulSets",
+                        "DaemonSets",
+                        "CronJobs",
+                        "Pods"
+                    ]
                 ),
                 ("Network", vec!["Services", "Ingresses"]),
                 ("Storage", vec!["PVCs"]),
@@ -1291,6 +1320,7 @@ mod tests {
             listed,
             vec![
                 "deployments",
+                "statefulsets",
                 "daemonsets",
                 "cronjobs",
                 "pods",
@@ -1340,6 +1370,7 @@ mod tests {
             },
             workloads: api::overview::WorkloadCounts {
                 deployments: 1,
+                statefulsets: 0,
                 daemonsets: 0,
                 cronjobs: 2,
             },
@@ -1387,7 +1418,7 @@ mod tests {
         assert_eq!(v.stats[1].parts[0].tone, Some("bad"));
         assert_eq!(v.stats[2].total, 3);
         assert_eq!(
-            v.stats[2].parts[2].href.as_deref(),
+            v.stats[2].parts[3].href.as_deref(),
             Some("/workloads/cronjobs?namespace=web")
         );
         assert_eq!(v.attention[0].title, "Node n3 is unhealthy");

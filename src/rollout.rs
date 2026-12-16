@@ -408,6 +408,57 @@ spec:
         }
 
         #[tokio::test]
+        async fn a_statefulset_restart_replaces_its_pods_from_the_highest_ordinal_down() {
+            use crate::skatelet::system::podman::{
+                ContainerRuntimeSpec, PodmanContainerInfo, PodmanPodInfo, PodmanPodStatus,
+            };
+            let mut host = node_state("n1").host_info.unwrap();
+            let si = host.system_info.as_mut().unwrap();
+            si.resources.push(stored_record(
+                &crate::test_helpers::objects::statefulset_yaml("db", "shop", 2, ""),
+                |_| {},
+            ));
+            si.pods = Some(
+                (0..2)
+                    .map(|n| PodmanPodInfo {
+                        id: format!("id{n}"),
+                        name: format!("sts-db-{n}.shop"),
+                        status: PodmanPodStatus::Running,
+                        created: chrono::Local::now(),
+                        labels: [
+                            ("skate.io/name".to_string(), format!("sts-db-{n}")),
+                            ("skate.io/namespace".to_string(), "shop".to_string()),
+                            ("skate.io/statefulset".to_string(), "db".to_string()),
+                            ("skate.io/replica".to_string(), n.to_string()),
+                            ("skate.io/hash".to_string(), "old".to_string()),
+                        ]
+                        .into(),
+                        containers: Some(vec![PodmanContainerInfo {
+                            id: format!("c{n}"),
+                            names: format!("sts-db-{n}.shop-app"),
+                            status: "running".into(),
+                            restart_count: None,
+                            runtime: Some(ContainerRuntimeSpec::default()),
+                        }]),
+                    })
+                    .collect(),
+            );
+            let dir = TempDir::new();
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_host_info(host),
+                MockNodeClient::new("n2"),
+            ]);
+            let rollout = Rollout {
+                deps: nodes.clone(),
+            };
+            rollout
+                .restart(restart_args(&dir, "statefulset/db", false))
+                .await
+                .unwrap();
+            assert_eq!(pods(&nodes), vec!["sts-db-1.shop", "sts-db-0.shop"]);
+        }
+
+        #[tokio::test]
         async fn a_missing_or_unsupported_resource_fails() {
             let (nodes, result) = restart("deployment/nope", false).await;
             let err = result.unwrap_err().to_string();

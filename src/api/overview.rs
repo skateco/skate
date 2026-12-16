@@ -1,6 +1,6 @@
 //! A cluster's figures at a glance, for the UI's overview (openspec change
 //! `web-ui-overview`, design D2).
-use super::{Filter, cronjobs, daemonsets, deployments, node_summaries};
+use super::{Filter, cronjobs, daemonsets, deployments, node_summaries, statefulsets};
 use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
 use crate::util::SkateLabels;
@@ -74,6 +74,7 @@ pub(crate) struct StatusCount {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub(crate) struct WorkloadCounts {
     pub deployments: usize,
+    pub statefulsets: usize,
     pub daemonsets: usize,
     pub cronjobs: usize,
 }
@@ -229,6 +230,7 @@ pub(crate) fn overview(state: &ClusterState, filter: &Filter, refresh: RefreshOu
         pods: pod_counts,
         workloads: WorkloadCounts {
             deployments: deployments(state, filter).len(),
+            statefulsets: statefulsets(state, filter).len(),
             daemonsets: daemonsets(state, filter).len(),
             cronjobs: cronjobs(state, filter).len(),
         },

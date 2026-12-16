@@ -30,10 +30,10 @@ Run tests with `SQLX_OFFLINE=true direnv exec . cargo test <filter>`. Run only t
 
 ## 5. CLI and web UI
 
-- [ ] 5.1 Add `skate get statefulsets` (alias `sts`) in a new `src/get/statefulset.rs`, and add StatefulSets to `skate get all`, `src/get.rs`, `src/get/pinned.rs`, `skate describe statefulset`, `skate delete statefulset` and `skate logs`; verify with the get, describe, delete and logs unit tests and with `skate get all` table output
-- [ ] 5.2 Make `skate rollout restart statefulset/<name>` work through `crate::api::restartable` and `src/rollout.rs`; verify with a rollout test that the restart plans a rolling update from the highest ordinal down
-- [ ] 5.3 Add StatefulSets to `drain_scope` and `owner()` in `src/api/drain.rs`, to the drain help text and scope tests in `src/skate.rs`, and plan them without gates; verify with drain tests for a pod without PVCs that moves, a pod with a `skate-local` PVC that stays and is reported, and a pinned ordinal that does not hold back a higher one
-- [ ] 5.4 Show StatefulSets in the web UI and its API (`src/api/workloads.rs`, `src/api/actions.rs`, `src/api/overview.rs`, `src/api/manifest.rs`, `src/api/pod_source.rs`, `src/ui/`); verify with the UI and API unit tests, and check that `--neat` export of a StatefulSet pod names its StatefulSet
+- [x] 5.1 Add `skate get statefulsets` (alias `sts`) in a new `src/get/statefulset.rs`, and add StatefulSets to `skate get all`, `src/get.rs`, `src/get/pinned.rs`, `skate describe statefulset`, `skate delete statefulset` and `skate logs`; verify with the get, describe, delete and logs unit tests and with `skate get all` table output
+- [x] 5.2 Make `skate rollout restart statefulset/<name>` work through `crate::api::restartable` and `src/rollout.rs`; verify with a rollout test that the restart plans a rolling update from the highest ordinal down
+- [x] 5.3 Add StatefulSets to `drain_scope` and `owner()` in `src/api/drain.rs`, to the drain help text and scope tests in `src/skate.rs`, and plan them without gates; verify with drain tests for a pod without PVCs that moves, a pod with a `skate-local` PVC that stays and is reported, and a pinned ordinal that does not hold back a higher one
+- [x] 5.4 Show StatefulSets in the web UI and its API (`src/api/workloads.rs`, `src/api/actions.rs`, `src/api/overview.rs`, `src/api/manifest.rs`, `src/api/pod_source.rs`, `src/ui/`); verify with the UI and API unit tests, and check that `--neat` export of a StatefulSet pod names its StatefulSet
 
 ## 6. Docs and example
 

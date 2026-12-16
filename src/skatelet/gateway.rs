@@ -426,7 +426,7 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
                     dns1123_subdomain("name", &name).map_err(|e| no_targets(e.to_string()))?;
                     LogSource::Pod(format!("{}.{}", name, namespace))
                 }
-                "deployment" | "daemonset" | "cronjob" => {
+                "deployment" | "statefulset" | "daemonset" | "cronjob" => {
                     dns1123_label("name", &name).map_err(|e| no_targets(e.to_string()))?;
                     if kind == "cronjob" {
                         LogSource::Unit(format!("skate-cronjob-{}.{}.service", name, namespace))

@@ -29,6 +29,8 @@ pub enum DeleteCommands {
     #[command(aliases(["configmaps", "cm"]))]
     Configmap(DeleteResourceArgs),
     Deployment(DeleteResourceArgs),
+    #[command(aliases(["statefulsets", "sts"]))]
+    Statefulset(DeleteResourceArgs),
     Daemonset(DeleteResourceArgs),
     Service(DeleteResourceArgs),
     ClusterIssuer(DeleteResourceArgs),
@@ -108,6 +110,10 @@ impl<D: DeleteDeps> Delete<D> {
             }
             DeleteCommands::Deployment(args) => {
                 self.delete_resource(ResourceType::Deployment, args).await?
+            }
+            DeleteCommands::Statefulset(args) => {
+                self.delete_resource(ResourceType::StatefulSet, args)
+                    .await?
             }
             DeleteCommands::Ingress(args) => {
                 self.delete_resource(ResourceType::Ingress, args).await?
@@ -496,6 +502,7 @@ mod tests {
             for (command, kind) in [
                 (DeleteCommands::Deployment as fn(_) -> _, "deployment"),
                 (DeleteCommands::Daemonset, "daemonset"),
+                (DeleteCommands::Statefulset, "statefulset"),
                 (DeleteCommands::Cronjob, "cronjob"),
                 (DeleteCommands::Service, "service"),
                 (DeleteCommands::Ingress, "ingress"),

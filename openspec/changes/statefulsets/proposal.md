@@ -26,6 +26,7 @@ Out of scope: headless Services (`clusterIP: None`), `persistentVolumeClaimReten
 - `resource-export`: `skate get all` lists StatefulSets, and the apply order puts StatefulSets in the workload group.
 - `node-drain`: drain reschedules StatefulSet pods, without the StatefulSet's ordering.
 - `namespace-deletion`: deleting a namespace removes its StatefulSets.
+- `web-ui`: the UI lists StatefulSets on their own page, shows their detail pages and logs, and offers restart and delete on them.
 
 ## Impact
 

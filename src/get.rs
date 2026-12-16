@@ -12,6 +12,7 @@ pub(crate) mod pod;
 pub(crate) mod pvc;
 pub(crate) mod secret;
 pub(crate) mod service;
+pub(crate) mod statefulset;
 
 use crate::admin_session::AdminSession;
 use crate::api;
@@ -44,6 +45,7 @@ use crate::get::pod::{PodListItem, neat_pods};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
+use crate::get::statefulset::StatefulSetListItem;
 use crate::refresh;
 use crate::skatelet::database::resource::ResourceType;
 
@@ -139,7 +141,7 @@ pub struct GetObjectArgs {
     pub(crate) all_namespaces: bool,
     #[arg(
         long,
-        long_help = "With -o yaml or json, print each manifest as you applied it, without what `skate apply` added (the `<name>.<namespace>` form of Secret names and references, `skate.io/*` labels and annotations, `metadata.generation`), so `skate apply -f` accepts it again. Without it, the stored record prints. For pods, prints the manifest each pod was declared with (a directly applied Pod, or its Deployment, DaemonSet or CronJob template as a Pod) and fails for pods whose original can't be found or no longer matches them; without it, pods print as they run, with what the runtime doesn't report filled in from that manifest. No effect on nodes or tables."
+        long_help = "With -o yaml or json, print each manifest as you applied it, without what `skate apply` added (the `<name>.<namespace>` form of Secret names and references, `skate.io/*` labels and annotations, `metadata.generation`), so `skate apply -f` accepts it again. Without it, the stored record prints. For pods, prints the manifest each pod was declared with (a directly applied Pod, or its Deployment, StatefulSet, DaemonSet or CronJob template as a Pod) and fails for pods whose original can't be found or no longer matches them; without it, pods print as they run, with what the runtime doesn't report filled in from that manifest. No effect on nodes or tables."
     )]
     pub(crate) neat: bool,
     #[arg()]
@@ -165,6 +167,8 @@ pub enum GetCommands {
     Pod(GetObjectArgs),
     #[command(alias("deployments"))]
     Deployment(GetObjectArgs),
+    #[command(aliases(["statefulsets", "sts"]))]
+    Statefulset(GetObjectArgs),
     #[command(alias("daemonsets"))]
     Daemonset(GetObjectArgs),
     #[command(alias("nodes"))]
@@ -181,7 +185,7 @@ pub enum GetCommands {
     Service(GetObjectArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(GetObjectArgs),
-    /// Every resource kind `skate apply` takes, except Pods: Deployments, DaemonSets,
+    /// Every resource kind `skate apply` takes, except Pods: Deployments, StatefulSets, DaemonSets,
     /// CronJobs, Services, Ingresses, Secrets, ConfigMaps, PVCs, StorageClasses and
     /// ClusterIssuers.
     /// With `-o yaml --neat`, the output can be applied again.
@@ -201,6 +205,14 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
         match args.commands {
             GetCommands::Pod(args) => self.get_pod(global_args, args).await,
             GetCommands::Deployment(args) => self.get_deployment(global_args, args).await,
+            GetCommands::Statefulset(args) => {
+                self.get_summaries::<_, StatefulSetListItem>(
+                    args,
+                    ResourceType::StatefulSet,
+                    api::statefulsets,
+                )
+                .await
+            }
             GetCommands::Daemonset(args) => self.get_daemonsets(global_args, args).await,
             GetCommands::Node(args) => self.get_nodes(global_args, args).await,
             GetCommands::Ingress(args) => self.get_ingress(global_args, args).await,

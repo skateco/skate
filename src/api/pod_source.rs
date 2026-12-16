@@ -15,8 +15,9 @@ use k8s_openapi::api::core::v1::{Pod, PodTemplateSpec};
 use serde_json::{Map, Value};
 
 /// The workload kinds a Pod can be generated from, with their label.
-const OWNERS: [(SkateLabels, ResourceType); 3] = [
+const OWNERS: [(SkateLabels, ResourceType); 4] = [
     (SkateLabels::Deployment, ResourceType::Deployment),
+    (SkateLabels::Statefulset, ResourceType::StatefulSet),
     (SkateLabels::Daemonset, ResourceType::DaemonSet),
     (SkateLabels::Cronjob, ResourceType::CronJob),
 ];
@@ -62,6 +63,7 @@ fn workload_template(
     let (meta, template) = match resource {
         SupportedResources::Deployment(d) => (d.metadata, d.spec.map(|s| s.template)),
         SupportedResources::DaemonSet(d) => (d.metadata, d.spec.map(|s| s.template)),
+        SupportedResources::StatefulSet(s) => (s.metadata, s.spec.map(|s| s.template)),
         SupportedResources::CronJob(c) => (
             c.metadata,
             c.spec.and_then(|s| s.job_template.spec).map(|s| s.template),
@@ -243,6 +245,7 @@ mod tests {
         let (meta, resource_type) = match r {
             SupportedResources::Pod(p) => (p.metadata.clone(), ResourceType::Pod),
             SupportedResources::Deployment(d) => (d.metadata.clone(), ResourceType::Deployment),
+            SupportedResources::StatefulSet(s) => (s.metadata.clone(), ResourceType::StatefulSet),
             SupportedResources::CronJob(c) => (c.metadata.clone(), ResourceType::CronJob),
             _ => unreachable!(),
         };
@@ -443,6 +446,48 @@ mod tests {
             labels.push(("skate.io/template-hash", h));
         }
         running("dpl-api-0.web", &labels, vec![("app", runtime("busybox"))])
+    }
+
+    #[test]
+    fn neat_statefulset_pod_is_its_template_as_a_pod() {
+        let mut r = fixed(
+            &crate::test_helpers::objects::statefulset_yaml("db", "web", 2, "").replace(
+                "    spec:\n",
+                "    metadata: {labels: {app: db}}\n    spec:\n",
+            ),
+        );
+        if let SupportedResources::StatefulSet(s) = &mut r {
+            s.metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert("skate.io/template-hash".to_string(), "t1".to_string());
+        }
+        let state = state_with(vec![record(&r)]);
+        let pod = running(
+            "sts-db-1.web",
+            &[
+                ("skate.io/name", "sts-db-1"),
+                ("skate.io/namespace", "web"),
+                ("skate.io/statefulset", "db"),
+                ("skate.io/replica", "1"),
+                ("skate.io/template-hash", "t1"),
+                ("app", "db"),
+            ],
+            vec![("app", runtime("busybox"))],
+        );
+        let neat = neat_pod(&state, &pod).unwrap();
+        assert_eq!(neat.metadata.name.as_deref(), Some("sts-db-1"));
+        assert_eq!(
+            neat.metadata.labels,
+            Some(BTreeMap::from([("app".to_string(), "db".to_string())]))
+        );
+        // its source is the StatefulSet: a pod of another template has none
+        let mut stale = pod.clone();
+        stale
+            .labels
+            .insert("skate.io/template-hash".to_string(), "t0".to_string());
+        let err = neat_pod(&state, &stale).unwrap_err();
+        assert!(err.contains("statefulset db.web"), "{err}");
     }
 
     #[test]

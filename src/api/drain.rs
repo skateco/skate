@@ -17,6 +17,7 @@ use k8s_openapi::api::core::v1::Pod;
 pub(crate) fn drain_scope() -> InfoScope {
     InfoScope::placing(&[
         ResourceType::Deployment,
+        ResourceType::StatefulSet,
         ResourceType::DaemonSet,
         ResourceType::CronJob,
         ResourceType::Pod,
@@ -75,12 +76,13 @@ fn pod_name(p: &PodmanPodInfo) -> NamespacedName {
     NamespacedName::from(p.name.as_str())
 }
 
-/// The object a pod on the node was applied as: its Deployment, DaemonSet or CronJob,
-/// else the pod itself.
+/// The object a pod on the node was applied as: its Deployment, StatefulSet, DaemonSet or
+/// CronJob, else the pod itself.
 fn owner(p: &PodmanPodInfo) -> (ResourceType, NamespacedName) {
     let ns = p.namespace();
     for (label, kind) in [
         (SkateLabels::Deployment, ResourceType::Deployment),
+        (SkateLabels::Statefulset, ResourceType::StatefulSet),
         (SkateLabels::Daemonset, ResourceType::DaemonSet),
         (SkateLabels::Cronjob, ResourceType::CronJob),
     ] {
@@ -295,7 +297,12 @@ pub(crate) async fn plan_drain(
     let pods = pods_on(&planned, node);
     let before = planned.clone();
     let (ops, failed) = scheduler.plan_all(conns, &mut planned, targets).await;
-    let (bad, ops): (Vec<_>, Vec<_>) = ops.into_iter().partition(|p| p.op.error.is_some());
+    let (bad, mut ops): (Vec<_>, Vec<_>) = ops.into_iter().partition(|p| p.op.error.is_some());
+    // a StatefulSet's pods move as an eviction moves them, without its ordering, so a
+    // pinned ordinal holds back no other (statefulsets design D5)
+    for op in ops.iter_mut() {
+        op.gate = None;
+    }
     let mut errors = vec![];
     for op in bad.iter().map(|p| &p.op).chain(failed.iter()) {
         let on_node = pinned_by(&before, &pods, node, op);
@@ -535,7 +542,7 @@ mod tests {
                 .lines()
                 .find_map(|l| l.strip_prefix("kind: "))
                 .unwrap_or("");
-            if !["Deployment", "DaemonSet", "Pod"].contains(&kind) {
+            if !["Deployment", "StatefulSet", "DaemonSet", "Pod"].contains(&kind) {
                 continue;
             }
             for n in state.nodes.iter_mut() {
@@ -775,6 +782,85 @@ mod tests {
         assert!(plan.ops.iter().any(
             |p| p.op.operation == OpType::Unchanged && p.op.resource.name().name == "dpl-api-1"
         ));
+    }
+
+    fn statefulset(replicas: u32, extra: &str) -> String {
+        crate::test_helpers::objects::statefulset_yaml("db", "web", replicas, extra)
+    }
+
+    #[tokio::test]
+    async fn a_statefulset_pod_moves_off_without_gates() {
+        let mut state = cluster(&["n1", "n2"]);
+        apply(&mut state, &statefulset(2, "")).await;
+        let n = node_of(&state, "sts-db-0");
+        let other = node_of(&state, "sts-db-1");
+        assert_ne!(n, other);
+        let plan = plan(&state, &n).await;
+        assert!(plan.pinned.is_empty() && plan.errors.is_empty());
+        assert_eq!(
+            ops_of(&plan),
+            [
+                (OpType::Delete, "sts-db-0".into(), n.clone()),
+                (OpType::Create, "sts-db-0".into(), other.clone()),
+            ]
+        );
+        assert!(plan.ops.iter().all(|p| p.gate.is_none()));
+        assert!(drain_scope().includes(&ResourceType::StatefulSet));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_statefulset_pod_holds_back_no_other() {
+        let mut state = cluster(&["n1"]);
+        let claims = format!(
+            "  volumeClaimTemplates:\n  - metadata: {{name: data}}\n    spec: {{storageClassName: {SKATE_LOCAL_CLASS}, accessModes: [ReadWriteOnce]}}\n"
+        );
+        apply(&mut state, &statefulset(2, &claims)).await;
+        // data-db-1 lost its home node, so its pod may go anywhere
+        for n in state.nodes.iter_mut() {
+            for r in n
+                .host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources
+                .iter_mut()
+                .filter(|r| r.name.name == "data-db-1")
+            {
+                let m = r.manifest.as_mut().unwrap();
+                m["metadata"]["annotations"]
+                    .as_mapping_mut()
+                    .unwrap()
+                    .remove(crate::storage::HOME_NODE_ANNOTATION);
+            }
+        }
+        let mut n2 = node_state("n2");
+        n2.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .pods = Some(vec![]);
+        state.nodes.push(n2);
+
+        let plan = plan(&state, "n1").await;
+        assert_eq!(plan.pinned.len(), 1, "{:?}", plan.lines(false));
+        assert_eq!(plan.pinned[0].what, "pod web/sts-db-0");
+        assert!(
+            plan.pinned[0].reason.contains("data-db-0"),
+            "{}",
+            plan.pinned[0].reason
+        );
+        assert_eq!(
+            ops_of(&plan),
+            [
+                (OpType::Delete, "sts-db-1".into(), "n1".into()),
+                (OpType::Create, "sts-db-1".into(), "n2".into()),
+            ]
+        );
+        assert!(plan.ops.iter().all(|p| p.gate.is_none()));
     }
 
     #[tokio::test]

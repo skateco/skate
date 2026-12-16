@@ -18,6 +18,7 @@ use super::pod::PodListItem;
 use super::pvc::PvcListItem;
 use super::secret::SecretListItem;
 use super::service::ServiceListItem;
+use super::statefulset::StatefulSetListItem;
 use crate::api;
 use crate::object_list_item::ObjectListItem;
 use crate::skate::ConfigFileArgs;
@@ -53,6 +54,9 @@ fn records() -> Vec<ObjectListItem> {
         ),
         format!(
             "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: agent, namespace: default}}\nspec:\n  selector: {{matchLabels: {{app: agent}}}}\n  template:\n    metadata: {{labels: {{app: agent}}}}\n{pod_spec}"
+        ),
+        format!(
+            "apiVersion: apps/v1\nkind: StatefulSet\nmetadata: {{name: db, namespace: web}}\nspec:\n  replicas: 2\n  selector: {{matchLabels: {{app: db}}}}\n  template:\n    metadata: {{labels: {{app: db}}}}\n{pod_spec}"
         ),
         "apiVersion: batch/v1\nkind: CronJob\nmetadata: {name: backup, namespace: web}\nspec:\n  schedule: \"0 * * * *\"\n  timeZone: Europe/Dublin\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers: [{name: app, image: busybox}]\n".to_string(),
         "apiVersion: v1\nkind: Service\nmetadata: {name: api, namespace: web}\nspec:\n  selector: {app: api}\n  ports: [{port: 80, targetPort: 8080}]\n".to_string(),
@@ -119,7 +123,7 @@ fn pod(
 
 fn pods() -> Vec<PodmanPodInfo> {
     use PodmanPodStatus::*;
-    use SkateLabels::{Cronjob, Daemonset, Deployment};
+    use SkateLabels::{Cronjob, Daemonset, Deployment, Statefulset};
     vec![
         pod(
             "api-1",
@@ -134,6 +138,13 @@ fn pods() -> Vec<PodmanPodInfo> {
             Degraded,
             &[(Deployment, "api")],
             &[("running", 1), ("exited", 5)],
+        ),
+        pod(
+            "sts-db-0",
+            "web",
+            Running,
+            &[(Statefulset, "db")],
+            &[("running", 0)],
         ),
         pod(
             "agent-node-1",
@@ -245,6 +256,14 @@ fn deployments() {
     check(
         "deployment",
         printed(summaries::<_, DeploymentListItem>(api::deployments)),
+    );
+}
+
+#[test]
+fn statefulsets() {
+    check(
+        "statefulset",
+        printed(summaries::<_, StatefulSetListItem>(api::statefulsets)),
     );
 }
 

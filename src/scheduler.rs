@@ -17,7 +17,7 @@ use crate::admin_session::{AdminSession, ClusterAdmin};
 use crate::gateway_session::NODE_CONCURRENCY;
 use crate::node_client::{NodeClient, NodeClients};
 use crate::scheduler::pod_scheduler::PodScheduler;
-pub(crate) use crate::scheduler::statefulset::Gate;
+pub(crate) use crate::scheduler::statefulset::{Gate, pod_ready};
 use crate::scheduler::volume_locality::{DEFAULT_VOLUME_SIZE, VolumeLocality};
 use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::system::podman::PodmanPodStatus;
