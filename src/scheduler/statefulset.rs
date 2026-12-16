@@ -145,7 +145,7 @@ enum Outcome {
     Unchanged,
     Missing,
     /// Its pod is replaced because it's broken: not running, on an unschedulable node, or
-    /// with a container whose health check doesn't pass.
+    /// with a container whose health check reports `unhealthy`.
     Repaired,
     /// Its running pod is replaced by a changed one.
     Replaced,
@@ -162,7 +162,7 @@ fn broken(pod: &PodmanPodInfo, schedulable: bool) -> bool {
             c.runtime
                 .as_ref()
                 .and_then(|r| r.health.as_deref())
-                .is_some_and(|h| h != "healthy")
+                .is_some_and(|h| h == "unhealthy")
         })
 }
 

@@ -76,7 +76,7 @@ enum Commands {
     #[command(long_about = "Remove unschedulable taint on a node")]
     Uncordon(UncordonArgs),
     #[command(
-        long_about = "Cordon a node and reschedule everything running on it: Deployments, StatefulSets, DaemonSets, CronJobs and bare pods. Pods that can't leave the node (eg a skate-local PVC lives there) keep running and make the command fail, unless --force stops them."
+        long_about = "Cordon a node and reschedule everything running on it: Deployments, StatefulSets, CronJobs and bare pods. DaemonSet pods keep running on the node. Pods that can't leave the node (eg a skate-local PVC lives there) keep running and make the command fail, unless --force stops them."
     )]
     Drain(DrainArgs),
     #[command(long_about = "Cluster actions")]

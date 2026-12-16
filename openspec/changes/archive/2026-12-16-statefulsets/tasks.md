@@ -42,4 +42,4 @@ Run tests with `SQLX_OFFLINE=true direnv exec . cargo test <filter>`. Run only t
 
 ## 7. Integration check
 
-- [ ] 7.1 On a sind cluster, run the e2e test, then scale the test StatefulSet 3→1→3, change its image, run `skate rollout restart`, and drain a node; verify each spec scenario by hand. Do not use the `home` context without confirmation from the user
+- [x] 7.1 On a sind cluster, run the e2e test, then scale the test StatefulSet 3→1→3, change its image, run `skate rollout restart`, and drain a node; verify each spec scenario by hand. Do not use the `home` context without confirmation from the user
