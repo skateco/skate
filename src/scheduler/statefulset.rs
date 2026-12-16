@@ -43,11 +43,11 @@ pub(crate) fn pod_ready(pod: &PodmanPodInfo) -> bool {
     pod.status == PodmanPodStatus::Running
         && !containers.is_empty()
         && containers.iter().all(|c| {
+            // without the inspected runtime (a failed inspect), its health is unknown
             c.status.eq_ignore_ascii_case("running")
                 && c.runtime
                     .as_ref()
-                    .and_then(|r| r.health.as_deref())
-                    .is_none_or(|h| h == "healthy")
+                    .is_some_and(|r| r.health.as_deref().is_none_or(|h| h == "healthy"))
         })
 }
 
@@ -144,9 +144,26 @@ fn replaces(sts: &StatefulSet, n: i32) -> bool {
 enum Outcome {
     Unchanged,
     Missing,
+    /// Its pod is replaced because it's broken: not running, on an unschedulable node, or
+    /// with a container whose health check doesn't pass.
+    Repaired,
+    /// Its running pod is replaced by a changed one.
     Replaced,
     Move,
     Error,
+}
+
+/// Whether a running pod is broken (see `Outcome::Repaired`). A container without a
+/// health status in the report counts as healthy.
+fn broken(pod: &PodmanPodInfo, schedulable: bool) -> bool {
+    !schedulable
+        || pod.status != PodmanPodStatus::Running
+        || pod.containers.iter().flatten().any(|c| {
+            c.runtime
+                .as_ref()
+                .and_then(|r| r.health.as_deref())
+                .is_some_and(|h| h != "healthy")
+        })
 }
 
 impl ScheduledOperation {
@@ -155,15 +172,6 @@ impl ScheduledOperation {
         self.gate = gate;
         self
     }
-}
-
-/// An ordinal's operations with only the first gated: the rest follow it as operations on
-/// the same pod do.
-fn gate_first(ops: Vec<ScheduledOperation>, gate: Option<Gate>) -> Vec<ScheduledOperation> {
-    ops.into_iter()
-        .enumerate()
-        .map(|(i, o)| o.gated(if i == 0 { gate.clone() } else { None }))
-        .collect()
 }
 
 impl DefaultScheduler {
@@ -321,7 +329,8 @@ impl DefaultScheduler {
             })
             .collect();
 
-        // scale-down, from the highest ordinal, each after the one above it is gone
+        // scale-down, from the highest ordinal, each after the one above it is gone;
+        // `chain` is what the next step waits for
         let mut extra: BTreeMap<i32, Vec<ScheduledOperation>> = BTreeMap::new();
         for (info, node) in state.locate_statefulset_pods(&me.name, &me.namespace) {
             let Some(n) = info
@@ -341,11 +350,10 @@ impl DefaultScheduler {
                 );
             }
         }
-        let mut above: Option<i32> = None;
+        let mut chain: Option<Gate> = None;
         for (n, deletes) in extra.into_iter().rev() {
-            let g = above.and_then(|a| gate(&pod_name(&me.name, a), false));
-            ops.extend(deletes.into_iter().map(|d| d.gated(g.clone())));
-            above = Some(n);
+            ops.extend(deletes.into_iter().map(|d| d.gated(chain.clone())));
+            chain = gate(&pod_name(&me.name, n), false);
         }
 
         // what plan_pod plans for each ordinal
@@ -354,6 +362,9 @@ impl DefaultScheduler {
             let pod = Self::statefulset_pod(state, &sts, &template_hash, n)?;
             let name = metadata_name(&pod);
             let running = state.locate_pods(&name.name, &name.namespace);
+            let is_broken = running
+                .first()
+                .is_some_and(|(info, node)| broken(info, node.schedulable()));
             let mut pod_ops = Self::plan_pod(state, &pod)?;
             let outcome = if pod_ops.iter().any(|o| o.error.is_some()) {
                 Outcome::Error
@@ -363,20 +374,24 @@ impl DefaultScheduler {
                 Outcome::Unchanged
             } else if running.is_empty() {
                 Outcome::Missing
+            } else if is_broken {
+                Outcome::Repaired
             } else {
                 Outcome::Replaced
             };
-            // OnDelete and ordinals below the partition keep a pod that still runs
+            // OnDelete and ordinals below the partition keep a changed pod that still
+            // runs; deletes of its duplicates on other nodes stay
             let outcome = match (outcome, running.first()) {
-                (Outcome::Replaced, Some((info, node)))
-                    if !replaces(&sts, n)
-                        && info.status == PodmanPodStatus::Running
-                        && node.schedulable() =>
-                {
-                    pod_ops = vec![
+                (Outcome::Replaced, Some((_, node))) if !replaces(&sts, n) => {
+                    let keep = node.node_name.clone();
+                    pod_ops.retain(|o| {
+                        o.operation == OpType::Delete
+                            && o.node.as_ref().is_some_and(|d| d.node_name != keep)
+                    });
+                    pod_ops.push(
                         ScheduledOperation::new(OpType::Unchanged, SupportedResources::Pod(pod))
                             .node((*node).clone()),
-                    ];
+                    );
                     Outcome::Unchanged
                 }
                 (o, _) => o,
@@ -384,30 +399,31 @@ impl DefaultScheduler {
             planned.push((n, outcome, pod_ops));
         }
 
-        // creates go up, each after the ordinal below it is ready (also an unchanged one)
-        let mut last: Option<i32> = None;
+        // missing and broken pods come up from the lowest ordinal, each after the one
+        // below it is ready (also an unchanged one), the first after the scale-down
         let mut rest = vec![];
         let mut replaced = vec![];
         for (n, outcome, pod_ops) in planned {
             match outcome {
-                Outcome::Missing => {
-                    let g = (n > 0)
-                        .then(|| gate(&pod_name(&me.name, n - 1), true))
-                        .flatten();
-                    ops.extend(gate_first(pod_ops, g));
-                    last = Some(n);
+                Outcome::Missing | Outcome::Repaired => {
+                    let g = match n {
+                        0 => chain.clone(),
+                        _ => gate(&pod_name(&me.name, n - 1), true),
+                    };
+                    ops.extend(pod_ops.into_iter().map(|o| o.gated(g.clone())));
+                    chain = gate(&pod_name(&me.name, n), true);
                 }
                 Outcome::Replaced => replaced.push((n, pod_ops)),
                 Outcome::Unchanged | Outcome::Move | Outcome::Error => rest.extend(pod_ops),
             }
         }
-        // replacements go down, each after the pod replaced (or created) before it is ready
+        // changed pods are replaced from the highest ordinal down, each after the step
+        // before it
         for (n, pod_ops) in replaced.into_iter().rev() {
-            let g = last
-                .filter(|l| *l != n)
-                .and_then(|l| gate(&pod_name(&me.name, l), true));
-            ops.extend(gate_first(pod_ops, g));
-            last = Some(n);
+            let own = pod_name(&me.name, n);
+            let g = chain.clone().filter(|c| c.pod.name != own);
+            ops.extend(pod_ops.into_iter().map(|o| o.gated(g.clone())));
+            chain = gate(&own, true);
         }
         ops.extend(rest);
 

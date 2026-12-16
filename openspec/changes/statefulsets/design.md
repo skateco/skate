@@ -76,6 +76,8 @@ Before `execute_plan` starts a gated operation:
 2. If one of them failed, or was reported as not run because of an error, the gated operation is reported as not run, with the reason "waits for <predecessor>".
 3. Otherwise it runs the readiness wait (D6) on the predecessor pod. This also covers an Unchanged predecessor, so a scale-up from 1 to 3 waits for pod 0 to be ready, and a second apply after a timeout does not skip the unready pod.
 
+Every operation of an ordinal carries the same gate. The executor keeps the result of each gate pod's readiness wait, so the ordinal's later operations reuse it: when the wait fails, none of the ordinal's operations runs. After a wait, the executor checks the write lease again.
+
 A gated operation whose predecessor is not in the plan at all (no operation for it) also gets the readiness wait. The executor releases its `NODE_CONCURRENCY` slot while it waits, and takes a slot again to run the operation.
 
 Move operations run in `run_moves`, after all stages. A StatefulSet ordinal that needs a Move is not gated and gates nothing. The next ordinal's gate checks the pod that is still at the old node. The README states that a volume move does not keep the order.
@@ -98,12 +100,12 @@ Alternative: the skatelet waits before it answers the apply. Rejected: a long ca
 
 The planner builds each ordinal's desired pod and runs `plan_pod` on it. It then sorts the ordinals by the result:
 
-- **Missing pod** (Create with no existing pod): with OrderedReady, gated on ordinal `n-1`. Creates go up from the lowest missing ordinal.
-- **Replaced pod** (Delete+Create from `plan_pod`: changed hash, `rollout restart`, pod not running, node not schedulable), RollingUpdate, ordinal ≥ partition: replacements go from the highest ordinal down. Each one is gated on the replacement above it. The first one is gated on the highest ordinal, which the last create made.
-- **Replaced pod, OnDelete or ordinal < partition**: if the pod runs on a schedulable node, the planner keeps it Unchanged. If its node is not schedulable or the pod is not running, the planner replaces it, so that OnDelete still heals a lost pod.
+- **Missing pod** (Create with no existing pod) and **broken pod** (replaced while it is not running, on an unschedulable node, or with a container whose health check does not pass): with OrderedReady, gated on ordinal `n-1`, and ordinal 0 on the last scale-down delete. These go up from the lowest ordinal, so a broken pod is repaired before a missing pod above it waits for it.
+- **Replaced pod** (Delete+Create from `plan_pod` for a pod that is not broken: changed hash, `rollout restart`), RollingUpdate, ordinal ≥ partition: replacements go from the highest ordinal down. Each one is gated on the step before it: the replacement above it, else the last create or repair, else the last scale-down delete.
+- **Replaced pod, OnDelete or ordinal < partition**: the planner keeps it Unchanged, and keeps the deletes of its duplicates on other nodes. A broken pod is repaired, so that OnDelete still heals a lost pod.
 - **Move**: as `plan_pod` returns it, not gated (D5).
 - **Info error** (cannot place): reported. With OrderedReady, the ordinals gated on it are reported as not run.
-- **Pod with ordinal ≥ replicas**: delete. Deletes go from the highest ordinal down, each after the one above it is gone. Scale-down runs before creates and replacements.
+- **Pod with ordinal ≥ replicas**: delete. Deletes go from the highest ordinal down, each after the one above it is gone. Scale-down runs before creates, repairs and replacements.
 
 `skate rollout restart statefulset/<name>` taints the pods as for a Deployment, and the planner then sees each pod as Replaced.
 

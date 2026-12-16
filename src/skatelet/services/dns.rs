@@ -368,12 +368,14 @@ impl<'a> DnsService<'a> {
                 .ok_or_else(|| anyhow!("no containers found while inspecting {}", containers_str))?
                 .iter()
                 .map(|c| {
-                    c["State"]["Health"]["Status"].as_str().unwrap_or(
-                        c["State"]["Status"].as_str().unwrap_or_else(|| {
+                    // `Healthcheck` in podman before 4.3
+                    c["State"]["Health"]["Status"]
+                        .as_str()
+                        .or(c["State"]["Healthcheck"]["Status"].as_str())
+                        .unwrap_or(c["State"]["Status"].as_str().unwrap_or_else(|| {
                             error!("{} failed to find health status", log_tag);
                             "unknown"
-                        }),
-                    )
+                        }))
                 })
                 .collect();
 

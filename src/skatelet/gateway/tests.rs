@@ -2016,7 +2016,7 @@ async fn a_version_3_client_is_told_both_versions() {
     )
     .unwrap();
     let s = run_with(&h.deps, &h.config, &bytes).await;
-    s.assert_rejected("protocol version mismatch: client 3, gateway 4");
+    s.assert_rejected("protocol version mismatch: client 3, gateway 5");
 }
 
 fn configmap_doc(value: &str, generation: i64) -> (String, String) {

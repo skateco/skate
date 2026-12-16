@@ -357,7 +357,7 @@ mod tests {
                 names: format!("sts-db-{n}.web-app"),
                 status: status.to_string(),
                 restart_count: None,
-                runtime: None,
+                runtime: Some(Default::default()),
             }]),
         };
         si.pods = Some(vec![pod(1, "exited"), pod(0, "running")]);

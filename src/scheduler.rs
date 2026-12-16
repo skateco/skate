@@ -2709,13 +2709,6 @@ impl DefaultScheduler {
                 .into());
             }
         }
-        if let SupportedResources::StatefulSet(sts) = &object {
-            for p in Self::template_pvcs(state, sts)? {
-                let name = metadata_name(&p);
-                let plan = Self::plan_pvc(state, &p, siblings_of(&name.namespace, &name.name))?;
-                result.extend(self.apply(plan, conns, state, quiet).await?);
-            }
-        }
         for pvc in Self::implicit_pvcs(state, &object)? {
             let SupportedResources::PersistentVolumeClaim(p) = &pvc else {
                 unreachable!()
@@ -2723,6 +2716,15 @@ impl DefaultScheduler {
             let name = metadata_name(p);
             let plan = Self::plan_pvc(state, p, siblings_of(&name.namespace, &name.name))?;
             result.extend(self.apply(plan, conns, state, quiet).await?);
+        }
+        // after the implicit ones, so a claim the template mounts directly holds a UID
+        // base each ordinal's own PVCs can take (statefulsets design D4)
+        if let SupportedResources::StatefulSet(sts) = &object {
+            for p in Self::template_pvcs(state, sts)? {
+                let name = metadata_name(&p);
+                let plan = Self::plan_pvc(state, &p, siblings_of(&name.namespace, &name.name))?;
+                result.extend(self.apply(plan, conns, state, quiet).await?);
+            }
         }
 
         let plan = match &object {
@@ -3017,6 +3019,8 @@ impl DefaultScheduler {
             let mut busy: Vec<ObjectStep> = vec![];
             let mut admin_running = false;
             let (ready_timeout, ready_poll) = self.ready_wait;
+            // what each gate pod's readiness wait found, for the pod's later operations
+            let mut readiness: HashMap<NamespacedName, Result<(), String>> = HashMap::new();
             loop {
                 // start every pending op that may start, in plan order
                 let mut waiting: Vec<ObjectStep> = vec![];
@@ -3048,7 +3052,20 @@ impl DefaultScheduler {
                             outcomes.insert(p.seq, Self::report_unrun(p.op.error(err)));
                             continue;
                         }
-                        if gate.ready {
+                        match (gate.ready, readiness.get(&gate.pod)) {
+                            (false, _) | (true, Some(Ok(()))) => {
+                                // passed: start it as an ungated op, on this same pass
+                                pending[i].gate = None;
+                                continue;
+                            }
+                            (true, Some(Err(err))) => {
+                                let p = pending.remove(i);
+                                outcomes.insert(p.seq, Self::report_unrun(p.op.error(err.clone())));
+                                continue;
+                            }
+                            (true, None) => {}
+                        }
+                        {
                             // holds its object, but no node slot, while it waits
                             let p = pending.remove(i);
                             busy.push(step.clone());
@@ -3112,6 +3129,11 @@ impl DefaultScheduler {
                             busy.remove(i);
                         }
                         let mut p = *p;
+                        if let Some(gate) = &p.gate {
+                            readiness.insert(gate.pod.clone(), ready.clone());
+                        }
+                        // a wait can take minutes: the lease may be gone by now
+                        let ready = ready.and(self.lease.check());
                         match ready {
                             Ok(()) => {
                                 p.gate = None;
@@ -8253,7 +8275,7 @@ volumes:
                 op(OpType::Create, "sts-db-1", "sts-db-0"),
                 op(OpType::Create, "sts-db-2", "sts-db-1"),
                 op(OpType::Delete, "sts-db-0", "sts-db-2"),
-                op(OpType::Create, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-0", "sts-db-2"),
             ]
         );
     }
@@ -8268,9 +8290,9 @@ volumes:
                 op(OpType::Delete, "sts-db-2", ""),
                 op(OpType::Create, "sts-db-2", ""),
                 op(OpType::Delete, "sts-db-1", "sts-db-2"),
-                op(OpType::Create, "sts-db-1", ""),
+                op(OpType::Create, "sts-db-1", "sts-db-2"),
                 op(OpType::Delete, "sts-db-0", "sts-db-1"),
-                op(OpType::Create, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-0", "sts-db-1"),
             ]
         );
     }
@@ -8340,7 +8362,7 @@ volumes:
                 op(OpType::Delete, "sts-db-1", ""),
                 op(OpType::Create, "sts-db-1", ""),
                 op(OpType::Delete, "sts-db-0", "sts-db-1"),
-                op(OpType::Create, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-0", "sts-db-1"),
             ]
         );
     }
@@ -8651,5 +8673,99 @@ volumes:
         let mut empty = reported_pod("p.web", None);
         empty.containers = Some(vec![]);
         assert!(!pod_ready(&empty));
+    }
+
+    // ---- review fixes ----
+
+    #[tokio::test]
+    async fn a_broken_pod_is_repaired_before_a_missing_one_above_it_is_created() {
+        let mut state = running_sts(&["node-1"], 1, "busybox", "").await;
+        for n in state.nodes.iter_mut() {
+            for p in n
+                .host_info
+                .as_mut()
+                .and_then(|h| h.system_info.as_mut())
+                .and_then(|s| s.pods.as_mut())
+                .into_iter()
+                .flatten()
+            {
+                p.status = PodmanPodStatus::Exited;
+            }
+        }
+        let ops = sts_ops(&mut state, &sts_yaml(2, "busybox", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-0", ""),
+                op(OpType::Create, "sts-db-1", "sts-db-0"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scale_down_runs_before_replacements() {
+        let mut state = running_sts(&["node-1"], 4, "busybox", "").await;
+        let ops = sts_ops(&mut state, &sts_yaml(2, "alpine", ""));
+        assert_eq!(
+            ops,
+            [
+                op(OpType::Delete, "sts-db-3", ""),
+                op(OpType::Delete, "sts-db-2", "sts-db-3!"),
+                op(OpType::Delete, "sts-db-1", "sts-db-2!"),
+                op(OpType::Create, "sts-db-1", "sts-db-2!"),
+                op(OpType::Delete, "sts-db-0", "sts-db-1"),
+                op(OpType::Create, "sts-db-0", "sts-db-1"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_templates_with_a_direct_implicit_claim_share_one_uid_base() {
+        let mut state = pvc_state(&["node-1"]);
+        let yaml = sts_yaml(2, "busybox", STS_CLAIMS).replace(
+            "      containers:",
+            "      volumes:\n      - {name: shared, persistentVolumeClaim: {claimName: shared}}\n      containers:",
+        );
+        let result = dry_apply(&mut state, &yaml).await;
+        assert!(result.failures().is_empty(), "{:?}", result.failures());
+        let base = uid_base_of(&state, "shared");
+        assert_eq!(uid_base_of(&state, "data-db-0"), base);
+        assert_eq!(uid_base_of(&state, "data-db-1"), base);
+    }
+
+    #[tokio::test]
+    async fn a_failed_gate_stops_every_operation_of_its_pod() {
+        let mut state = running_sts(&["node-1"], 2, "busybox", "").await;
+        // the replacement of pod 1 never becomes ready
+        let (conns, client) = gate_node(vec![reported_pod("sts-db-1.web", Some("starting"))]);
+        let result = gated_scheduler()
+            .schedule(
+                &conns,
+                &mut state,
+                fixed_up(&sts_yaml(2, "alpine", "")),
+                false,
+            )
+            .await
+            .unwrap();
+        let outcomes = pod_outcomes(&result);
+        let not_ready = Some("pod sts-db-1 not ready after 60ms".to_string());
+        assert_eq!(
+            outcomes,
+            [
+                ("sts-db-1".to_string(), None),
+                ("sts-db-1".to_string(), None),
+                ("sts-db-0".to_string(), not_ready.clone()),
+                ("sts-db-0".to_string(), not_ready),
+            ]
+        );
+        assert_eq!(applied_pods(&client), ["sts-db-1"]);
+        // one wait for the pod, not one for each operation
+        let waits = client
+            .calls()
+            .iter()
+            .filter(|(c, _)| c == "get_node_system_info")
+            .count();
+        assert!(waits <= 8, "{waits} readiness requests");
     }
 }

@@ -5,7 +5,8 @@
 Skate now runs StatefulSets. See "StatefulSets" in the README.
 
 Install the new `skate` and the new skatelet together. The skatelet protocol has a new
-resource kind, a container health field and a pod filter. An old skatelet rejects them.
+resource kind, a container health field and a pod filter, and its version is now 5. An old
+skatelet refuses the new `skate` with "protocol version mismatch".
 
 1. Install the new `skate`.
 2. Run `skate upgrade node <name>` on every node.
