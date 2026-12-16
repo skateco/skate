@@ -467,6 +467,34 @@ mod tests {
     }
 
     #[test]
+    fn postgres_example_parses() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/postgres/postgres.yaml"
+        );
+        let resources = read_manifests(vec![path.to_string()]).unwrap();
+        assert_eq!(resources.len(), 3);
+        for r in resources {
+            let r = r.fixup().unwrap();
+            crate::validation::validate_resource_names(&r).unwrap();
+        }
+    }
+
+    #[test]
+    fn postgres_cluster_example_parses() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/postgres/postgres-cluster.yaml"
+        );
+        let resources = read_manifests(vec![path.to_string()]).unwrap();
+        assert_eq!(resources.len(), 4);
+        for r in resources {
+            let r = r.fixup().unwrap();
+            crate::validation::validate_resource_names(&r).unwrap();
+        }
+    }
+
+    #[test]
     fn read_manifests_expands_list_items() {
         let yaml = r#"apiVersion: v1
 kind: List

@@ -1,0 +1,133 @@
+# PostgreSQL with streaming replication on skate.
+#
+# Pod postgres-0 is the primary. The other pods are read-only hot standbys
+# that copy the primary with pg_basebackup on first start.
+# There is no automatic failover.
+#
+# Before you apply:
+#   1. Set strong passwords in the Secret.
+#
+# Apply:  skate apply -f examples/postgres/postgres-cluster.yaml
+#
+# Writes: postgres-0.postgres.postgres-cluster.pod.cluster.skate:5432
+# Reads:  postgres.postgres-cluster.svc.cluster.skate:5432 (all pods)
+# A Service selects pods only by app.kubernetes.io/name, so no Service can
+# select the primary alone.
+#
+# Deleting the StatefulSet keeps the data. To remove it:
+#   skate delete pvc data-postgres-<n> -n postgres-cluster, for each pod n
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres
+  namespace: postgres-cluster
+stringData:
+  password: change-me
+  replication-password: change-me-too
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-scripts
+  namespace: postgres-cluster
+data:
+  start.sh: |
+    set -eu
+    ordinal="$(hostname)"
+    ordinal="${ordinal##*-}"
+    if [ "$ordinal" = 0 ]; then
+      cp /scripts/init-replication.sh /docker-entrypoint-initdb.d/
+    elif [ ! -s "$PGDATA/PG_VERSION" ]; then
+      mkdir -p "$PGDATA"
+      chown postgres:postgres "$PGDATA"
+      chmod 700 "$PGDATA"
+      until pg_isready -q -h "$PRIMARY_HOST" -U postgres; do sleep 2; done
+      PGPASSWORD="$REPLICATION_PASSWORD" gosu postgres \
+        pg_basebackup -h "$PRIMARY_HOST" -U replicator -D "$PGDATA" -R -X stream
+    fi
+    exec docker-entrypoint.sh postgres -c wal_keep_size=1GB
+  init-replication.sh: |
+    psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" \
+      -c "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '$REPLICATION_PASSWORD'"
+    echo "host replication replicator all scram-sha-256" >> "$PGDATA/pg_hba.conf"
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: postgres-cluster
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: docker.io/library/postgres:18
+        command: [sh, /scripts/start.sh]
+        env:
+        - name: PRIMARY_HOST
+          value: postgres-0.postgres.postgres-cluster.pod.cluster.skate
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres
+              key: password
+        - name: REPLICATION_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres
+              key: replication-password
+        ports:
+        - containerPort: 5432
+        # Gives a standby time to copy the primary.
+        startupProbe:
+          exec:
+            command: [pg_isready, -U, postgres]
+          periodSeconds: 10
+          failureThreshold: 30
+        livenessProbe:
+          exec:
+            command: [pg_isready, -U, postgres]
+          periodSeconds: 10
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql
+        - name: scripts
+          mountPath: /scripts
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+      volumes:
+      - name: scripts
+        configMap:
+          name: postgres-scripts
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: skate-local
+      resources:
+        requests:
+          storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: postgres-cluster
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+  - protocol: TCP
+    port: 5432
+    targetPort: 5432
