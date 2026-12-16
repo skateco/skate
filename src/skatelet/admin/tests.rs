@@ -395,6 +395,7 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "etc/systemd/system/skate-gateway@.service",
         "etc/systemd/system/skate-ipvsmon.service",
         "etc/systemd/system/skate-ipvsmon.timer",
+        "etc/systemd/system/skate-dns.service",
         "home/skate-deploy/.ssh/authorized_keys",
         "var/log/skate.log",
         "var/lib/skate/ingress/letsencrypt_storage",
@@ -418,6 +419,7 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "skate-routes.timer",
         "skate-gateway.socket",
         "skate-ipvsmon.timer",
+        "skate-dns.service",
     ] {
         assert!(s.enabled.contains(u) && s.active.contains(u), "{u}");
     }

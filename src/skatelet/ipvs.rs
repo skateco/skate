@@ -237,6 +237,7 @@ pub(crate) fn render_services_table() -> String {
     let br = POD_BRIDGE;
     let masq = VIP_MASQ_MARK;
     let pod = VIP_POD_MARK;
+    let dns = crate::node_spec::CLUSTER_DNS_IP;
     format!(
         "table ip {t}\ndelete table ip {t}\ntable arp {t}\ndelete table arp {t}\ntable ip {t} {{
 \tchain prerouting {{
@@ -258,6 +259,7 @@ table arp {t} {{
 \tchain input {{
 \t\ttype filter hook input priority filter; policy accept;
 \t\tarp operation request arp daddr ip {vip} drop
+\t\tarp operation request arp daddr ip {dns} drop
 \t}}
 }}
 "
@@ -1276,6 +1278,7 @@ table arp skate-services {
 \tchain input {
 \t\ttype filter hook input priority filter; policy accept;
 \t\tarp operation request arp daddr ip 10.30.0.0/16 drop
+\t\tarp operation request arp daddr ip 169.254.53.53 drop
 \t}
 }
 "

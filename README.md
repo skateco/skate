@@ -152,6 +152,36 @@ skate rollout restart deployment/<name> -n <namespace>
 `binaryData` isn't supported, and a ConfigMap's data is limited to 1 MiB. See
 [hack/test-configmap.yaml](./hack/test-configmap.yaml) for an example.
 
+### Cluster DNS
+
+Pods find Services and other pods by name:
+
+- `<service>.<namespace>.svc.cluster.skate`
+- `<pod>.<namespace>.pod.cluster.skate`
+
+Each node runs coredns on the address `169.254.53.53`, on the dummy interface `skate-dns`.
+`skate-dns.timer` adds the interface and the address again every 10 seconds if they are
+missing. The kernel must have the `dummy` module.
+Podman gives each new container this address as its nameserver. coredns answers the
+cluster names for all nodes. It sends other names to the resolvers in the node's
+`/etc/resolv.conf`. Short names such as `<service>.<namespace>` do not resolve.
+
+Podman adds the nameservers in a pod's `dnsConfig.nameservers` after `169.254.53.53`. If
+the node has a host firewall, allow UDP and TCP port 53 from the pod subnet to
+`169.254.53.53`.
+
+Know these limits:
+
+- The pods on a node have no other resolver. If coredns stops on the node, its pods
+  cannot resolve names.
+- The setting is in `/etc/containers/containers.conf`, so it applies to all podman
+  containers on the node, also to containers that skate does not manage.
+- coredns cannot start if another process listens on port 53 of all addresses. Then the
+  node also loses `cluster.skate` names on the host.
+- coredns reads the upstream resolvers when it starts. If the host's `/etc/resolv.conf`
+  changes, restart coredns. A host with systemd-resolved always names `127.0.0.53`, so
+  there this does not apply.
+
 ### Service virtual IPs
 
 Each Service gets one virtual IP from `10.30.0.0/16`. The IP is the same on every node, and
@@ -252,8 +282,9 @@ idmapped mounts, so mounting a host path never changes the ownership of host fil
 The policy is `/etc/skate/policy.yaml` on each node, owned by root. If the file is
 missing, the node uses the built-in default
 ([src/resources/default-policy.yaml](./src/resources/default-policy.yaml)): the `skate`
-namespace gets `hostNetwork` and the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
-host paths that coredns and the ingress need, and every other namespace gets nothing.
+namespace gets `hostNetwork`, the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
+host paths that coredns and the ingress need, and a read-only `/etc/resolv.conf` for
+coredns. Every other namespace gets nothing.
 
 To grant namespaces from cluster configuration, add a `policy` map to the cluster.
 Each value uses the policy grant fields shown below. These grants are merged with the
@@ -286,6 +317,8 @@ namespaces:
     hostNetwork: true
     hostPath:
       - prefix: /var/lib/skate/dns
+      - prefix: /etc/resolv.conf
+        readOnly: true
       - prefix: /var/lib/skate/ingress
   # node-exporter style monitoring: reads /proc, keeps its own user namespace
   monitoring:

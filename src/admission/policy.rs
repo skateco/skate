@@ -353,6 +353,10 @@ namespaces:
                         read_only: false
                     },
                     HostPathGrant {
+                        prefix: "/etc/resolv.conf".to_string(),
+                        read_only: true
+                    },
+                    HostPathGrant {
                         prefix: "/var/lib/skate/ingress".to_string(),
                         read_only: false
                     },
