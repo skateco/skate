@@ -2,8 +2,8 @@
 #
 # Before you apply:
 #   1. Set the Ingress host, and point that name at your nodes in your local DNS.
-#   2. Set trusted_proxies in the seed ConfigMap (http.json) to the network
-#      of your nodes.
+#   2. Set the first trusted_proxies range in the seed ConfigMap (http.json)
+#      to the network of your nodes.
 #   3. Set TZ to your time zone.
 #
 # Apply:  skate apply -f examples/homeassistant/homeassistant.yaml
@@ -45,10 +45,7 @@ data:
     automation: !include automations.yaml
     script: !include scripts.yaml
     scene: !include scenes.yaml
-  # The skate ingress proxies all requests to Home Assistant. Requests arrive
-  # from an address of a node, and a node can have more than one address.
-  # Set trusted_proxies to the network of your nodes. Each device in this
-  # range can set X-Forwarded-For, so keep the range as small as possible.
+  # Requests arrive from a node address or, on the same node, from the pod network.
   http.json: |
     {
       "version": 3,
@@ -58,7 +55,7 @@ data:
         "stable": {
           "server_port": 8123,
           "use_x_forwarded_for": true,
-          "trusted_proxies": ["192.168.1.0/24"],
+          "trusted_proxies": ["192.168.1.0/24", "20.0.0.0/8"],
           "cors_allowed_origins": ["https://cast.home-assistant.io"],
           "login_attempts_threshold": -1,
           "ip_ban_enabled": true,
