@@ -343,40 +343,42 @@ fn containers(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         )?;
     }
 
-    let registries = c.unqualified_search_registries.clone();
-    let short_name_mode = c.short_name_mode.clone();
-    h.ensure_edit("registries", "/etc/containers/registries.conf", |current| {
-        Some(edit_registries(
-            current.unwrap_or_default(),
-            &registries,
-            short_name_mode.as_deref(),
-        ))
-    })?;
+    h.ensure_dir(
+        "registries",
+        "/etc/containers/registries.conf.d",
+        Some(0o755),
+        Some(ROOT),
+    )?;
+    h.ensure_file(
+        "registries",
+        REGISTRIES_DROP_IN,
+        registries_drop_in(
+            &c.unqualified_search_registries,
+            c.short_name_mode.as_deref(),
+        )
+        .as_bytes(),
+        0o644,
+        ROOT,
+    )?;
     Ok(())
 }
 
-/// Adds `unqualified-search-registries` if no such setting exists, and replaces an
-/// existing (possibly commented) `short-name-mode` setting.
-fn edit_registries(current: &str, registries: &[String], short_name_mode: Option<&str>) -> String {
-    let mut out = current.to_string();
-    if !registries.is_empty()
-        && !out
-            .lines()
-            .any(|l| l.trim_start().starts_with("unqualified-search-registries"))
-    {
+/// Loaded after the distribution's drop-ins (Fedora's `00-vendor.conf` sets both keys),
+/// which override `/etc/containers/registries.conf`.
+const REGISTRIES_DROP_IN: &str = "/etc/containers/registries.conf.d/99-skate.conf";
+
+fn registries_drop_in(registries: &[String], short_name_mode: Option<&str>) -> String {
+    let mut out = String::new();
+    if !registries.is_empty() {
         let list = registries
             .iter()
             .map(|r| format!("\"{r}\""))
             .collect::<Vec<_>>()
             .join(", ");
-        // keys must come before any table, so prepend
-        out = format!("unqualified-search-registries = [{list}]\n{out}");
+        out.push_str(&format!("unqualified-search-registries = [{list}]\n"));
     }
     if let Some(mode) = short_name_mode {
-        let re = Regex::new(r"(?m)^#?short-name-mode\s?=.*$").unwrap();
-        out = re
-            .replace_all(&out, format!("short-name-mode=\"{mode}\"").as_str())
-            .into_owned();
+        out.push_str(&format!("short-name-mode = \"{mode}\"\n"));
     }
     out
 }
@@ -863,24 +865,14 @@ mod tests {
     }
 
     #[test]
-    fn registries_edit_prepends_search_and_sets_short_name_mode() {
-        let current =
-            "# comment\n#short-name-mode = \"enforcing\"\n[[registry]]\nlocation = \"x\"\n";
-        let out = edit_registries(current, &["docker.io".into()], Some("permissive"));
+    fn registries_drop_in_sets_search_and_short_name_mode() {
         assert_eq!(
-            out,
-            "unqualified-search-registries = [\"docker.io\"]\n# comment\nshort-name-mode=\"permissive\"\n[[registry]]\nlocation = \"x\"\n"
+            registries_drop_in(&["docker.io".into(), "quay.io".into()], Some("permissive")),
+            "unqualified-search-registries = [\"docker.io\", \"quay.io\"]\nshort-name-mode = \"permissive\"\n"
         );
-        // idempotent
         assert_eq!(
-            edit_registries(&out, &["docker.io".into()], Some("permissive")),
-            out
-        );
-        // an existing search setting is kept
-        let current = "unqualified-search-registries = [\"quay.io\"]\n";
-        assert_eq!(
-            edit_registries(current, &["docker.io".into()], None),
-            current
+            registries_drop_in(&["docker.io".into()], None),
+            "unqualified-search-registries = [\"docker.io\"]\n"
         );
     }
 }

@@ -4,10 +4,17 @@ ARG VERSION
 
 RUN dnf install -y \
     rsyslog  \
-    wget \
     keepalived && \
     # set registry short name mode to permissive
-    sed -i 's|^[\#]\?short-name-mode\s\?=.*|short-name-mode=\"permissive\"|g' /etc/containers/registries.conf && \
-    wget -O /tmp/install-skatelet.sh https://raw.githubusercontent.com/skateco/skate/refs/heads/main/hack/install-skatelet.sh && \
+    printf 'short-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-skate-short-name-mode.conf && \
+    curl -fsSL -o /tmp/install-skatelet.sh https://raw.githubusercontent.com/skateco/skate/${VERSION:-main}/hack/install-skatelet.sh && \
     DEBUG=1 INSTALL_PATH=/usr/sbin VERSION=$VERSION bash /tmp/install-skatelet.sh && \
-    ostree container commit
+    dnf clean all && \
+    rm -rf /tmp/* /run/dnf /var/log/* /var/cache/libdnf5 /var/cache/ldconfig/aux-cache /var/lib/dnf && \
+    printf '%s\n' \
+        'd /var/lib/net-snmp 0755 root root - -' \
+        'd /var/lib/net-snmp/cert_indexes 0755 root root - -' \
+        'd /var/lib/net-snmp/mib_indexes 0755 root root - -' \
+        'd /var/lib/rsyslog 0700 root root - -' \
+        > /usr/lib/tmpfiles.d/skate.conf && \
+    bootc container lint
