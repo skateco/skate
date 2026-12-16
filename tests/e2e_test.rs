@@ -260,6 +260,9 @@ async fn e2e_test() {
     test_movable_pvc_moves_off_a_cordoned_node()
         .await
         .expect("failed to move a skate-movable PVC off a cordoned node");
+    test_statefulset()
+        .await
+        .expect("failed to test a statefulset");
     test_delete_deployment_without_service()
         .await
         .expect("failed to delete a deployment without a service");
@@ -1239,6 +1242,104 @@ async fn test_delete_deployment_without_service() -> Result<(), anyhow::Error> {
 
     let (stdout, _) = skate("get", &["pods", "-n", "test-no-service"]).await?;
     assert_eq!(stdout.lines().skip(1).count(), 0, "{stdout}");
+    Ok(())
+}
+
+/// The line numbers in `apply_output` where pods `sts-db-0` .. `sts-db-{n-1}` of namespace
+/// `test-statefulset` were created, in ordinal order.
+fn statefulset_creates(apply_output: &str, n: usize) -> Vec<Option<usize>> {
+    (0..n)
+        .map(|i| {
+            let needle = format!("Pod sts-db-{i}.test-statefulset created on node ");
+            apply_output.lines().position(|l| l.contains(&needle))
+        })
+        .collect()
+}
+
+/// A StatefulSet's pods start in order with their stable names and hostnames, each has
+/// its own DNS record, and a replaced pod sees the data its predecessor wrote to its PVC
+/// (openspec change `statefulsets`).
+async fn test_statefulset() -> Result<(), anyhow::Error> {
+    let v1 = templated_manifest("test-statefulset.yaml", &[("%VERSION%", "v1")])?;
+    let (ok, out) = skate_status("apply", &["-f", &v1]).await?;
+    assert!(ok, "{out}");
+    let creates = statefulset_creates(&out, 3);
+    assert!(
+        creates.iter().all(Option::is_some) && creates.windows(2).all(|w| w[0] < w[1]),
+        "pods not created in order: {creates:?}\n{out}"
+    );
+
+    let (stdout, _) = skate("get", &["sts", "db", "-n", "test-statefulset"]).await?;
+    assert!(stdout.contains("3/3"), "{stdout}");
+    let (stdout, _) = skate("get", &["pvc", "-n", "test-statefulset"]).await?;
+    for i in 0..3 {
+        assert!(stdout.contains(&format!("data-db-{i}")), "{stdout}");
+    }
+
+    let logs = retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-statefulset", "statefulset/db"]).await?;
+        if (0..3).all(|i| stdout.contains(&format!("host=db-{i} version=v1"))) {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("not every pod logged yet: {}", stdout))
+        }
+    })
+    .await?;
+    assert!(logs.contains("line=db-1=v1"), "{logs}");
+
+    let results = retry_all_nodes(10, 1, |node: String| async move {
+        for i in 0..3 {
+            let name = format!("db-{i}.db.test-statefulset.pod.cluster.skate");
+            let (stdout, _) = skate("node-shell", &[&node, "--", "dig", "+short", &name]).await?;
+            let ips = stdout.trim().lines().count();
+            if ips != 1 {
+                return Err(anyhow!("{name}: expected 1 address, got {ips}: {stdout}"));
+            }
+        }
+        let (stdout, _) = skate(
+            "node-shell",
+            &[
+                &node,
+                "--",
+                "dig",
+                "+short",
+                "db.test-statefulset.pod.cluster.skate",
+            ],
+        )
+        .await?;
+        match stdout.trim().lines().count() {
+            3 => Ok(()),
+            n => Err(anyhow!(
+                "expected 3 addresses for the set, got {n}: {stdout}"
+            )),
+        }
+    })
+    .await;
+    assert!(results.iter().all(|r| r.is_ok()), "{:?}", results);
+
+    // a new version replaces the pods from the highest ordinal down, keeping their data
+    let v2 = templated_manifest("test-statefulset.yaml", &[("%VERSION%", "v2")])?;
+    let (ok, out) = skate_status("apply", &["-f", &v2]).await?;
+    assert!(ok, "{out}");
+    let creates = statefulset_creates(&out, 3);
+    assert!(
+        creates.iter().all(Option::is_some) && creates.windows(2).all(|w| w[0] > w[1]),
+        "pods not replaced from the highest ordinal down: {creates:?}\n{out}"
+    );
+    let logs = retry(20, 3, || async {
+        let (stdout, _) = skate("logs", &["-n", "test-statefulset", "statefulset/db"]).await?;
+        if (0..3).all(|i| stdout.contains(&format!("line=db-{i}=v2"))) {
+            Ok(stdout)
+        } else {
+            Err(anyhow!("not every pod logged v2 yet: {}", stdout))
+        }
+    })
+    .await?;
+    for i in 0..3 {
+        assert!(logs.contains(&format!("line=db-{i}=v1")), "{logs}");
+    }
+
+    skate_stdout("delete", &["namespace", "test-statefulset"]).await?;
     Ok(())
 }
 

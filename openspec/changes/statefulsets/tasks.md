@@ -37,8 +37,8 @@ Run tests with `SQLX_OFFLINE=true direnv exec . cargo test <filter>`. Run only t
 
 ## 6. Docs and example
 
-- [ ] 6.1 Document StatefulSets in `README.md` (names, hostname with `hostNetwork`, DNS records, PVCs kept, ordering, moves and drain without ordering, unsupported fields), and in `UPGRADING.md` the upgrade step and the `dns enable` change for Deployment pods; verify that the documented commands match the CLI help
-- [ ] 6.2 Add `tests/manifests/test-statefulset.yaml` (3 replicas, a volume claim template, a health check) and an e2e test in `tests/e2e_test.rs` that checks pod names, the ordered start, the per-pod DNS record from another pod, and that a recreated pod sees its PVC data; verify that `cargo build --tests` compiles it
+- [x] 6.1 Document StatefulSets in `README.md` (names, hostname with `hostNetwork`, DNS records, PVCs kept, ordering, moves and drain without ordering, unsupported fields), and in `UPGRADING.md` the upgrade step and the `dns enable` change for Deployment pods; verify that the documented commands match the CLI help
+- [x] 6.2 Add `tests/manifests/test-statefulset.yaml` (3 replicas, a volume claim template, a health check) and an e2e test in `tests/e2e_test.rs` that checks pod names, the ordered start, the per-pod DNS record from another pod, and that a recreated pod sees its PVC data; verify that `cargo build --tests` compiles it
 
 ## 7. Integration check
 

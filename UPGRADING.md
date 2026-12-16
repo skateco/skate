@@ -1,5 +1,20 @@
 # Upgrading
 
+## StatefulSets
+
+Skate now runs StatefulSets. See "StatefulSets" in the README.
+
+Install the new `skate` and the new skatelet together. The skatelet protocol has a new
+resource kind, a container health field and a pod filter. An old skatelet rejects them.
+
+1. Install the new `skate`.
+2. Run `skate upgrade node <name>` on every node.
+
+A pod's DNS record now resolves only when each of its containers is healthy, also for
+Deployment and DaemonSet pods. Before, a bug turned the record on at the first check,
+while a health check was still `starting`. A container whose health check fails keeps
+its pod's record off. Skate now checks for up to 5 minutes, not 1 minute.
+
 ## Services select host-network pods
 
 A Service can now select a `hostNetwork` pod. Before, such a pod got no DNS record, so the

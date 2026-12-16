@@ -42,6 +42,7 @@ You can deploy:
 
 - Pods
 - Deployments
+- StatefulSets
 - DaemonSets
 - CronJobs
 - Ingress
@@ -134,6 +135,61 @@ following the Deployment's strategy. Replicas that mount PVCs stay with their vo
 - Keepalived
 - Systemd
 
+### StatefulSets
+
+A StatefulSet gives each pod a stable identity. Pod `n` of StatefulSet `db` in namespace
+`web` has:
+
+- the skate pod name `sts-db-<n>` (`skate get pods`, `skate logs pod/sts-db-<n>`)
+- the hostname `db-<n>`, except with `hostNetwork: true`, where the pod has the node's hostname
+- the DNS name `db-<n>.db.web.pod.cluster.skate`
+- its own PVC for each entry in `volumeClaimTemplates`, named `<template>-db-<n>`
+
+`db.web.pod.cluster.skate` returns the addresses of all pods of `db`. A pod's names resolve
+only when its containers are healthy. When skate creates a pod again, the pod keeps its
+name, hostname and PVCs. Each PVC has its own home node, so pod `db-1` follows its own
+volume. A claim that the pod template mounts directly is shared as in a Deployment: one
+PVC, one volume for each pod, one home node.
+
+Skate keeps the PVCs of a StatefulSet when it scales down and when you delete it. A pod
+that comes back mounts its old PVC. To remove the data, run `skate delete pvc`.
+
+With the default `podManagementPolicy: OrderedReady`, skate keeps the pods in order:
+
+- It creates pod `n` only when pod `n-1` is ready. A pod is ready when it runs and each
+  container runs and is healthy. A container without a health check is ready when it runs.
+  Podman runs `livenessProbe` and `startupProbe` as health checks. It ignores
+  `readinessProbe`.
+- If a pod is not ready after 5 minutes, the apply fails and skate does not create the
+  pods above it. The next apply waits for that pod again.
+- Scale-down removes pods from the highest ordinal down, one at a time.
+- `updateStrategy: RollingUpdate` (the default) replaces changed pods from the highest
+  ordinal down. Each replacement must be ready before skate replaces the next pod.
+  `rollingUpdate.partition: <p>` keeps the pods below `p` as they are.
+- `updateStrategy: OnDelete` does not replace a changed pod that runs. It creates missing
+  pods, and replaces pods that stopped or whose node is cordoned.
+
+`podManagementPolicy: Parallel` turns the ordering and the readiness wait off.
+
+`skate rollout restart statefulset/<name>` replaces the pods as a rolling update does.
+`skate drain` moves the pods without the ordering, so a pod that cannot leave the node
+does not hold back the others. A pod that moves with a `skate-movable` volume also moves
+without the ordering.
+
+While skate waits for a pod, it holds the cluster's write lease. Another `skate apply`
+or the web UI waits up to 2 minutes for the lease, then fails.
+
+Skate rejects `ordinals.start` other than `0`. It uses the StatefulSet's name in the
+hostname and DNS name, not `serviceName`, and it has no headless Services. It ignores
+`minReadySeconds`. It prints a warning for
+`persistentVolumeClaimRetentionPolicy: Delete` and keeps the PVCs.
+
+```shell
+skate get sts -n web
+skate describe statefulset db -n web
+skate delete statefulset db -n web
+```
+
 ### ConfigMaps
 
 ConfigMaps are copied to every node. A pod can use the ConfigMaps of its own namespace
@@ -157,7 +213,8 @@ skate rollout restart deployment/<name> -n <namespace>
 Pods find Services and other pods by name:
 
 - `<service>.<namespace>.svc.cluster.skate`
-- `<pod>.<namespace>.pod.cluster.skate`
+- `<app>.<namespace>.pod.cluster.skate`, for the pods of a Deployment, StatefulSet or DaemonSet
+- `<app>-<n>.<app>.<namespace>.pod.cluster.skate`, for pod `n` of a StatefulSet
 
 Each node runs coredns on the address `169.254.53.53`, on the dummy interface `skate-dns`.
 `skate-dns.timer` adds the interface and the address again every 10 seconds if they are
@@ -508,7 +565,8 @@ container root onto another host account.
 
 Each PVC is backed by its own podman volume, `skate-<namespace>_<claim>`, so the same
 claim name in two namespaces never shares data. Each Deployment replica gets its own,
-`skate-<namespace>_<claim>_<replica>`. Volumes carry the labels `skate.io/namespace`,
+`skate-<namespace>_<claim>_<replica>`. A StatefulSet's claim templates make one PVC for
+each pod (see StatefulSets). Volumes carry the labels `skate.io/namespace`,
 `skate.io/claim` and `skate.io/uid-base`. A pod can only mount volumes of its own
 namespace.
 
@@ -569,7 +627,7 @@ unhealthy nodes, a failed refresh, and pods that have failed or stopped (other t
 CronJob's finished runs), each linking to its page.
 
 Each kind has its own page, reached from the sidebar's groups: Cluster (Overview, Nodes), Workloads
-(Deployments, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs)
+(Deployments, StatefulSets, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs)
 and Config (ConfigMaps, and Secrets by name and key, never their values). Each shows the
 same columns as `skate get`, with statuses as coloured chips. A namespace filter in the
 header applies to every page (on the overview, to the pod and workload counts); like `skate get`, it hides skate's own `skate` namespace
@@ -595,7 +653,7 @@ Each name in a list opens its detail page: a card with its fields, labels and ac
 the parts of its kind from its manifest (containers and volumes, a Service's ports, an
 Ingress's rules, or a ConfigMap's key names), for a workload or PVC the pods behind it and
 the node each runs on, and its manifest as applied (as `skate get -o yaml --neat` prints
-it), closed until you open it. Secrets have no detail page. Pods, Deployments, DaemonSets and CronJobs
+it), closed until you open it. Secrets have no detail page. Pods, Deployments, StatefulSets, DaemonSets and CronJobs
 also show their logs live, like `skate logs -f`, with the node each line came from: pause
 to read, start from more history, or download what's arrived. Leaving the page ends the
 stream on the nodes; up to 8 streams can be open at once. The header shows when a page
@@ -610,10 +668,10 @@ The UI can also make everyday changes, each the same as its CLI command:
 - **Cordon** or **Uncordon** a node, from the Nodes page (`skate cordon`/`uncordon`).
 - **Drain** a node (`skate drain`). The confirm step shows the plan, and a force option
   stops pods that can't leave the node.
-- **Restart** a Deployment or DaemonSet (`skate rollout restart`).
+- **Restart** a Deployment, StatefulSet or DaemonSet (`skate rollout restart`).
 - **Run now** a CronJob (`skate create job --from cronjob/<name>`). It starts the run
   and doesn't wait for it to finish.
-- **Delete** a Deployment, DaemonSet, CronJob, Service, Ingress, ConfigMap or PVC
+- **Delete** a Deployment, StatefulSet, DaemonSet, CronJob, Service, Ingress, ConfigMap or PVC
   (`skate delete`). As with the CLI, a PVC that a pod mounts isn't deleted.
 
 Every action asks you to confirm it first, in a dialog naming the cluster; a delete also needs the
@@ -623,7 +681,7 @@ doesn't stop one that has started. A restart's scheduler output prints in the te
 running `skate ui`.
 
 Each list is also available as JSON at `/api/<kind>` (`nodes`, `pods`, `deployments`,
-`daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
+`statefulsets`, `daemonsets`, `cronjobs`, `services`, `ingresses`, `pvcs`, `secrets`, `configmaps`), with
 an optional `?namespace=`, and the overview's figures at `/api/overview`.
 
 Building skate from source needs Node.js and npm: the UI's frontend dependencies come from
@@ -650,7 +708,7 @@ prints `NodeMetrics`; neither prints Pods, and `skate get` never shows usage.
 ## Exporting resources
 
 `skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
-PVCs, Secrets, ClusterIssuers, Services, Deployments, DaemonSets, CronJobs and Ingresses.
+PVCs, Secrets, ClusterIssuers, Services, Deployments, StatefulSets, DaemonSets, CronJobs and Ingresses.
 With `-o yaml` it prints one document per resource, in the order apply needs them.
 
 ```shell
@@ -677,7 +735,7 @@ skate get pod dpl-api-0 -n web -o yaml --neat # the manifest it was declared wit
 
 Without `--neat`, a pod's image, command, args and working directory come from the
 container runtime. Everything else is filled in from the pod's source: the Pod you
-applied, or the template of the Deployment, DaemonSet or CronJob that created it. With
+applied, or the template of the Deployment, StatefulSet, DaemonSet or CronJob that created it. With
 `--neat`, skate prints that source as a Pod named after the running one, without
 skate's additions. It fails for a pod whose source can't be found or no longer matches
 it, for example one left over from an older Deployment template, or one created before
