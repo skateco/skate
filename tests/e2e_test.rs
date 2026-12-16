@@ -1269,8 +1269,16 @@ async fn test_statefulset() -> Result<(), anyhow::Error> {
         "pods not created in order: {creates:?}\n{out}"
     );
 
-    let (stdout, _) = skate("get", &["sts", "db", "-n", "test-statefulset"]).await?;
-    assert!(stdout.contains("3/3"), "{stdout}");
+    // the apply waits for each pod but the last to be ready
+    retry(20, 2, || async {
+        let (stdout, _) = skate("get", &["sts", "db", "-n", "test-statefulset"]).await?;
+        if stdout.contains("3/3") {
+            Ok(())
+        } else {
+            Err(anyhow!("not every pod is ready yet: {}", stdout))
+        }
+    })
+    .await?;
     let (stdout, _) = skate("get", &["pvc", "-n", "test-statefulset"]).await?;
     for i in 0..3 {
         assert!(stdout.contains(&format!("data-db-{i}")), "{stdout}");
