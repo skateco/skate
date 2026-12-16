@@ -118,7 +118,7 @@ It SHALL update after each refresh like the lists. Secrets SHALL NOT have a deta
 - **THEN** it gets 404 and no Secret data
 
 ### Requirement: Live logs
-The detail pages of pods, Deployments, DaemonSets and CronJobs SHALL offer the object's
+The detail pages of pods, Deployments, StatefulSets, DaemonSets and CronJobs SHALL offer the object's
 logs, streamed live as `skate logs -f` streams them, starting only when the user asks to
 show them and stopping when they hide them. Each line SHALL show the node it came
 from. The user SHALL be able to choose how many recent lines to start with, to pause and
@@ -200,9 +200,9 @@ Every page's title and every JSON response SHALL name the cluster its data came 
 The UI SHALL offer these actions, and no others:
 - cordon or uncordon on each node, whichever applies to its current state
 - drain on each node
-- restart on Deployments and DaemonSets
+- restart on Deployments, StatefulSets and DaemonSets
 - run now on CronJobs
-- delete on Deployments, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps and PVCs
+- delete on Deployments, StatefulSets, DaemonSets, CronJobs, Services, Ingresses, ConfigMaps and PVCs
 
 Each action SHALL do what the matching CLI command does: `skate cordon`/`uncordon`,
 `skate drain`, `skate rollout restart`, `skate create job --from cronjob/<name>`, and
@@ -279,7 +279,7 @@ Actions SHALL be `POST` requests, accepted only with the session cookie and a sa
 - **THEN** it is refused with 403 and nothing changes
 
 ### Requirement: One page per resource kind
-The UI SHALL give each kind its own page, with its own URL, listing the same objects and the same columns as `skate get` for that kind, from the latest snapshot. The kinds are Nodes, Deployments, DaemonSets, CronJobs, Pods, Services, Ingresses, PVCs, ConfigMaps and Secrets.
+The UI SHALL give each kind its own page, with its own URL, listing the same objects and the same columns as `skate get` for that kind, from the latest snapshot. The kinds are Nodes, Deployments, StatefulSets, DaemonSets, CronJobs, Pods, Services, Ingresses, PVCs, ConfigMaps and Secrets.
 
 #### Scenario: Deployments page
 - **WHEN** the user opens the Deployments page for a cluster running Deployment `api` with two ready pods
@@ -289,12 +289,16 @@ The UI SHALL give each kind its own page, with its own URL, listing the same obj
 - **WHEN** the user opens the Pods page for that cluster
 - **THEN** both pods are listed with their status, restarts and the node each runs on
 
+#### Scenario: StatefulSets page
+- **WHEN** the user opens the StatefulSets page for a cluster running StatefulSet `db` with 2 of 3 pods ready
+- **THEN** the page lists `db` with ready count `2/3`, and no other kind's table
+
 #### Scenario: Empty kind
 - **WHEN** a kind has no objects in the selected namespace
 - **THEN** its page says so instead of showing an empty table
 
 ### Requirement: Sidebar navigation
-Every page SHALL show a sidebar grouping the pages under Cluster (Overview, Nodes), Workloads (Deployments, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs) and Config (ConfigMaps, Secrets). The link to the current page SHALL be marked as current, and following a link SHALL keep the selected namespace.
+Every page SHALL show a sidebar grouping the pages under Cluster (Overview, Nodes), Workloads (Deployments, StatefulSets, DaemonSets, CronJobs, Pods), Network (Services, Ingresses), Storage (PVCs) and Config (ConfigMaps, Secrets). The link to the current page SHALL be marked as current, and following a link SHALL keep the selected namespace.
 
 #### Scenario: Current page marked
 - **WHEN** the user is on the Services page
@@ -446,7 +450,7 @@ With JavaScript, each column header of a list SHALL sort its rows when chosen, a
 - **THEN** the list is still sorted by RESTARTS
 
 ### Requirement: Detail page sections
-Below its card, a detail page SHALL show the parts of its kind read from the applied manifest: containers and volumes for workloads and pods, ports for a Service, rules for an Ingress, and key names without values for a ConfigMap. It SHALL show the pods behind a Deployment, DaemonSet or CronJob, and the pods mounting a PVC, with the node each runs on. Last, it SHALL show the manifest as applied (as `skate get <kind> <name> -o yaml --neat` prints it), collapsed until opened.
+Below its card, a detail page SHALL show the parts of its kind read from the applied manifest: containers and volumes for workloads and pods, ports for a Service, rules for an Ingress, and key names without values for a ConfigMap. It SHALL show the pods behind a Deployment, StatefulSet, DaemonSet or CronJob, and the pods mounting a PVC, with the node each runs on. Last, it SHALL show the manifest as applied (as `skate get <kind> <name> -o yaml --neat` prints it), collapsed until opened.
 
 #### Scenario: Service ports
 - **WHEN** the user opens the detail page of Service `api` with port 80 targeting 8080
