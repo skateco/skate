@@ -145,7 +145,7 @@ enum Outcome {
     Unchanged,
     Missing,
     /// Its pod is replaced because it's broken: not running, on an unschedulable node, or
-    /// with a container whose health check doesn't pass.
+    /// with a container whose health check reports `unhealthy`.
     Repaired,
     /// Its running pod is replaced by a changed one.
     Replaced,

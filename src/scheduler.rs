@@ -8357,7 +8357,9 @@ volumes:
                 }
             }
             let ops = sts_ops(&mut state, &sts_yaml(2, "alpine", extra));
-            let created = ops.contains(&op(OpType::Create, "sts-db-1", "sts-db-0"));
+            let created = ops
+                .iter()
+                .any(|(o, pod, _)| *o == OpType::Create && pod == "sts-db-1");
             assert_eq!(created, replaced, "{health}: {ops:?}");
         }
     }

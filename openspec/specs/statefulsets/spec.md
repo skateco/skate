@@ -124,12 +124,22 @@ With `updateStrategy` absent or `RollingUpdate`, a change to the pod template SH
 - **THEN** skate replaces the pods as a rolling update does
 
 ### Requirement: OnDelete update strategy
-With `updateStrategy: OnDelete`, a change to the pod template SHALL NOT replace pods that run on a schedulable node. Skate SHALL create the missing pods, and replace pods that do not run or whose node is not schedulable, with the new template.
+With `updateStrategy: OnDelete`, a change to the pod template SHALL NOT replace pods that run on a schedulable node and have no container whose health check reports `unhealthy`. Skate SHALL create the missing pods, and replace with the new template the pods that do not run, whose node is not schedulable, or that have such a container. A health check that is still `starting` SHALL NOT cause a replacement.
 
 #### Scenario: Pod removed by the user
 - **GIVEN** StatefulSet `web/db` with `updateStrategy: OnDelete` runs 2 pods, and the user changed its image and applied
 - **WHEN** the user deletes pod `sts-db-1` and applies again
 - **THEN** the new `sts-db-1` has the new image, and `sts-db-0` keeps the old image
+
+#### Scenario: Unhealthy pod
+- **GIVEN** StatefulSet `web/db` with `updateStrategy: OnDelete` runs 2 pods, and the health check of `sts-db-1` reports `unhealthy`
+- **WHEN** the user changes the image and applies
+- **THEN** `sts-db-1` is replaced with the new image, and `sts-db-0` keeps the old image
+
+#### Scenario: Starting pod
+- **GIVEN** StatefulSet `web/db` with `updateStrategy: OnDelete` runs 2 pods, and the health check of `sts-db-1` is still `starting`
+- **WHEN** the user changes the image and applies
+- **THEN** both pods keep the old image
 
 ### Requirement: Unsupported fields are rejected
 Skate SHALL reject a StatefulSet that sets `ordinals.start` to a value other than `0`, sets an unknown `podManagementPolicy` or `updateStrategy.type`, or has a name too long for the hostname `<name>-<n>` (63 characters), and SHALL name the field. Skate SHALL show a warning for `persistentVolumeClaimRetentionPolicy` with a `Delete` value, and SHALL keep the PVCs.

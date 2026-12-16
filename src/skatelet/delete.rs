@@ -618,6 +618,27 @@ mod tests {
     use crate::test_helpers::deps::TestDeps;
     use k8s_openapi::api::core::v1::Pod;
 
+    #[test]
+    fn every_kind_skate_deletes_by_name_is_accepted() {
+        // `skate delete` and the web UI send these, as `remove_resource` spells them
+        for kind in [
+            ResourceType::Deployment,
+            ResourceType::DaemonSet,
+            ResourceType::StatefulSet,
+            ResourceType::Ingress,
+            ResourceType::CronJob,
+            ResourceType::Secret,
+            ResourceType::ConfigMap,
+            ResourceType::Service,
+            ResourceType::ClusterIssuer,
+            ResourceType::Namespace,
+            ResourceType::PersistentVolumeClaim,
+        ] {
+            let kind = kind.to_string().to_lowercase();
+            assert!(DeleteArgs::named(&kind, "a", "b").is_ok(), "{kind}");
+        }
+    }
+
     fn delete_namespace_args(ns: &str) -> DeleteArgs {
         DeleteArgs::named("namespace", ns, ns).unwrap()
     }
