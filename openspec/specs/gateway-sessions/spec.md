@@ -22,11 +22,15 @@ After a session's hello, the gateway SHALL handle requests one at a time in the 
 - **THEN** the gateway ends the session without an error status
 
 ### Requirement: Streaming and body requests end their session
-A request that reads further input or streams until stopped (logs, volume import, volume send, transfer probe) SHALL be the last request of its session.
+A request that reads further input or streams until stopped (logs, volume import, volume send, transfer probe, lease) SHALL be the last request of its session.
 
 #### Scenario: Logs after an apply
 - **WHEN** a session sends an apply and then a logs request
 - **THEN** both are handled and the session ends after the logs request
+
+#### Scenario: Lease
+- **WHEN** a session sends a lease request
+- **THEN** the session holds the lease until it ends, and nothing it sends is read as a request
 
 ### Requirement: The CLI reuses one session per node
 While one `skate` command runs, its apply and delete requests to a node SHALL go over one gateway session to that node, sent one at a time. If the session has ended before a request is sent, the CLI SHALL open a new one and send the request there. A request whose session fails after the request was sent SHALL be reported as failed, not resent.
@@ -40,8 +44,23 @@ While one `skate` command runs, its apply and delete requests to a node SHALL go
 - **THEN** the CLI opens a new session and the request succeeds
 
 ### Requirement: Protocol version
-The hello SHALL carry protocol version 2. A gateway SHALL reject a hello with another version, and the CLI SHALL report it, as for any version mismatch today.
+The hello SHALL carry protocol version 4. A gateway SHALL reject a hello with another version, and the CLI SHALL report it, as for any version mismatch today.
 
 #### Scenario: Old CLI, new node
-- **WHEN** a CLI speaking version 1 connects to an upgraded node
+- **WHEN** a CLI speaking version 3 connects to an upgraded node
 - **THEN** the request fails with a protocol version mismatch naming both versions
+
+### Requirement: Delete records a tombstone when asked, and tombstones can be forgotten
+A delete request with `tombstone` set SHALL record a tombstone for the object at that generation, by the session's deployer, after the delete succeeds. A delete request without it SHALL record none. A forget-tombstones request SHALL remove the tombstones it names. Info responses SHALL include the node's tombstones for the kinds in their scope.
+
+#### Scenario: User delete
+- **WHEN** a session sends a delete of ConfigMap `web/cfg` with `tombstone` 4
+- **THEN** the node removes `web/cfg` and reports a tombstone for it at generation 4
+
+#### Scenario: Forgetting tombstones
+- **WHEN** a session sends a forget-tombstones request naming ConfigMap `web/cfg`
+- **THEN** the node no longer reports a tombstone for `web/cfg`
+
+#### Scenario: Scheduler delete
+- **WHEN** a session sends a delete of a pod without `tombstone`
+- **THEN** the pod is removed and no tombstone is reported

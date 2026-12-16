@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Needs attention
-The overview SHALL list what needs attention: unhealthy nodes with their message, the latest refresh error, nodes that didn't connect, objects whose copies disagree between nodes, nodes of the shown cluster without a pinned SSH host key, and pods that have failed, are degraded, or have stopped without belonging to a CronJob. Each item SHALL link to its page where it has one.
+The overview SHALL list what needs attention: unhealthy nodes with their message, the latest refresh error, nodes that didn't connect, objects whose copies disagree between nodes, deleted objects still on a node, nodes of the shown cluster without a pinned SSH host key, and pods that have failed, are degraded, or have stopped without belonging to a CronJob. Each item SHALL link to its page where it has one.
 
 #### Scenario: Problems are listed
 - **WHEN** node `n2` is unhealthy and pod `web-1` has status Error
@@ -17,12 +17,16 @@ The overview SHALL list what needs attention: unhealthy nodes with their message
 - **WHEN** Deployment `web/api` is at generation 4 on two nodes with different content
 - **THEN** the list names `web/api`, says which nodes differ and to apply it again, and links to its page
 
+#### Scenario: Deleted copy still on a node
+- **WHEN** Deployment `web/api` was deleted while `n3` was offline and `n3` still holds it
+- **THEN** the list names `web/api`, says it was deleted, by whom and when, that it is still on `n3`, and to delete it again or apply it
+
 #### Scenario: Unpinned host keys
 - **WHEN** nodes `n1` and `n2` have no `host_key` in the config
 - **THEN** the list names both and says to run `skate cluster pin-host-keys`
 
 #### Scenario: Nothing wrong
-- **WHEN** every node is healthy and pinned, every object's copies agree and no pod has a problem
+- **WHEN** every node is healthy and pinned, every object's copies agree, no deleted object is left on a node and no pod has a problem
 - **THEN** the overview says nothing needs attention
 
 ### Requirement: Overview follows the namespace filter
