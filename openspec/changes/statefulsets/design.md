@@ -100,7 +100,7 @@ Alternative: the skatelet waits before it answers the apply. Rejected: a long ca
 
 The planner builds each ordinal's desired pod and runs `plan_pod` on it. It then sorts the ordinals by the result:
 
-- **Missing pod** (Create with no existing pod) and **broken pod** (replaced while it is not running, on an unschedulable node, or with a container whose health check does not pass): with OrderedReady, gated on ordinal `n-1`, and ordinal 0 on the last scale-down delete. These go up from the lowest ordinal, so a broken pod is repaired before a missing pod above it waits for it.
+- **Missing pod** (Create with no existing pod) and **broken pod** (replaced while it is not running, on an unschedulable node, or with a container whose health check reports `unhealthy`; a pod whose check is still `starting` is not broken): with OrderedReady, gated on ordinal `n-1`, and ordinal 0 on the last scale-down delete. These go up from the lowest ordinal, so a broken pod is repaired before a missing pod above it waits for it.
 - **Replaced pod** (Delete+Create from `plan_pod` for a pod that is not broken: changed hash, `rollout restart`), RollingUpdate, ordinal ≥ partition: replacements go from the highest ordinal down. Each one is gated on the step before it: the replacement above it, else the last create or repair, else the last scale-down delete.
 - **Replaced pod, OnDelete or ordinal < partition**: the planner keeps it Unchanged, and keeps the deletes of its duplicates on other nodes. A broken pod is repaired, so that OnDelete still heals a lost pod.
 - **Move**: as `plan_pod` returns it, not gated (D5).

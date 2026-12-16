@@ -162,7 +162,7 @@ fn broken(pod: &PodmanPodInfo, schedulable: bool) -> bool {
             c.runtime
                 .as_ref()
                 .and_then(|r| r.health.as_deref())
-                .is_some_and(|h| h != "healthy")
+                .is_some_and(|h| h == "unhealthy")
         })
 }
 

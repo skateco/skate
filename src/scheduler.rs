@@ -8339,6 +8339,30 @@ volumes:
     }
 
     #[tokio::test]
+    async fn on_delete_keeps_a_starting_pod_and_repairs_an_unhealthy_one() {
+        let extra = "  updateStrategy: {type: OnDelete}\n";
+        for (health, replaced) in [("starting", false), ("unhealthy", true)] {
+            let mut state = running_sts(&["node-1"], 2, "busybox", extra).await;
+            for n in state.nodes.iter_mut() {
+                for p in n
+                    .host_info
+                    .as_mut()
+                    .and_then(|h| h.system_info.as_mut())
+                    .and_then(|s| s.pods.as_mut())
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p.name == "sts-db-1.web")
+                {
+                    p.containers = reported_pod(&p.name, Some(health)).containers;
+                }
+            }
+            let ops = sts_ops(&mut state, &sts_yaml(2, "alpine", extra));
+            let created = ops.contains(&op(OpType::Create, "sts-db-1", "sts-db-0"));
+            assert_eq!(created, replaced, "{health}: {ops:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_restarted_pod_is_replaced() {
         let mut state = running_sts(&["node-1"], 2, "busybox", "").await;
         // what `rollout restart` does to the pods
