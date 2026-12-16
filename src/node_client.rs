@@ -2,7 +2,7 @@ use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
     ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession, LeaseOutcome,
-    NODE_CONCURRENCY, SignAnswer,
+    NODE_CONCURRENCY, SignAnswer, WriteStep,
 };
 use crate::github;
 use crate::skate::{Distribution, Platform};
@@ -112,12 +112,8 @@ pub trait NodeClient: Send + Sync {
         request: &crate::api::LogRequest,
         tx: crate::api::LogSender,
     ) -> Result<(), Box<dyn Error>>;
-    async fn execute_stdout(
-        &self,
-        cmd: &str,
-        print_command: bool,
-        prefix_output: bool,
-    ) -> Result<(), Box<dyn Error>>;
+    /// Starts `cmd` and gives its stdin and its output as events, for `skate node-shell`.
+    async fn exec_channel(&self, cmd: &str) -> Result<Box<dyn ExecChannel>, Box<dyn Error>>;
     async fn execute_to_sender(
         &self,
         cmd: &str,
@@ -209,6 +205,9 @@ pub struct RealSsh {
 pub(crate) struct SshExecChannel {
     read: russh::ChannelReadHalf,
     write: russh::ChannelWriteHalf<russh::client::Msg>,
+    /// Kept for `write_some`: it holds a packet whose write was cut short until the
+    /// next call sends it.
+    writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
     pending: std::collections::VecDeque<ChannelEvent>,
     read_closed: bool,
 }
@@ -218,6 +217,7 @@ impl SshExecChannel {
         let (read, write) = ch.split();
         SshExecChannel {
             read,
+            writer: Box::pin(write.make_writer()),
             write,
             pending: Default::default(),
             read_closed: false,
@@ -244,14 +244,14 @@ impl ExecChannel for SshExecChannel {
             write,
             pending,
             read_closed,
+            ..
         } = self;
         for chunk in data.chunks(STDIN_CHUNK) {
             let send = write.data(chunk);
             tokio::pin!(send);
             loop {
                 if *read_closed {
-                    send.await?;
-                    break;
+                    anyhow::bail!("channel closed");
                 }
                 tokio::select! {
                     res = &mut send => {
@@ -266,6 +266,32 @@ impl ExecChannel for SshExecChannel {
             }
         }
         Ok(())
+    }
+
+    async fn write_some(&mut self, data: &[u8]) -> anyhow::Result<WriteStep> {
+        use tokio::io::AsyncWriteExt;
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(WriteStep::Event(event));
+        }
+        if data.is_empty() {
+            return Ok(WriteStep::Wrote(0));
+        }
+        loop {
+            if self.read_closed {
+                anyhow::bail!("channel closed");
+            }
+            tokio::select! {
+                n = self.writer.write(data) => return Ok(WriteStep::Wrote(n?)),
+                msg = self.read.wait() => match msg {
+                    Some(msg) => {
+                        if let Some(event) = Self::to_event(msg) {
+                            return Ok(WriteStep::Event(event));
+                        }
+                    }
+                    None => self.read_closed = true,
+                },
+            }
+        }
     }
 
     async fn close_stdin(&mut self) -> anyhow::Result<()> {
@@ -834,26 +860,6 @@ echo ovs="$(cat /tmp/ovs-$$)";
             prev_last_char
         }
     }
-
-    fn print_crypto_vec(
-        self: &RealSsh,
-        data: &CryptoVec,
-        prefix_output: bool,
-        prev_last_char: char,
-    ) -> char {
-        let binding = data.to_vec();
-        let s = String::from_utf8_lossy(&binding);
-        if prefix_output && prev_last_char == '\n' {
-            print!("{} | {}", self.node_name, s);
-        } else {
-            print!("{}", s);
-        }
-        if s.len() > 0 {
-            s.chars().last().unwrap()
-        } else {
-            prev_last_char
-        }
-    }
 }
 
 struct OsRelease {
@@ -1158,52 +1164,11 @@ impl NodeClient for RealSsh {
         }
         Err(anyhow!("exit status {}", result.unwrap()).into())
     }
-    async fn execute_stdout(
+    async fn exec_channel(
         self: &RealSsh,
         cmd: &str,
-        print_command: bool,
-        prefix_output: bool,
-    ) -> Result<(), Box<dyn Error>> {
-        if print_command {
-            cmd.lines()
-                .for_each(|l| println!("{} | > {}", self.node_name, l.green()));
-        }
-
-        let mut ch = self.client.get_channel().await?;
-        ch.exec(true, cmd).await?;
-
-        let mut result: Option<_> = None;
-        let mut last_char = '\n';
-
-        while let Some(msg) = ch.wait().await {
-            //dbg!(&msg);
-            match msg {
-                // If we get data, add it to the buffer
-                ChannelMsg::Data { ref data } => {
-                    last_char = self.print_crypto_vec(data, prefix_output, last_char);
-                }
-                ChannelMsg::ExtendedData { ref data, ext } => {
-                    if ext == 1 {
-                        last_char = self.print_crypto_vec(data, prefix_output, last_char);
-                    }
-                }
-                // If we get an exit code report, store it, but crucially don't
-                // assume this message means end of communications. The data might
-                // not be finished yet!
-                ChannelMsg::ExitStatus { exit_status } => result = Some(exit_status),
-
-                // We SHOULD get this EOF messagge, but 4254 sec 5.3 also permits
-                // the channel to close without it being sent. And sometimes this
-                // message can even precede the Data message, so don't handle it
-                // russh::ChannelMsg::Eof => break,
-                _ => {}
-            }
-        }
-
-        if result.is_none() || result == Some(0) {
-            return Ok(());
-        }
-        Err(anyhow!("exit status {}", result.unwrap()).into())
+    ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+        Ok(ExecTransport::open_exec(self, cmd).await?)
     }
     async fn execute(self: &RealSsh, cmd: &str, print_cmd: bool) -> Result<String, Box<dyn Error>> {
         if print_cmd {

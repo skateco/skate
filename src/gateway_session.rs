@@ -47,10 +47,26 @@ pub enum ChannelEvent {
     Exit(u32),
 }
 
+/// What [`ExecChannel::write_some`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteStep {
+    /// Sent this many bytes from the start of the data.
+    Wrote(usize),
+    /// Sent nothing yet. Call again with the same data.
+    Event(ChannelEvent),
+}
+
 /// A running remote command: its stdin, and its output as events.
 #[async_trait]
 pub trait ExecChannel: Send {
     async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()>;
+    /// Sends part of `data`, or returns the next output event if one comes first, so
+    /// output is not held back while the remote does not read its input. Fails once
+    /// the channel has closed.
+    async fn write_some(&mut self, data: &[u8]) -> anyhow::Result<WriteStep> {
+        self.write_stdin(data).await?;
+        Ok(WriteStep::Wrote(data.len()))
+    }
     /// Signals end of input.
     async fn close_stdin(&mut self) -> anyhow::Result<()>;
     /// The next output event, or `None` once the channel has closed.
