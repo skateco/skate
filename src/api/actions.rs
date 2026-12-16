@@ -38,10 +38,10 @@ pub(crate) async fn cordon(
     Ok(())
 }
 
-/// Fails unless `kind` can be restarted: a Deployment or a DaemonSet.
+/// Fails unless `kind` can be restarted: a Deployment, StatefulSet or DaemonSet.
 pub(crate) fn restartable(kind: &ResourceType) -> Result<(), SkateError> {
     match kind {
-        ResourceType::Deployment | ResourceType::DaemonSet => Ok(()),
+        ResourceType::Deployment | ResourceType::StatefulSet | ResourceType::DaemonSet => Ok(()),
         _ => Err("resource type not supported".to_string().into()),
     }
 }

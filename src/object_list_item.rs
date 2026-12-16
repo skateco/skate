@@ -148,6 +148,7 @@ impl TryFrom<&SupportedResources> for ObjectListItem {
             SupportedResources::Pod(p) => &p.metadata,
             SupportedResources::Deployment(d) => &d.metadata,
             SupportedResources::DaemonSet(ds) => &ds.metadata,
+            SupportedResources::StatefulSet(s) => &s.metadata,
             SupportedResources::Ingress(i) => &i.metadata,
             SupportedResources::CronJob(c) => &c.metadata,
             SupportedResources::Secret(s) => &s.metadata,

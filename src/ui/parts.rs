@@ -7,7 +7,7 @@ use serde_yaml::Value;
 /// The sections `kind`'s manifest has, in page order. Empty sections are left out.
 pub(crate) fn sections(kind: Kind, manifest: &Value) -> Vec<Section> {
     let sections = match kind {
-        Kind::Deployment | Kind::DaemonSet | Kind::CronJob | Kind::Pod => {
+        Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet | Kind::CronJob | Kind::Pod => {
             match pod_spec(kind, manifest) {
                 Some(spec) => vec![containers(spec), volumes(spec)],
                 None => vec![],

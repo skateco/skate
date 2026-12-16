@@ -2675,6 +2675,11 @@ data: {"errors":[{"node":"n2","error":"no such pod"}]}"#,
                 .contains("No DaemonSets.")
         );
         assert!(
+            get_ok(&app(), "/fragments/statefulsets")
+                .await
+                .contains("No StatefulSets.")
+        );
+        assert!(
             get_ok(&app(), "/fragments/cronjobs")
                 .await
                 .contains("No CronJobs.")

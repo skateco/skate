@@ -13,6 +13,7 @@ use std::error::Error;
 pub fn is_standalone_pod(pod: &Pod) -> bool {
     [
         SkateLabels::Deployment,
+        SkateLabels::Statefulset,
         SkateLabels::Daemonset,
         SkateLabels::Cronjob,
     ]
@@ -274,6 +275,25 @@ impl PodController {
 mod tests {
     use super::*;
     use crate::test_helpers::exec::RecordingExec;
+
+    #[test]
+    fn workload_pods_are_not_standalone() {
+        let pod = |label: &str| -> Pod {
+            serde_yaml::from_str(&format!(
+                "apiVersion: v1\nkind: Pod\nmetadata: {{name: p.web, labels: {{{label}}}}}\n"
+            ))
+            .unwrap()
+        };
+        assert!(is_standalone_pod(&pod("app: x")));
+        for label in [
+            "skate.io/statefulset: db",
+            "skate.io/deployment: db",
+            "skate.io/daemonset: db",
+            "skate.io/cronjob: db",
+        ] {
+            assert!(!is_standalone_pod(&pod(label)), "{label}");
+        }
+    }
 
     #[test]
     fn failed_dns_cleanup_does_not_stop_the_pod_delete() {

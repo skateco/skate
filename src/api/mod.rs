@@ -20,7 +20,9 @@ pub(crate) use actions::{
     DeleteOutcome, cordon, delete, delete_pvc, restart, restart_targets, restartable, run_cronjob,
 };
 pub(crate) use config::{ConfigMapSummary, SecretSummary, configmaps, secrets};
-pub(crate) use describe::{PvcDescription, describe_configmap, describe_node, describe_pvc};
+pub(crate) use describe::{
+    PvcDescription, describe_configmap, describe_node, describe_pvc, describe_statefulset,
+};
 pub(crate) use filter::Filter;
 pub(crate) use logs::{LogChunk, LogRequest, LogSender, LogStream, logs};
 pub(crate) use network::{IngressSummary, ServiceSummary, ingresses, services};
@@ -29,8 +31,8 @@ pub(crate) use overview::{Attention, Overview, RefreshOutcome, overview};
 pub(crate) use storage::{PvcSummary, pvcs};
 pub(crate) use usage::{PodKey, PodUsage, pod_usage, with_usage};
 pub(crate) use workloads::{
-    CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, cronjobs, daemonsets,
-    deployments, node_pods, pods, workload_pods,
+    CronJobSummary, DaemonSetSummary, DeploymentSummary, PodSummary, StatefulSetSummary, cronjobs,
+    daemonsets, deployments, node_pods, pods, statefulsets, workload_pods,
 };
 
 use crate::config::Config;

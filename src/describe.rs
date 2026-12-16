@@ -37,6 +37,8 @@ pub enum DescribeCommands {
     Pod(DescribeObjectArgs),
     #[command(alias("deployments"))]
     Deployment(DescribeObjectArgs),
+    #[command(aliases(["statefulsets", "sts"]))]
+    Statefulset(DescribeObjectArgs),
     #[command(alias("nodes"))]
     Node(DescribeObjectArgs),
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
@@ -60,6 +62,38 @@ fn namespace(args: &DescribeObjectArgs) -> String {
 /// What `describe pvc` prints for the PVC `args` names.
 fn pvc_text(state: &ClusterState, args: &DescribeObjectArgs) -> Option<String> {
     api::describe_pvc(state, &namespace(args), &args.id).map(|d| describe_pvc(&d))
+}
+
+/// What `describe statefulset` prints for the StatefulSet `args` names.
+fn statefulset_text(state: &ClusterState, args: &DescribeObjectArgs) -> Option<String> {
+    let d = api::describe_statefulset(state, &namespace(args), &args.id)?;
+    let or_none = |v: String| {
+        if v.is_empty() {
+            "<none>".to_string()
+        } else {
+            v
+        }
+    };
+    let mut out = format!(
+        "Name:              {}\nNamespace:         {}\nReplicas:          {} desired, {} ready\nPod management:    {}\nUpdate strategy:   {}\nClaim templates:   {}\nPods:",
+        d.summary.name,
+        d.summary.namespace,
+        d.summary.desired,
+        d.summary.ready,
+        d.pod_management,
+        d.update_strategy,
+        or_none(d.claim_templates.join(", ")),
+    );
+    if d.pods.is_empty() {
+        out.push_str(" <none>\n");
+    } else {
+        out.push('\n');
+        for (pod, node, ready) in &d.pods {
+            let state = if *ready { "ready" } else { "not ready" };
+            out.push_str(&format!("  {} on {} ({})\n", pod, node, state));
+        }
+    }
+    Some(out)
 }
 
 /// What `describe configmap` prints for the ConfigMap `args` names.
@@ -126,6 +160,15 @@ impl<D: DescribeDeps + refresh::RefreshDeps> Describe<D> {
         match args.commands {
             DescribeCommands::Pod(_p_args) => Ok(()),
             DescribeCommands::Deployment(_d_args) => Ok(()),
+            DescribeCommands::Statefulset(s_args) => {
+                self.describe_object(
+                    global_args,
+                    s_args,
+                    ResourceType::StatefulSet,
+                    statefulset_text,
+                )
+                .await
+            }
             DescribeCommands::Node(n_args) => {
                 self.describe_object(global_args, n_args, ResourceType::Node, node_text)
                     .await
@@ -214,6 +257,7 @@ mod tests {
             "node" => node_text(state, &args),
             "pvc" => pvc_text(state, &args),
             "configmap" => configmap_text(state, &args),
+            "statefulset" => statefulset_text(state, &args),
             _ => unreachable!(),
         }
     }
@@ -276,6 +320,52 @@ mod tests {
         );
         // the namespace defaults to `default`
         assert_eq!(described("pvc", None, "db-data", &state()), None);
+    }
+
+    #[test]
+    fn describe_statefulset_shows_replicas_strategy_and_pods() {
+        let mut state = state();
+        let si = state.nodes[1]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        si.resources.push(stored_record(
+            &crate::test_helpers::objects::statefulset_yaml(
+                "db",
+                "web",
+                2,
+                "  updateStrategy: {type: RollingUpdate, rollingUpdate: {partition: 1}}\n  volumeClaimTemplates:\n  - metadata: {name: data}\n    spec: {accessModes: [ReadWriteOnce]}\n",
+            ),
+            |_| {},
+        ));
+        let pod = |n: u32, status: &str| crate::skatelet::system::podman::PodmanPodInfo {
+            id: format!("id-{n}"),
+            name: format!("sts-db-{n}.web"),
+            status: crate::skatelet::system::podman::PodmanPodStatus::Running,
+            created: chrono::Local::now(),
+            labels: std::collections::BTreeMap::from([
+                (SkateLabels::Name.to_string(), format!("sts-db-{n}")),
+                (SkateLabels::Namespace.to_string(), "web".to_string()),
+                (SkateLabels::Statefulset.to_string(), "db".to_string()),
+                (SkateLabels::Replica.to_string(), n.to_string()),
+            ]),
+            containers: Some(vec![crate::skatelet::system::podman::PodmanContainerInfo {
+                id: format!("c{n}"),
+                names: format!("sts-db-{n}.web-app"),
+                status: status.to_string(),
+                restart_count: None,
+                runtime: Some(Default::default()),
+            }]),
+        };
+        si.pods = Some(vec![pod(1, "exited"), pod(0, "running")]);
+        assert_eq!(
+            described("statefulset", Some("web"), "db", &state).unwrap(),
+            "Name:              db\nNamespace:         web\nReplicas:          2 desired, 1 ready\nPod management:    OrderedReady\nUpdate strategy:   RollingUpdate (partition 1)\nClaim templates:   data\nPods:\n  sts-db-0.web on n2 (ready)\n  sts-db-1.web on n2 (not ready)\n"
+        );
+        assert_eq!(described("statefulset", None, "db", &state), None);
     }
 
     #[test]

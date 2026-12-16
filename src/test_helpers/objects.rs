@@ -112,6 +112,16 @@ impl From<NamespacedName> for ObjectMeta {
     }
 }
 
+/// A StatefulSet manifest: `name` in `ns` with `replicas` pods of one busybox container,
+/// and `extra` (YAML at the indent of `spec`'s keys, eg `  podManagementPolicy: Parallel\n`)
+/// appended to its spec.
+#[cfg(test)]
+pub fn statefulset_yaml(name: &str, ns: &str, replicas: u32, extra: &str) -> String {
+    format!(
+        "apiVersion: apps/v1\nkind: StatefulSet\nmetadata: {{name: {name}, namespace: {ns}}}\nspec:\n  replicas: {replicas}\n  selector: {{}}\n  template:\n    spec:\n      containers:\n      - {{name: app, image: busybox}}\n{extra}"
+    )
+}
+
 /// The hash `calc_k8s_resource_hash` gives `r`.
 #[cfg(test)]
 pub fn resource_hash(r: &crate::supported_resources::SupportedResources) -> String {
@@ -121,6 +131,7 @@ pub fn resource_hash(r: &crate::supported_resources::SupportedResources) -> Stri
         R::Pod(x) => h(x),
         R::Deployment(x) => h(x),
         R::DaemonSet(x) => h(x),
+        R::StatefulSet(x) => h(x),
         R::Ingress(x) => h(x),
         R::CronJob(x) => h(x),
         R::Secret(x) => h(x),
@@ -140,6 +151,7 @@ fn meta_mut(r: &mut crate::supported_resources::SupportedResources) -> &mut Obje
         R::Pod(x) => &mut x.metadata,
         R::Deployment(x) => &mut x.metadata,
         R::DaemonSet(x) => &mut x.metadata,
+        R::StatefulSet(x) => &mut x.metadata,
         R::Ingress(x) => &mut x.metadata,
         R::CronJob(x) => &mut x.metadata,
         R::Secret(x) => &mut x.metadata,

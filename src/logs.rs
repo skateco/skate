@@ -57,7 +57,7 @@ impl<D: LogsDeps> Logs<D> {
         let ns = args.namespace.clone().unwrap_or("default".to_string());
 
         let (kind, name) = name.split_once("/").unwrap_or(("pod", &name));
-        if !["pod", "deployment", "daemonset", "cronjob"].contains(&kind) {
+        if !["pod", "deployment", "statefulset", "daemonset", "cronjob"].contains(&kind) {
             return Err(anyhow!("Unexpected resource type {}", kind).into());
         }
         let request = api::LogRequest {
@@ -222,6 +222,13 @@ mod tests {
                 true,
                 -1,
                 "daemonset agent default true -1",
+            ),
+            (
+                "statefulset/db",
+                Some("web"),
+                false,
+                -1,
+                "statefulset db web false -1",
             ),
             (
                 "cronjob/backup",

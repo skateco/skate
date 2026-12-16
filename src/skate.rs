@@ -76,7 +76,7 @@ enum Commands {
     #[command(long_about = "Remove unschedulable taint on a node")]
     Uncordon(UncordonArgs),
     #[command(
-        long_about = "Cordon a node and reschedule everything running on it: Deployments, DaemonSets, CronJobs and bare pods. Pods that can't leave the node (eg a skate-local PVC lives there) keep running and make the command fail, unless --force stops them."
+        long_about = "Cordon a node and reschedule everything running on it: Deployments, StatefulSets, DaemonSets, CronJobs and bare pods. Pods that can't leave the node (eg a skate-local PVC lives there) keep running and make the command fail, unless --force stops them."
     )]
     Drain(DrainArgs),
     #[command(long_about = "Cluster actions")]
@@ -487,7 +487,9 @@ mod tests {
         }
 
         fn scope(kinds: &str, pods: bool, host: bool) -> String {
-            format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+            format!(
+                "Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host}, pod_names: None }})"
+            )
         }
 
         #[tokio::test]
@@ -496,7 +498,11 @@ mod tests {
                 (
                     &["get", "pods"],
                     "",
-                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                    scope(
+                        "Some([Pod, Deployment, StatefulSet, DaemonSet, CronJob])",
+                        true,
+                        false,
+                    ),
                 ),
                 (
                     &["get", "secrets"],
@@ -580,7 +586,11 @@ mod tests {
             assert_eq!(
                 got,
                 vec![
-                    scope("Some([Pod, Deployment, DaemonSet, CronJob])", true, false),
+                    scope(
+                        "Some([Pod, Deployment, StatefulSet, DaemonSet, CronJob])",
+                        true,
+                        false
+                    ),
                     "details".to_string()
                 ]
             );

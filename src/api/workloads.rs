@@ -1,4 +1,4 @@
-//! Typed views of workloads: Deployments, DaemonSets and CronJobs.
+//! Typed views of workloads: Deployments, StatefulSets, DaemonSets and CronJobs.
 use super::{Filter, catalogued};
 use crate::object_list_item::ObjectListItem;
 use crate::skatelet::database::resource::ResourceType;
@@ -76,6 +76,65 @@ pub(crate) fn deployments(state: &ClusterState, filter: &Filter) -> Vec<Deployme
             name: d.name.name.clone(),
             pods: PodCounts::of(pods.get(&d.name).map(Vec::as_slice).unwrap_or_default()),
             manifest: d.manifest.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct StatefulSetSummary {
+    pub namespace: String,
+    pub name: String,
+    /// `spec.replicas`, 1 when unset.
+    pub desired: i32,
+    /// Its pods that are ready: running, each container running and healthy or without a
+    /// health check (statefulsets design D6).
+    pub ready: usize,
+    pub pods: PodCounts,
+    /// The stored manifest.
+    #[serde(skip)]
+    pub manifest: serde_yaml::Value,
+}
+
+/// The StatefulSets in `state` that `filter` selects, with their pods.
+pub(crate) fn statefulsets(state: &ClusterState, filter: &Filter) -> Vec<StatefulSetSummary> {
+    let mut pods: HashMap<String, Vec<&PodmanPodInfo>> = HashMap::new();
+    for p in all_pods(state) {
+        let sts = p.statefulset();
+        if sts.is_empty()
+            || !p.matches_parent_ns_name(PodParent::StatefulSet, filter.name(), filter.namespace())
+        {
+            continue;
+        }
+        pods.entry(format!("{sts}.{}", p.namespace()))
+            .or_default()
+            .push(p);
+    }
+    catalogued(state, ResourceType::StatefulSet, filter)
+        .into_iter()
+        .map(|s| {
+            let own = pods
+                .get(&s.name.to_string())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let desired = s
+                .manifest
+                .as_ref()
+                .and_then(|m| serde_yaml::from_value(m.clone()).ok())
+                .map(|sts| {
+                    crate::supported_resources::SupportedResources::statefulset_replicas(&sts)
+                })
+                .unwrap_or(1);
+            StatefulSetSummary {
+                namespace: s.name.namespace.clone(),
+                name: s.name.name.clone(),
+                desired,
+                ready: own
+                    .iter()
+                    .filter(|p| crate::scheduler::pod_ready(p))
+                    .count(),
+                pods: PodCounts::of(own),
+                manifest: s.manifest.clone().unwrap_or_default(),
+            }
         })
         .collect()
 }
@@ -224,7 +283,7 @@ pub(crate) fn pods(state: &ClusterState, filter: &Filter) -> Vec<PodSummary> {
 }
 
 /// The pods behind workload `name` in `namespace`: those whose skate label for `kind`
-/// (`deployment`, `daemonset` or `cronjob`) names it. Empty for any other kind.
+/// (`deployment`, `statefulset`, `daemonset` or `cronjob`) names it. Empty for any other kind.
 pub(crate) fn workload_pods(
     state: &ClusterState,
     kind: &str,
@@ -233,6 +292,7 @@ pub(crate) fn workload_pods(
 ) -> Vec<PodSummary> {
     let label = match kind {
         "deployment" => SkateLabels::Deployment,
+        "statefulset" => SkateLabels::Statefulset,
         "daemonset" => SkateLabels::Daemonset,
         "cronjob" => SkateLabels::Cronjob,
         _ => return vec![],

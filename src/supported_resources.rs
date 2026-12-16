@@ -6,7 +6,7 @@ use crate::state::state::NodeState;
 use crate::util::{NamespacedName, SkateLabels, metadata_name};
 use anyhow::anyhow;
 use k8s_openapi::Resource;
-use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::{
     ConfigMap, Namespace, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Secret, Service,
@@ -31,6 +31,8 @@ pub enum SupportedResources {
     Deployment(Deployment),
     #[strum(serialize = "DaemonSet")]
     DaemonSet(DaemonSet),
+    #[strum(serialize = "StatefulSet")]
+    StatefulSet(StatefulSet),
     #[strum(serialize = "Ingress")]
     Ingress(Ingress),
     #[strum(serialize = "CronJob")]
@@ -57,6 +59,7 @@ impl Into<ResourceType> for &SupportedResources {
             SupportedResources::Pod(_) => ResourceType::Pod,
             SupportedResources::Deployment(_) => ResourceType::Deployment,
             SupportedResources::DaemonSet(_) => ResourceType::DaemonSet,
+            SupportedResources::StatefulSet(_) => ResourceType::StatefulSet,
             SupportedResources::Ingress(_) => ResourceType::Ingress,
             SupportedResources::CronJob(_) => ResourceType::CronJob,
             SupportedResources::Secret(_) => ResourceType::Secret,
@@ -101,6 +104,9 @@ impl TryFrom<&Value> for SupportedResources {
                 } else if api_version == DaemonSet::API_VERSION && kind == DaemonSet::KIND {
                     let daemonset: DaemonSet = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::DaemonSet(daemonset))
+                } else if api_version == StatefulSet::API_VERSION && kind == StatefulSet::KIND {
+                    let sts: StatefulSet = serde::Deserialize::deserialize(value)?;
+                    Ok(SupportedResources::StatefulSet(sts))
                 } else if api_version == Ingress::API_VERSION && kind == Ingress::KIND {
                     let ingress: Ingress = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::Ingress(ingress))
@@ -146,6 +152,7 @@ impl SupportedResources {
             SupportedResources::Pod(r) => metadata_name(r),
             SupportedResources::Deployment(r) => metadata_name(r),
             SupportedResources::DaemonSet(r) => metadata_name(r),
+            SupportedResources::StatefulSet(r) => metadata_name(r),
             SupportedResources::Ingress(r) => metadata_name(r),
             SupportedResources::CronJob(r) => metadata_name(r),
             SupportedResources::Secret(s) => metadata_name(s),
@@ -163,6 +170,7 @@ impl SupportedResources {
             SupportedResources::Pod(x) => &mut x.metadata,
             SupportedResources::Deployment(x) => &mut x.metadata,
             SupportedResources::DaemonSet(x) => &mut x.metadata,
+            SupportedResources::StatefulSet(x) => &mut x.metadata,
             SupportedResources::Ingress(x) => &mut x.metadata,
             SupportedResources::CronJob(x) => &mut x.metadata,
             SupportedResources::Secret(x) => &mut x.metadata,
@@ -216,6 +224,12 @@ impl SupportedResources {
                 .spec
                 .unwrap_or_default()
                 .host_network
+                .unwrap_or_default(),
+            SupportedResources::StatefulSet(d) => d
+                .spec
+                .as_ref()
+                .and_then(|s| s.template.spec.as_ref())
+                .and_then(|s| s.host_network)
                 .unwrap_or_default(),
             SupportedResources::Ingress(_) => false,
             SupportedResources::CronJob(c) => c
@@ -486,6 +500,37 @@ impl SupportedResources {
                 };
                 resource
             }
+            SupportedResources::StatefulSet(ref mut sts) => {
+                let original_name = sts.metadata.name.clone().unwrap_or("".to_string());
+                if original_name.is_empty() {
+                    return Err(anyhow!("metadata.name is empty").into());
+                }
+                if sts.metadata.namespace.is_none() {
+                    return Err(anyhow!("metadata.namespace is empty").into());
+                }
+                for warning in Self::check_statefulset(sts)? {
+                    eprintln!("WARNING: {}", warning);
+                }
+
+                let extra_labels =
+                    HashMap::from([(SkateLabels::Statefulset.to_string(), original_name.clone())]);
+                sts.metadata =
+                    Self::fixup_metadata(sts.metadata.clone(), Some(extra_labels.clone()))?;
+                if let Some(spec) = sts.spec.as_mut() {
+                    let mut meta = spec.template.metadata.clone().unwrap_or_default();
+                    // forward the namespace
+                    meta.namespace = sts.metadata.namespace.clone();
+                    if meta.name.clone().unwrap_or_default().is_empty() {
+                        meta.name = Some(original_name.clone());
+                    }
+                    spec.template.metadata = Some(Self::fixup_metadata(meta, Some(extra_labels))?);
+                    spec.template = Self::fixup_pod_template(
+                        spec.template.clone(),
+                        sts.metadata.namespace.as_ref().unwrap(),
+                    )?;
+                }
+                resource
+            }
             SupportedResources::Service(ref mut s) => {
                 if s.metadata.name.is_none() {
                     return Err(anyhow!("metadata.name is empty").into());
@@ -527,6 +572,123 @@ impl SupportedResources {
             }
         };
         Ok(resource)
+    }
+
+    /// The replica count of a StatefulSet: 1 when unset, as in Kubernetes.
+    pub fn statefulset_replicas(sts: &StatefulSet) -> i32 {
+        sts.spec
+            .as_ref()
+            .and_then(|s| s.replicas)
+            .unwrap_or(1)
+            .max(0)
+    }
+
+    /// Rejects what skate can't run of a StatefulSet before fixup (design D9): an
+    /// `ordinals.start` other than 0, an unknown pod management policy or update strategy,
+    /// names too long for the pod hostnames, PVC names and labels skate derives from it,
+    /// and a pod volume that has the same name as a claim template. Returns the warnings
+    /// to print, for a PVC retention policy that skate doesn't follow.
+    fn check_statefulset(sts: &StatefulSet) -> Result<Vec<String>, Box<dyn Error>> {
+        let name = sts.metadata.name.clone().unwrap_or_default();
+        let ns = sts.metadata.namespace.clone().unwrap_or_default();
+        let me = format!("StatefulSet {}/{}", ns, name);
+        let Some(spec) = sts.spec.as_ref() else {
+            return Ok(vec![]);
+        };
+        if let Some(start) = spec.ordinals.as_ref().and_then(|o| o.start)
+            && start != 0
+        {
+            return Err(anyhow!(
+                "{}: spec.ordinals.start {} isn't supported, only 0",
+                me,
+                start
+            )
+            .into());
+        }
+        match spec.pod_management_policy.as_deref() {
+            None | Some("OrderedReady") | Some("Parallel") => {}
+            Some(other) => {
+                return Err(anyhow!(
+                    "{}: unknown spec.podManagementPolicy {:?}, expected OrderedReady or Parallel",
+                    me,
+                    other
+                )
+                .into());
+            }
+        }
+        match spec
+            .update_strategy
+            .as_ref()
+            .and_then(|u| u.type_.as_deref())
+        {
+            None | Some("RollingUpdate") | Some("OnDelete") => {}
+            Some(other) => {
+                return Err(anyhow!(
+                    "{}: unknown spec.updateStrategy.type {:?}, expected RollingUpdate or OnDelete",
+                    me,
+                    other
+                )
+                .into());
+            }
+        }
+
+        let last = (Self::statefulset_replicas(sts) - 1).max(0);
+        let hostname = format!("{}-{}", name, last);
+        crate::validation::dns1123_label("metadata.name", &hostname).map_err(|e| {
+            anyhow!(
+                "{}: pod hostname {:?} is too long or invalid: {}",
+                me,
+                hostname,
+                e
+            )
+        })?;
+        crate::validation::dns1123_subdomain(
+            "metadata.name",
+            &format!("sts-{}-{}.{}", name, last, ns),
+        )
+        .map_err(|e| anyhow!("{}: {}", me, e))?;
+
+        let volumes: Vec<&str> = spec
+            .template
+            .spec
+            .iter()
+            .flat_map(|s| s.volumes.iter().flatten())
+            .map(|v| v.name.as_str())
+            .collect();
+        for (i, template) in spec.volume_claim_templates.iter().flatten().enumerate() {
+            let field = format!("spec.volumeClaimTemplates[{}].metadata.name", i);
+            let claim = template.metadata.name.clone().unwrap_or_default();
+            if claim.is_empty() {
+                return Err(anyhow!("{}: {} is empty", me, field).into());
+            }
+            // the PVC name, and the name part of the pod's `pvc.skate.io/<claim>` label
+            crate::validation::dns1123_label(&field, &format!("{}-{}-{}", claim, name, last))
+                .map_err(|e| anyhow!("{}: PVC name too long or invalid: {}", me, e))?;
+            if volumes.contains(&claim.as_str()) {
+                return Err(anyhow!(
+                    "{}: spec.template.spec.volumes has a volume {:?}, which is also the name of a volume claim template",
+                    me,
+                    claim
+                )
+                .into());
+            }
+        }
+
+        let mut warnings = vec![];
+        if let Some(policy) = spec.persistent_volume_claim_retention_policy.as_ref() {
+            for (field, value) in [
+                ("whenDeleted", &policy.when_deleted),
+                ("whenScaled", &policy.when_scaled),
+            ] {
+                if value.as_deref() == Some("Delete") {
+                    warnings.push(format!(
+                        "{}: spec.persistentVolumeClaimRetentionPolicy.{} Delete isn't supported, skate keeps the PVCs",
+                        me, field
+                    ));
+                }
+            }
+        }
+        Ok(warnings)
     }
 
     /// The most data a ConfigMap may hold, as in Kubernetes.
@@ -698,6 +860,12 @@ impl SupportedResources {
                     Self::unfixup_pod_spec(spec, &ns);
                 }
             }
+            SupportedResources::StatefulSet(ref mut sts) => {
+                let ns = sts.metadata.namespace.clone().unwrap_or_default();
+                if let Some(spec) = sts.spec.as_mut().and_then(|s| s.template.spec.as_mut()) {
+                    Self::unfixup_pod_spec(spec, &ns);
+                }
+            }
             SupportedResources::CronJob(ref mut c) => {
                 let ns = c.metadata.namespace.clone().unwrap_or_default();
                 if let Some(spec) = c
@@ -786,6 +954,17 @@ impl SupportedResources {
                     );
                 }
             }
+            SupportedResources::StatefulSet(ref mut sts) => {
+                let ns = sts.metadata.namespace.clone().unwrap_or_default();
+                sts.metadata = Self::unfixup_metadata(sts.metadata.clone());
+                if let Some(spec) = sts.spec.as_mut() {
+                    spec.template = Self::unfixup_pod_template(
+                        spec.template.clone(),
+                        &ns,
+                        sts.metadata.name.as_deref(),
+                    );
+                }
+            }
             SupportedResources::CronJob(ref mut c) => {
                 let ns = c.metadata.namespace.clone().unwrap_or_default();
                 c.metadata = Self::unfixup_metadata(c.metadata.clone());
@@ -844,6 +1023,7 @@ impl SupportedResources {
             SupportedResources::Pod(_)
             | SupportedResources::Deployment(_)
             | SupportedResources::DaemonSet(_)
+            | SupportedResources::StatefulSet(_)
             | SupportedResources::CronJob(_) => 5,
             SupportedResources::Ingress(_) => 6,
             SupportedResources::Namespace(_) => 7,
@@ -1044,6 +1224,7 @@ volumes:
             SupportedResources::Pod(x) => h(x),
             SupportedResources::Deployment(x) => h(x),
             SupportedResources::DaemonSet(x) => h(x),
+            SupportedResources::StatefulSet(x) => h(x),
             SupportedResources::Ingress(x) => h(x),
             SupportedResources::CronJob(x) => h(x),
             SupportedResources::Secret(x) => h(x),
@@ -1355,6 +1536,131 @@ volumes:
                 .secret_name
                 .as_deref(),
             Some("tls.other")
+        );
+    }
+
+    // ---- StatefulSets (openspec change `statefulsets`, design D9) ----
+
+    fn sts(replicas: u32, extra: &str) -> SupportedResources {
+        parsed(&crate::test_helpers::objects::statefulset_yaml(
+            "db", "web", replicas, extra,
+        ))
+    }
+
+    fn sts_err(r: SupportedResources) -> String {
+        r.fixup().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn statefulset_parses_and_fixes_up_like_a_workload() {
+        let r = sts(3, "");
+        assert_eq!(r.to_string(), "StatefulSet");
+        assert_eq!(r.apply_rank(), 5);
+        let ty: ResourceType = (&r).into();
+        assert_eq!(ty, ResourceType::StatefulSet);
+        let SupportedResources::StatefulSet(s) = r.fixup().unwrap() else {
+            unreachable!()
+        };
+        let labels = s.metadata.labels.unwrap();
+        assert_eq!(labels["skate.io/statefulset"], "db");
+        assert_eq!(labels["skate.io/namespace"], "web");
+        let template = s.spec.unwrap().template.metadata.unwrap();
+        assert_eq!(template.namespace.as_deref(), Some("web"));
+        assert_eq!(template.labels.unwrap()["skate.io/statefulset"], "db");
+    }
+
+    #[test]
+    fn statefulset_replicas_default_to_one() {
+        let SupportedResources::StatefulSet(s) = parsed(
+            "apiVersion: apps/v1\nkind: StatefulSet\nmetadata: {name: db, namespace: web}\nspec:\n  selector: {}\n  template: {}\n",
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(SupportedResources::statefulset_replicas(&s), 1);
+    }
+
+    #[test]
+    fn statefulset_rejects_what_skate_cannot_run() {
+        for (extra, field) in [
+            ("  ordinals: {start: 1}\n", "spec.ordinals.start"),
+            ("  podManagementPolicy: Burst\n", "spec.podManagementPolicy"),
+            (
+                "  updateStrategy: {type: Blue}\n",
+                "spec.updateStrategy.type",
+            ),
+        ] {
+            let err = sts_err(sts(2, extra));
+            assert!(err.contains(field), "{extra}: {err}");
+        }
+        // accepted values
+        for extra in [
+            "  ordinals: {start: 0}\n",
+            "  podManagementPolicy: Parallel\n",
+            "  updateStrategy: {type: OnDelete}\n",
+            "  serviceName: other\n",
+        ] {
+            assert!(sts(2, extra).fixup().is_ok(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn statefulset_names_must_fit_hostnames_and_pvc_names() {
+        let long = "a".repeat(62);
+        let yaml = crate::test_helpers::objects::statefulset_yaml(&long, "web", 10, "");
+        let err = sts_err(parsed(&yaml));
+        assert!(err.contains("metadata.name"), "{err}");
+        // the pod name `sts-<name>-<n>` is a DNS label too: 57 characters fit 9 replicas
+        let yaml = crate::test_helpers::objects::statefulset_yaml(&"a".repeat(57), "web", 9, "");
+        assert!(parsed(&yaml).fixup().is_ok());
+        let yaml = crate::test_helpers::objects::statefulset_yaml(&"a".repeat(58), "web", 9, "");
+        assert!(sts_err(parsed(&yaml)).contains("metadata.name"));
+
+        let claims = format!(
+            "  volumeClaimTemplates:\n  - metadata: {{name: {}}}\n    spec: {{accessModes: [ReadWriteOnce]}}\n",
+            "d".repeat(59)
+        );
+        let err = sts_err(sts(2, &claims));
+        assert!(
+            err.contains("volumeClaimTemplates[0].metadata.name"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn statefulset_volume_must_not_shadow_a_claim_template() {
+        let yaml = crate::test_helpers::objects::statefulset_yaml(
+            "db",
+            "web",
+            1,
+            "  volumeClaimTemplates:\n  - metadata: {name: data}\n    spec: {accessModes: [ReadWriteOnce]}\n",
+        )
+        .replace(
+            "      containers:",
+            "      volumes:\n      - {name: data, emptyDir: {}}\n      containers:",
+        );
+        let err = sts_err(parsed(&yaml));
+        assert!(err.contains("volume claim template"), "{err}");
+    }
+
+    #[test]
+    fn statefulset_retention_policy_delete_is_a_warning() {
+        let SupportedResources::StatefulSet(s) = sts(
+            1,
+            "  persistentVolumeClaimRetentionPolicy: {whenDeleted: Delete, whenScaled: Retain}\n",
+        ) else {
+            unreachable!()
+        };
+        let warnings = SupportedResources::check_statefulset(&s).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("whenDeleted"), "{warnings:?}");
+    }
+
+    #[test]
+    fn statefulset_round_trips_through_unfixup() {
+        let r = sts(2, "");
+        assert_eq!(
+            r.clone().fixup().unwrap().unfixup(),
+            r.fixup().unwrap().unfixup().fixup().unwrap().unfixup()
         );
     }
 }

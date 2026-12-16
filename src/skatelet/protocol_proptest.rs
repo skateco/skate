@@ -60,6 +60,7 @@ fn request() -> impl Strategy<Value = Request> {
                         ]
                     }),
                     pods,
+                    pod_names: (pods && !host).then(|| vec!["sts-db-0.web".to_string()]),
                     host,
                 },
             }

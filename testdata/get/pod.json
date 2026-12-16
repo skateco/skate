@@ -162,6 +162,32 @@
       "status": {
         "phase": "Running"
       }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "creationTimestamp": "<created>",
+        "labels": {
+          "skate.io/name": "sts-db-0",
+          "skate.io/namespace": "web",
+          "skate.io/statefulset": "db"
+        },
+        "name": "sts-db-0.web",
+        "namespace": "web",
+        "uid": "id-sts-db-0"
+      },
+      "spec": {
+        "containers": [
+          {
+            "image": "busybox:1.36",
+            "name": "app0"
+          }
+        ]
+      },
+      "status": {
+        "phase": "Running"
+      }
     }
   ],
   "kind": "List"

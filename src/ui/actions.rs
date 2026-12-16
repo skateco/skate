@@ -72,7 +72,7 @@ impl Verb {
 /// The actions the UI offers on `kind` (spec: Everyday actions).
 pub(crate) fn verbs(kind: Kind) -> &'static [Verb] {
     match kind {
-        Kind::Deployment | Kind::DaemonSet => &[Verb::Restart, Verb::Delete],
+        Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet => &[Verb::Restart, Verb::Delete],
         Kind::CronJob => &[Verb::Run, Verb::Delete],
         Kind::Service | Kind::Ingress | Kind::ConfigMap | Kind::Pvc => &[Verb::Delete],
         Kind::Pod => &[],
@@ -839,7 +839,9 @@ mod tests {
     }
 
     fn scope(kinds: &str, pods: bool, host: bool) -> String {
-        format!("Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host} }})")
+        format!(
+            "Redacted(InfoScope {{ kinds: {kinds}, pods: {pods}, host: {host}, pod_names: None }})"
+        )
     }
 
     #[tokio::test]
@@ -933,7 +935,7 @@ mod tests {
             })
             .await,
             vec![scope(
-                "Some([Deployment, DaemonSet, CronJob, Pod, PersistentVolumeClaim, StorageClass])",
+                "Some([Deployment, StatefulSet, DaemonSet, CronJob, Pod, PersistentVolumeClaim, StorageClass])",
                 true,
                 true
             )]

@@ -239,7 +239,7 @@ pub fn cronjob_pod(metadata: &ObjectMeta, template: &PodTemplateSpec, name: &str
 }
 
 /// Admits every pod `resource` would start: the pod itself, or the pod template of a
-/// deployment, daemonset or cronjob. Returns the user namespace mode of the pod it
+/// deployment, statefulset, daemonset or cronjob. Returns the user namespace mode of the pod it
 /// starts. Other resources start no pods, always pass and return `None`.
 /// Expects `validate_resource_names` to have passed.
 pub fn admit_resource(
@@ -251,6 +251,15 @@ pub fn admit_resource(
             admit_pod(policy, &p.metadata.namespaced_name().namespace, p).map(Some)
         }
         SupportedResources::Deployment(d) => {
+            let ns = d.metadata.namespaced_name();
+            let template = d
+                .spec
+                .as_ref()
+                .map(|s| s.template.clone())
+                .unwrap_or_default();
+            admit_pod(policy, &ns.namespace, &template_pod(&template, &ns.name)).map(Some)
+        }
+        SupportedResources::StatefulSet(d) => {
             let ns = d.metadata.namespaced_name();
             let template = d
                 .spec

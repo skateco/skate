@@ -1,0 +1,52 @@
+---
+# A StatefulSet of 3 pods. Each pod appends %VERSION% to a file on its own PVC, prints its
+# hostname and the file, and is healthy once that is done. The e2e test applies it with
+# different versions to replace the pods.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: test-statefulset
+spec:
+  replicas: 3
+  serviceName: db
+  selector:
+    matchLabels: {app: db}
+  template:
+    metadata:
+      labels: {app: db}
+    spec:
+      containers:
+        - name: db
+          image: busybox:1.28
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: VERSION
+              value: "%VERSION%"
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              echo "host=$(hostname) version=$VERSION";
+              echo "$VERSION" >> /data/log;
+              sed "s/^/line=$(hostname)=/" /data/log;
+              sleep 3;
+              touch /tmp/healthy;
+              sleep 3600
+          livenessProbe:
+            exec:
+              command: [test, -f, /tmp/healthy]
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 100Mi

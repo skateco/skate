@@ -8,3 +8,4 @@ pub(crate) mod pod;
 pub(crate) mod pvc;
 pub(crate) mod secret;
 pub(crate) mod service;
+pub(crate) mod statefulset;

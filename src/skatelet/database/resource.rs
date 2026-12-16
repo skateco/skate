@@ -193,6 +193,13 @@ pub enum ResourceType {
         to_string = "daemonset"
     )]
     DaemonSet,
+    #[strum(
+        serialize = "statefulsets",
+        serialize = "statefulset",
+        serialize = "sts",
+        to_string = "statefulset"
+    )]
+    StatefulSet,
     #[strum(serialize = "ingress", to_string = "ingress")]
     Ingress,
     #[strum(serialize = "cronjobs", serialize = "cronjob", to_string = "cronjob")]
@@ -262,6 +269,9 @@ mod tests {
             ("daemonsets", ResourceType::DaemonSet),
             ("DaemonSet", ResourceType::DaemonSet),
             ("DaemonSets", ResourceType::DaemonSet),
+            ("sts", ResourceType::StatefulSet),
+            ("statefulsets", ResourceType::StatefulSet),
+            ("StatefulSet", ResourceType::StatefulSet),
             ("pvc", ResourceType::PersistentVolumeClaim),
             ("pvcs", ResourceType::PersistentVolumeClaim),
             ("PersistentVolumeClaim", ResourceType::PersistentVolumeClaim),

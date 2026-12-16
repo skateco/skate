@@ -650,6 +650,27 @@ async fn logs_deployment_lists_pods_by_label_without_a_shell() {
 }
 
 #[tokio::test]
+async fn logs_statefulset_lists_pods_by_label() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&Request::Logs {
+            kind: "statefulset".into(),
+            name: "db".into(),
+            namespace: "web".into(),
+            follow: false,
+            tail: None,
+        })
+        .await;
+    s.assert_ok();
+    assert_eq!(
+        h.deps.exec.calls(),
+        vec![
+            "podman pod ls --filter label=skate.io/statefulset=db --filter label=skate.io/namespace=web -q"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn logs_failure_is_reported() {
     let mut h = Harness::new().await;
     h.config.podman = "/nonexistent/podman".into();
@@ -805,6 +826,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![]),
         pods: true,
         host: false,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "sudo podman pod ps"), "{calls:?}");
@@ -819,6 +841,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![ResourceType::Secret]),
         pods: false,
         host: false,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "podman secret ls"), "{calls:?}");
@@ -829,6 +852,7 @@ async fn a_scoped_get_info_runs_only_what_it_asks_for() {
         kinds: Some(vec![ResourceType::Deployment]),
         pods: false,
         host: true,
+        pod_names: None,
     })
     .await;
     assert!(ran(&calls, "podman --version"), "{calls:?}");
@@ -1102,6 +1126,20 @@ async fn apply_deployment_whose_template_targets_skate_is_rejected() {
     );
     if let SupportedResources::Deployment(d) = &mut r {
         let meta = d.spec.as_mut().unwrap().template.metadata.as_mut().unwrap();
+        meta.namespace = Some("skate".into());
+    }
+    let s = h.run(&apply(serde_yaml::to_string(&r).unwrap())).await;
+    assert_reserved(&s, &h);
+}
+
+#[tokio::test]
+async fn apply_statefulset_whose_template_targets_skate_is_rejected() {
+    let h = Harness::new().await;
+    let mut r = fixed_up(&crate::test_helpers::objects::statefulset_yaml(
+        "db", "web", 1, "",
+    ));
+    if let SupportedResources::StatefulSet(s) = &mut r {
+        let meta = s.spec.as_mut().unwrap().template.metadata.as_mut().unwrap();
         meta.namespace = Some("skate".into());
     }
     let s = h.run(&apply(serde_yaml::to_string(&r).unwrap())).await;
@@ -1978,7 +2016,7 @@ async fn a_version_3_client_is_told_both_versions() {
     )
     .unwrap();
     let s = run_with(&h.deps, &h.config, &bytes).await;
-    s.assert_rejected("protocol version mismatch: client 3, gateway 4");
+    s.assert_rejected("protocol version mismatch: client 3, gateway 5");
 }
 
 fn configmap_doc(value: &str, generation: i64) -> (String, String) {

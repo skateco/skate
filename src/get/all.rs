@@ -16,6 +16,7 @@ use crate::get::lister::{Lister, NameFilters, ResourceLister};
 use crate::get::pvc::PvcListItem;
 use crate::get::secret::SecretListItem;
 use crate::get::service::ServiceListItem;
+use crate::get::statefulset::StatefulSetListItem;
 use crate::get::{Get, GetDeps, GetListV1, GetObjectArgs, OutputFormat};
 use crate::node_client::SecretValues;
 use crate::object_list_item::ObjectListItem;
@@ -141,6 +142,7 @@ fn apply_rank(t: &ResourceType) -> u8 {
         ResourceType::ClusterIssuer => SupportedResources::ClusterIssuer(Default::default()),
         ResourceType::Service => SupportedResources::Service(Default::default()),
         ResourceType::Deployment => SupportedResources::Deployment(Default::default()),
+        ResourceType::StatefulSet => SupportedResources::StatefulSet(Default::default()),
         ResourceType::DaemonSet => SupportedResources::DaemonSet(Default::default()),
         ResourceType::CronJob => SupportedResources::CronJob(Default::default()),
         ResourceType::Ingress => SupportedResources::Ingress(Default::default()),
@@ -176,6 +178,12 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             "deployments",
             ResourceType::Deployment,
             rows::<_, DeploymentListItem>(api::deployments, state, &filter),
+            args.neat,
+        ),
+        Section::new(
+            "statefulsets",
+            ResourceType::StatefulSet,
+            rows::<_, StatefulSetListItem>(api::statefulsets, state, &filter),
             args.neat,
         ),
         Section::new(
@@ -400,6 +408,10 @@ mod tests {
                 |_| {},
             ),
             stored_record(
+                &crate::test_helpers::objects::statefulset_yaml("db", "web", 2, ""),
+                |_| {},
+            ),
+            stored_record(
                 &format!(
                     "apiVersion: apps/v1\nkind: DaemonSet\nmetadata: {{name: agent, namespace: default}}\nspec:\n  selector: {{matchLabels: {{app: agent}}}}\n  template:\n    metadata: {{labels: {{app: agent}}}}\n    spec:\n{}",
                     pod_spec(6)
@@ -510,6 +522,7 @@ mod tests {
                 "clusterissuers",
                 "services",
                 "deployments",
+                "statefulsets",
                 "daemonsets",
                 "cronjobs",
                 "ingresses"
@@ -523,6 +536,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(names("deployments"), ["api"]);
+        assert_eq!(names("statefulsets"), ["db"]);
         assert_eq!(names("persistentvolumeclaims"), ["db-data"]);
         // sorted by namespace, then name
         assert_eq!(names("secrets"), ["app-env", "db"]);
@@ -549,7 +563,7 @@ mod tests {
         assert!(!yaml.contains("kind: List"), "{yaml}");
         assert!(!yaml.contains("skate.io/"), "{yaml}");
         let docs: Vec<&str> = yaml.split("---\n").collect();
-        assert_eq!(docs.len(), 11, "{yaml}");
+        assert_eq!(docs.len(), 12, "{yaml}");
         let secret = docs
             .iter()
             .rposition(|d| d.contains("kind: Secret"))
@@ -563,7 +577,7 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(&render(&sections, Some(OutputFormat::Json), None)).unwrap();
         assert_eq!(json["kind"], "List");
-        assert_eq!(json["items"].as_array().unwrap().len(), 11);
+        assert_eq!(json["items"].as_array().unwrap().len(), 12);
         assert_eq!(json["items"][0]["kind"], "StorageClass");
 
         assert_eq!(
@@ -614,7 +628,7 @@ mod tests {
         std::fs::write(&file, &yaml).unwrap();
 
         let reapplied = read_manifests(vec![file.to_string_lossy().to_string()]).unwrap();
-        assert_eq!(reapplied.len(), 11, "{yaml}");
+        assert_eq!(reapplied.len(), 12, "{yaml}");
         let stored = records();
         for r in reapplied {
             let mut fixed = r.fixup().unwrap();

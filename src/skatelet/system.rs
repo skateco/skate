@@ -257,7 +257,7 @@ pub(crate) async fn info_json(
     });
 
     let podman_pod_info = match scope.pods {
-        true => Some(list_pods(execer.as_ref())?),
+        true => Some(list_pods(execer.as_ref(), scope.pod_names.as_deref())?),
         false => None,
     };
 
@@ -316,7 +316,11 @@ pub(crate) async fn info_json(
 }
 
 /// The node's pods as podman reports them, with their containers' runtime specs.
-fn list_pods(execer: &dyn ShellExec) -> Result<Vec<PodmanPodInfo>, Box<dyn Error>> {
+/// Only those named in `names`, when given.
+fn list_pods(
+    execer: &dyn ShellExec,
+    names: Option<&[String]>,
+) -> Result<Vec<PodmanPodInfo>, Box<dyn Error>> {
     let pod_list_result = match execer.exec(
         "sudo",
         &[
@@ -343,6 +347,9 @@ fn list_pods(execer: &dyn ShellExec) -> Result<Vec<PodmanPodInfo>, Box<dyn Error
 
     let mut podman_pod_info: Vec<PodmanPodInfo> = serde_json::from_str(&pod_list_result)
         .map_err(|e| anyhow!(e).context("failed to deserialize pod info"))?;
+    if let Some(names) = names {
+        podman_pod_info.retain(|p| names.contains(&p.name));
+    }
     inspect_containers(execer, &mut podman_pod_info);
     Ok(podman_pod_info)
 }
@@ -496,6 +503,25 @@ impl SystemInfo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pod_filter_lists_and_inspects_only_those_pods() {
+        use super::*;
+        let ps = r#"[{"Id":"p0","Name":"sts-db-0.web","Status":"Running","Created":"2026-12-01T10:00:00+01:00","Labels":{},"Containers":[{"Id":"c0","Names":"sts-db-0.web-app","Status":"running"}]},{"Id":"p1","Name":"sts-db-1.web","Status":"Running","Created":"2026-12-01T10:00:00+01:00","Labels":{},"Containers":[{"Id":"c1","Names":"sts-db-1.web-app","Status":"running"}]}]"#;
+        let inspect =
+            r#"[{"Id":"c0","IsInfra":false,"Config":{},"State":{"Health":{"Status":"starting"}}}]"#;
+        let exec = crate::test_helpers::exec::RecordingExec::with_responses(&[ps, inspect]);
+        let pods = list_pods(&exec, Some(&["sts-db-0.web".to_string()])).unwrap();
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].name, "sts-db-0.web");
+        let calls = exec.calls();
+        assert_eq!(calls[1], "sudo podman container inspect c0", "{calls:?}");
+        let c = &pods[0].containers.as_ref().unwrap()[0];
+        assert_eq!(
+            c.runtime.as_ref().unwrap().health.as_deref(),
+            Some("starting")
+        );
+    }
+
     #[test]
     fn should_get_cpu_total_millis() {
         use super::*;
