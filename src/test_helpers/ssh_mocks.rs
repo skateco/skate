@@ -666,9 +666,12 @@ mod mock_transport {
                 None => Ok(Default::default()),
             }
         }
-        async fn execute_stdout(&self, cmd: &str, _: bool, _: bool) -> Result<(), Box<dyn Error>> {
-            self.record("execute_stdout", cmd);
-            Ok(())
+        async fn exec_channel(&self, cmd: &str) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+            self.record("exec_channel", cmd);
+            match &self.admin_transport {
+                Some(t) => Ok(t.open_exec(cmd).await?),
+                None => Err("no transport for exec_channel".into()),
+            }
         }
         async fn execute_to_sender(
             &self,
