@@ -50,6 +50,8 @@ const SKATE_ROUTES_TIMER: &str = include_str!("resources/skate-routes.timer");
 const SKATE_GATEWAY_SOCKET: &str = include_str!("resources/skate-gateway.socket");
 const SKATE_IPVSMON_SERVICE: &str = include_str!("resources/skate-ipvsmon.service");
 const SKATE_IPVSMON_TIMER: &str = include_str!("resources/skate-ipvsmon.timer");
+const SKATE_DNS_SERVICE: &str = include_str!("resources/skate-dns.service");
+const SKATE_DNS_TIMER: &str = include_str!("resources/skate-dns.timer");
 const SKATE_GATEWAY_SERVICE: &str = include_str!("resources/skate-gateway@.service");
 const DEFAULT_POLICY: &str = include_str!("resources/default-policy.yaml");
 
@@ -64,10 +66,14 @@ const SSH_KEY_TYPES: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
+/// The address on every node where coredns answers pods.
+pub const CLUSTER_DNS_IP: &str = "169.254.53.53";
+pub const CLUSTER_DNS_INTERFACE: &str = "skate-dns";
+
 const RESOLVED_DROPIN: &str = "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n";
 // no-resolv makes dnsmasq respect our localhost upstream; otherwise it sees localhost in
 // /etc/resolv.conf and ignores ours
-const DNSMASQ_DROPIN: &str = "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\n";
+const DNSMASQ_DROPIN: &str = "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\nbind-dynamic\nexcept-interface=skate-dns\n";
 
 fn policy_for_cluster(cluster: &Cluster) -> anyhow::Result<String> {
     if cluster
@@ -301,6 +307,7 @@ impl NodeSpec {
                 &serde_json::json!({
                     "default_subnet": node.subnet_cidr,
                     "network_backend": network_backend,
+                    "cluster_dns": CLUSTER_DNS_IP,
                 }),
             )
             .context("failed to render containers.conf")?;
@@ -377,6 +384,22 @@ impl NodeSpec {
                 Unit {
                     name: "podman-restart.service".to_string(),
                     content: None,
+                    enable: true,
+                    start: true,
+                },
+                Unit {
+                    name: "skate-dns.service".to_string(),
+                    content: Some(
+                        SKATE_DNS_SERVICE
+                            .replace("%%interface%%", CLUSTER_DNS_INTERFACE)
+                            .replace("%%address%%", CLUSTER_DNS_IP),
+                    ),
+                    enable: true,
+                    start: false,
+                },
+                Unit {
+                    name: "skate-dns.timer".to_string(),
+                    content: Some(SKATE_DNS_TIMER.to_string()),
                     enable: true,
                     start: true,
                 },
@@ -970,6 +993,39 @@ mod tests {
     #[test]
     fn node_spec_snapshot_fedora() {
         assert_snapshot("fedora", &spec_for(Distribution::Fedora));
+    }
+
+    #[test]
+    fn node_spec_points_containers_at_the_cluster_dns_address() {
+        let spec = spec_for(Distribution::Ubuntu);
+        assert!(
+            spec.containers
+                .containers_conf
+                .contains(&format!("dns_servers = [ \"{CLUSTER_DNS_IP}\" ]"))
+        );
+        let unit = spec
+            .units
+            .iter()
+            .find(|u| u.name == "skate-dns.service")
+            .unwrap();
+        let content = unit.content.as_deref().unwrap();
+        assert!(content.contains(&format!(
+            "ip addr replace {CLUSTER_DNS_IP}/32 dev {CLUSTER_DNS_INTERFACE}"
+        )));
+        assert!(content.contains("Before=podman-restart.service"));
+        assert!(unit.enable && !unit.start);
+        assert!(!content.contains("RemainAfterExit"));
+        let timer = spec
+            .units
+            .iter()
+            .find(|u| u.name == "skate-dns.timer")
+            .unwrap();
+        assert!(timer.enable && timer.start);
+        assert!(
+            spec.dns
+                .dnsmasq_dropin
+                .contains(&format!("except-interface={CLUSTER_DNS_INTERFACE}\n"))
+        );
     }
 
     #[test]

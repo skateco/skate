@@ -12,5 +12,8 @@ namespaces:
     hostPath:
       # coredns: reads and writes the addnhosts file
       - prefix: /var/lib/skate/dns
+      # coredns: forwards public names to the host's resolvers
+      - prefix: /etc/resolv.conf
+        readOnly: true
       # nginx-ingress: config, plus letsencrypt_storage below it
       - prefix: /var/lib/skate/ingress

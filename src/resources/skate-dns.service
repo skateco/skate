@@ -1,0 +1,11 @@
+[Unit]
+Description=Add the skate cluster DNS address
+Before=podman-restart.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'ip link show %%interface%% >/dev/null 2>&1 || ip link add %%interface%% type dummy || { echo "cannot add %%interface%%: load the dummy kernel module" >&2; exit 1; }'
+ExecStart=/bin/sh -c 'ip addr replace %%address%%/32 dev %%interface%% && ip link set %%interface%% up'
+
+[Install]
+WantedBy=multi-user.target
