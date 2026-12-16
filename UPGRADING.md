@@ -13,6 +13,9 @@ Service had no backend for it. Now its backend is its node's address and the `ta
 A host-network DaemonSet, such as coredns or node exporter, now also gets a record in
 `pod.cluster.skate`.
 
+If you change a node's `peer_host` later, create its host-network pods again after
+`skate upgrade node`. Their records keep the old address until they start again.
+
 ## One Service IP on every node
 
 Before, each node gave a Service its own IP, so a Service could have a different IP on each

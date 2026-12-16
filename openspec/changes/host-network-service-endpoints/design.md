@@ -14,4 +14,4 @@ IPVS on every node sends traffic to the backend address. On a node with two netw
 
 ## Verified on a 3-node cluster
 
-With a record for node exporter on one node and a Service on port 9100, the node itself, the other nodes, and pods on all three nodes (also on the backend's node) reached the backend through the Service IP.
+With a record added by hand for node exporter on one node and a Service on port 9100, the node itself, the other nodes, and pods on all three nodes (also on the backend's node) reached the backend through the Service IP.

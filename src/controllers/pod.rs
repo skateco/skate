@@ -150,9 +150,8 @@ impl PodController {
         // Remove the pod's DNS address and disable it from its owning deployment's
         // IPVS set before removing the pod. All commands use fixed argv.
         let pod_name = id;
-        // Best effort: pods without their own network (hostNetwork, e.g. coredns) have no
-        // infra container and no DNS entry, and a failed DNS cleanup mustn't stop the pod
-        // being removed (it would then block its own replacement).
+        // Best effort: a failed DNS cleanup mustn't stop the pod being removed (it would
+        // then block its own replacement).
         let ips = match self
             .execer
             .exec("skatelet", &["dns", "remove", "--pod-id", pod_name], None)

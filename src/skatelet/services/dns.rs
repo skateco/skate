@@ -265,26 +265,10 @@ impl<'a> DnsService<'a> {
     }
 
     fn extract_skate_ip(json: Value) -> Option<String> {
-        json["NetworkSettings"]["Networks"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .filter_map(|(k, v)| {
-                if k.eq("skate") {
-                    match v["IPAddress"].as_str() {
-                        Some(ip) => match ip {
-                            "" => None,
-                            _ => Some(ip.to_string()),
-                        },
-                        None => None,
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<String>>()
-            .first()
-            .cloned()
+        json["NetworkSettings"]["Networks"]["skate"]["IPAddress"]
+            .as_str()
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string)
     }
 
     pub fn wait_and_enable_healthy(&self, container_id: String) -> Result<(), SkateError> {
@@ -614,8 +598,12 @@ mod tests {
         })
     }
 
+    // podman 4.9 and 5.8 print this for the infra container of a hostNetwork pod
     fn host_network() -> Value {
-        infra("host", serde_json::json!({"host": {"IPAddress": ""}}))
+        infra(
+            "host",
+            serde_json::json!({"host": {"IPAddress": "", "NetworkID": "host", "Gateway": ""}}),
+        )
     }
 
     #[test]
@@ -632,6 +620,15 @@ mod tests {
     fn a_host_network_pod_uses_the_node_address() {
         let ip = DnsService::pod_ip(&host_network(), || Some("192.168.1.216".into()));
         assert_eq!(ip.as_deref(), Some("192.168.1.216"));
+    }
+
+    #[test]
+    fn a_container_without_networks_gets_no_record() {
+        let container = serde_json::json!({"HostConfig": {"NetworkMode": "none"}});
+        assert_eq!(
+            DnsService::pod_ip(&container, || panic!("node address read")),
+            None
+        );
     }
 
     #[test]

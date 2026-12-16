@@ -15,5 +15,5 @@
 
 ## 4. Cluster check
 
-- [x] 4.1 On a 3-node cluster, reach a host-network backend through a Service IP from every node and from pods on every node
-- [ ] 4.2 After the release, move Home Assistant to the host network and reach it through its Ingress
+- [x] 4.1 On a 3-node cluster, with a record added by hand, reach a host-network backend through a Service IP from every node and from pods on every node
+- [ ] 4.2 After the release, check that the hook writes the record, move Home Assistant to the host network and reach it through its Ingress

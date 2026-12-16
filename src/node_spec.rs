@@ -470,8 +470,6 @@ impl NodeSpec {
         Ok(spec)
     }
 
-    /// Checks every name, path component and value that setup uses in a path or passes
-    /// to a command. Setup refuses a spec that fails this before changing anything.
     /// The address other nodes reach this node at.
     pub fn node_address(&self) -> &str {
         if self.peer_host.is_empty() {
@@ -481,6 +479,8 @@ impl NodeSpec {
         }
     }
 
+    /// Checks every name, path component and value that setup uses in a path or passes
+    /// to a command. Setup refuses a spec that fails this before changing anything.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.version != NODE_SPEC_VERSION {
             bail!(
