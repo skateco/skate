@@ -179,13 +179,7 @@ impl ServiceController {
         )
         .await?;
 
-        let conf = format!("{}/keepalived/{}.conf", self.skate_var_path, ns_name);
-        match fs::remove_file(&conf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => error!("failed to remove {}: {}", conf, e),
-        }
-
+        // the sync removes the keepalived config and reloads keepalived
         self.start_sync();
         Ok(())
     }
@@ -364,6 +358,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_then_sync_reloads_keepalived() {
+        use crate::skatelet::ipvs::{IpvsPaths, sync_all};
+        use crate::test_helpers::exec::RecordingExec;
+        use std::collections::HashSet;
+
+        let deps = TestDeps::new(None).await;
+        let dir = TempDir::new();
+        let ctrl = controller(&deps, &dir);
+        let paths = IpvsPaths {
+            keepalived_dir: dir.path().join("keepalived"),
+            run_dir: dir.path().join("run"),
+        };
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        let mut svc = service(None);
+        svc.spec.as_mut().unwrap().selector = Some(BTreeMap::from([(
+            "app.kubernetes.io/name".to_string(),
+            "web".to_string(),
+        )]));
+        let backends = |_: &str| HashSet::from(["20.1.0.5".to_string()]);
+
+        ctrl.apply(&svc).await.unwrap();
+        sync_all(&deps.db, &RecordingExec::default(), &paths, &backends)
+            .await
+            .unwrap();
+        let conf = paths.keepalived_dir.join("web.default.conf");
+        assert!(conf.exists());
+
+        ctrl.delete(&svc).await.unwrap();
+        let exec = RecordingExec::default();
+        sync_all(&deps.db, &exec, &paths, &backends).await.unwrap();
+        assert!(!conf.exists());
+        assert!(
+            exec.calls()
+                .contains(&"systemctl reload keepalived".to_string()),
+            "{:?}",
+            exec.calls()
+        );
+    }
+
+    #[tokio::test]
     async fn apply_and_delete_touch_no_units() {
         let deps = TestDeps::new(None).await;
         let dir = TempDir::new();
@@ -386,7 +420,7 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("skate-ipvsmon")
         }));
-        assert!(!conf.exists());
+        assert!(conf.exists());
         assert!(stored_ip(&deps).await.is_none());
         assert!(dns_lines(&dir).is_empty());
     }

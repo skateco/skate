@@ -11,7 +11,7 @@ pub(crate) mod dns;
 pub(crate) mod gateway;
 mod gateway_client;
 mod gateway_io;
-mod ipvs;
+pub(crate) mod ipvs;
 mod oci;
 pub(crate) mod protocol;
 #[cfg(test)]
