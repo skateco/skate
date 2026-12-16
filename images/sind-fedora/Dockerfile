@@ -93,9 +93,8 @@ RUN mkdir -p /etc/containers /etc/skate && \
         's|^mountopt[[:space:]]*=.*$|mountopt = "nodev,fsync=0"|g' \
         /etc/containers/storage.conf && \
     chmod 644 /etc/containers/storage.conf && \
-    sed -i -e \
-        's|^[\#]\?short-name-mode\s\?=.*|short-name-mode="permissive"|g' \
-       /etc/containers/registries.conf && \
+    mkdir -p /etc/containers/registries.conf.d && \
+    printf 'short-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/50-skate-short-name-mode.conf && \
     mkdir -p /etc/containers/networks && \
     mkdir -p /home/skate/.config/containers &&  \
     mkdir -p /etc/sudoers.d && \
