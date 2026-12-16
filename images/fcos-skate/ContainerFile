@@ -6,8 +6,10 @@ RUN dnf install -y \
     rsyslog  \
     wget \
     keepalived && \
-    # set registry short name mode to permissive
-    sed -i 's|^[\#]\?short-name-mode\s\?=.*|short-name-mode=\"permissive\"|g' /etc/containers/registries.conf && \
+    # set registry short name mode to permissive with a drop-in: Fedora 45 no longer
+    # ships /etc/containers/registries.conf (the defaults live in /usr/share/containers)
+    mkdir -p /etc/containers/registries.conf.d && \
+    printf 'short-name-mode = "permissive"\n' > /etc/containers/registries.conf.d/99-skate-short-name-mode.conf && \
     wget -O /tmp/install-skatelet.sh https://raw.githubusercontent.com/skateco/skate/refs/heads/main/hack/install-skatelet.sh && \
     DEBUG=1 INSTALL_PATH=/usr/sbin VERSION=$VERSION bash /tmp/install-skatelet.sh && \
     ostree container commit
