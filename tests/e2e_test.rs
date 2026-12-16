@@ -1347,6 +1347,12 @@ async fn test_statefulset() -> Result<(), anyhow::Error> {
         assert!(logs.contains(&format!("line=db-{i}=v1")), "{logs}");
     }
 
+    skate_stdout("delete", &["statefulset", "db", "-n", "test-statefulset"]).await?;
+    let (stdout, _) = skate("get", &["pods", "-n", "test-statefulset"]).await?;
+    assert_eq!(stdout.lines().skip(1).count(), 0, "{stdout}");
+    let (stdout, _) = skate("get", &["pvc", "-n", "test-statefulset"]).await?;
+    assert!(stdout.contains("data-db-0"), "{stdout}");
+
     skate_stdout("delete", &["namespace", "test-statefulset"]).await?;
     Ok(())
 }

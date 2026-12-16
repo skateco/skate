@@ -51,6 +51,7 @@ pub enum DeleteResourceCommands {
     Secret(DeleteResourceArgs),
     Configmap(DeleteResourceArgs),
     Deployment(DeleteResourceArgs),
+    Statefulset(DeleteResourceArgs),
     Daemonset(DeleteResourceArgs),
     Service(DeleteResourceArgs),
     Clusterissuer(DeleteResourceArgs),
@@ -84,6 +85,7 @@ impl DeleteArgs {
             "secret" => DeleteResourceCommands::Secret(resource_args),
             "configmap" => DeleteResourceCommands::Configmap(resource_args),
             "deployment" => DeleteResourceCommands::Deployment(resource_args),
+            "statefulset" => DeleteResourceCommands::Statefulset(resource_args),
             "daemonset" => DeleteResourceCommands::Daemonset(resource_args),
             "service" => DeleteResourceCommands::Service(resource_args),
             "clusterissuer" => DeleteResourceCommands::Clusterissuer(resource_args),
@@ -116,6 +118,7 @@ impl<D: DeleteDeps> Deleter<D> {
             | DeleteResourceCommands::Secret(resource_args)
             | DeleteResourceCommands::Configmap(resource_args)
             | DeleteResourceCommands::Deployment(resource_args)
+            | DeleteResourceCommands::Statefulset(resource_args)
             | DeleteResourceCommands::Daemonset(resource_args)
             | DeleteResourceCommands::Service(resource_args)
             | DeleteResourceCommands::Clusterissuer(resource_args)
@@ -156,6 +159,16 @@ impl<D: DeleteDeps> Deleter<D> {
             DeleteResourceCommands::Deployment(resource_args) => {
                 self.delete_deployment(args.clone(), resource_args.clone())
                     .await
+            }
+            DeleteResourceCommands::Statefulset(resource_args) => {
+                self.manifest_delete(
+                    &SupportedResources::StatefulSet(k8s_openapi::api::apps::v1::StatefulSet {
+                        metadata: Self::deletion_metadata(resource_args.clone()),
+                        ..Default::default()
+                    }),
+                    args.termination_grace_period,
+                )
+                .await
             }
             DeleteResourceCommands::Service(resource_args) => {
                 self.delete_service(args.clone(), resource_args.clone())

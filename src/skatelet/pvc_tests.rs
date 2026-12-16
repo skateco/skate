@@ -198,3 +198,32 @@ async fn a_pvc_taking_another_owners_uid_base_is_refused() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn deleting_a_statefulset_by_name_removes_its_pods_and_record() {
+    let mut deps = deps_with_pvc(&[]).await;
+    deps.policy =
+        Some(crate::admission::Policy::parse("version: 1\ndefaults: {}\n", "test").unwrap());
+    let sts = resource(&crate::test_helpers::objects::statefulset_yaml(
+        "db", "web", 2, "",
+    ));
+    apply_supported_resource(deps.clone(), &sts).await.unwrap();
+    deps.exec = RecordingExec::with_responses(&[]);
+    Deleter { deps: deps.clone() }
+        .delete(DeleteArgs::named("statefulset", "db", "web").unwrap())
+        .await
+        .unwrap();
+    let calls = deps.exec.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains("label=skate.io/statefulset=db")),
+        "{calls:?}"
+    );
+    assert!(
+        get_resource(&deps.db, &ResourceType::StatefulSet, "db", "web")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
