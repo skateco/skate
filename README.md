@@ -705,6 +705,27 @@ its containers' usage (one `podman stats`). With `-o json` or `-o yaml` it print
 `PodMetrics` (`metrics.k8s.io/v1beta1`) with each container's usage, and `top nodes`
 prints `NodeMetrics`; neither prints Pods, and `skate get` never shows usage.
 
+## Running a command in a pod
+
+`skate exec` runs a command in a pod's container, like `kubectl exec`:
+
+```shell
+skate exec -n web api-1 -- ls -la /data
+skate exec -it deployment/api -- sh     # an interactive shell in the first running pod
+skate exec -i -c sidecar api-1 -- sh -c 'cat > /tmp/in' < local-file
+```
+
+The target is a pod, or `deployment/`, `statefulset/` or `daemonset/` and a name. The
+container is `-c`, else the container that the `kubectl.kubernetes.io/default-container`
+annotation names in the pod's applied manifest (the Pod, or its workload's pod
+template), else the pod's first container. `-i` passes stdin, and `-t` runs the command
+on a terminal. `-t` needs `-i` and a terminal as stdin; otherwise skate ignores it, as
+kubectl does. Without a terminal, stdout and stderr stay separate. Skate exits with the
+command's exit status, or 128 plus the signal number if a signal ended the command.
+
+Podman runs pods as root, so `skate exec` connects with the admin credential and runs
+`sudo podman exec` on the pod's node. It needs the sudo password, as admin operations do.
+
 ## Exporting resources
 
 `skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
@@ -883,7 +904,7 @@ or later; an older one rejects the request.
 ## The sudo password
 
 Admin operations (`create node`, `upgrade node`, `apply`/`delete` in the `skate`
-namespace, `rollout`, `cluster reschedule`) elevate with `sudo -k -S` on the admin
+namespace, `rollout`, `cluster reschedule`, `exec`) elevate with `sudo -k -S` on the admin
 account, so it needs a sudo password; `NOPASSWD` sudo is refused. By default Skate
 prompts for it on the terminal once per command and asks again if sudo rejects it.
 

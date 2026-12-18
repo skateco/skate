@@ -2,7 +2,7 @@ use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
     ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession, LeaseOutcome,
-    NODE_CONCURRENCY, SignAnswer, WriteStep,
+    NODE_CONCURRENCY, PtySize, SignAnswer, WriteStep,
 };
 use crate::github;
 use crate::skate::{Distribution, Platform};
@@ -114,6 +114,15 @@ pub trait NodeClient: Send + Sync {
     ) -> Result<(), Box<dyn Error>>;
     /// Starts `cmd` and gives its stdin and its output as events, for `skate node-shell`.
     async fn exec_channel(&self, cmd: &str) -> Result<Box<dyn ExecChannel>, Box<dyn Error>>;
+    /// `exec_channel` on a remote terminal of type `term`, for `skate exec -t`.
+    async fn exec_pty_channel(
+        &self,
+        _cmd: &str,
+        _term: &str,
+        _size: PtySize,
+    ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+        Err(anyhow!("node {} can't open a terminal", self.node_name()).into())
+    }
     async fn execute_to_sender(
         &self,
         cmd: &str,
@@ -229,9 +238,32 @@ impl SshExecChannel {
             ChannelMsg::Data { data } => Some(ChannelEvent::Stdout(data.to_vec())),
             ChannelMsg::ExtendedData { data, ext: 1 } => Some(ChannelEvent::Stderr(data.to_vec())),
             ChannelMsg::ExitStatus { exit_status } => Some(ChannelEvent::Exit(exit_status)),
+            ChannelMsg::ExitSignal { signal_name, .. } => {
+                signal_number(&signal_name).map(ChannelEvent::Signal)
+            }
             _ => None,
         }
     }
+}
+
+fn signal_number(sig: &russh::Sig) -> Option<u32> {
+    use russh::Sig;
+    Some(match sig {
+        Sig::HUP => 1,
+        Sig::INT => 2,
+        Sig::QUIT => 3,
+        Sig::ILL => 4,
+        Sig::ABRT => 6,
+        Sig::FPE => 8,
+        Sig::KILL => 9,
+        Sig::USR1 => 10,
+        Sig::SEGV => 11,
+        Sig::PIPE => 13,
+        Sig::ALRM => 14,
+        Sig::TERM => 15,
+        Sig::Custom(name) if name == "USR2" => 12,
+        Sig::Custom(_) => return None,
+    })
 }
 
 const STDIN_CHUNK: usize = 32 * 1024;
@@ -296,6 +328,10 @@ impl ExecChannel for SshExecChannel {
 
     async fn close_stdin(&mut self) -> anyhow::Result<()> {
         Ok(self.write.eof().await?)
+    }
+
+    async fn resize(&mut self, size: PtySize) -> anyhow::Result<()> {
+        Ok(self.write.window_change(size.cols, size.rows, 0, 0).await?)
     }
 
     async fn next_event(&mut self) -> Option<ChannelEvent> {
@@ -1170,6 +1206,18 @@ impl NodeClient for RealSsh {
     ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
         Ok(ExecTransport::open_exec(self, cmd).await?)
     }
+    async fn exec_pty_channel(
+        self: &RealSsh,
+        cmd: &str,
+        term: &str,
+        size: PtySize,
+    ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+        let ch = self.client.get_channel().await?;
+        ch.request_pty(true, term, size.cols, size.rows, 0, 0, &[])
+            .await?;
+        ch.exec(true, cmd).await?;
+        Ok(Box::new(SshExecChannel::new(ch)))
+    }
     async fn execute(self: &RealSsh, cmd: &str, print_cmd: bool) -> Result<String, Box<dyn Error>> {
         if print_cmd {
             cmd.lines()
@@ -1311,6 +1359,28 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockTransport;
 
     const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
+
+    #[test]
+    fn an_exit_signal_becomes_its_number() {
+        let msg = |sig| ChannelMsg::ExitSignal {
+            signal_name: sig,
+            core_dumped: false,
+            error_message: String::new(),
+            lang_tag: String::new(),
+        };
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::KILL)),
+            Some(ChannelEvent::Signal(9))
+        );
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::Custom("USR2".into()))),
+            Some(ChannelEvent::Signal(12))
+        );
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::Custom("XCPU".into()))),
+            None
+        );
+    }
 
     #[test]
     fn deploy_credential_selection_defaults_to_skate_deploy_unless_overridden() {

@@ -268,16 +268,52 @@ fn sudo_script(command: &str, payload: bool) -> anyhow::Result<String> {
     if command.contains('\'') {
         bail!("refusing a sudo command that contains a single quote");
     }
-    // Every command checks for the marker line, payload or not: under NOPASSWD sudo
-    // doesn't read the password, so the command would see it here and refuses.
-    let guard = format!(
-        r#"IFS= read -r l && [ "$l" = {PAYLOAD_MARKER} ] || {{ echo "{STDIN_GUARD_MESSAGE} (is NOPASSWD set for the admin user?); refusing" >&2; exit {STDIN_GUARD_EXIT}; }}"#
-    );
+    let guard = stdin_guard();
     if payload {
         Ok(format!("{guard}\n{command}"))
     } else {
         Ok(format!("{guard}\nexec </dev/null\n{command}"))
     }
+}
+
+/// Every command checks for the marker line, payload or not: under NOPASSWD sudo
+/// doesn't read the password, so the command would see it here and refuses.
+fn stdin_guard() -> String {
+    format!(
+        r#"IFS= read -r l && [ "$l" = {PAYLOAD_MARKER} ] || {{ echo "{STDIN_GUARD_MESSAGE} (is NOPASSWD set for the admin user?); refusing" >&2; exit {STDIN_GUARD_EXIT}; }}"#
+    )
+}
+
+/// Quotes `s` as one word for a POSIX shell.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Like `sudo_command` with a payload, for a command whose stdin is streamed after
+/// [`sudo_stream_preamble`]. The script is quoted, so `command` may hold any text.
+pub fn sudo_stream_command(command: &str) -> String {
+    format!(
+        "sudo -k -S -p '' sh -c {}",
+        shell_quote(&format!("{}\n{command}", stdin_guard()))
+    )
+}
+
+/// What a [`sudo_stream_command`] reads first: the password line, then the marker.
+pub fn sudo_stream_preamble(password: &str) -> Zeroizing<Vec<u8>> {
+    let mut data = Zeroizing::new(Vec::with_capacity(
+        password.len() + PAYLOAD_MARKER.len() + 2,
+    ));
+    data.extend_from_slice(password.as_bytes());
+    data.push(b'\n');
+    data.extend_from_slice(PAYLOAD_MARKER.as_bytes());
+    data.push(b'\n');
+    data
 }
 
 /// Runs one sudo command: the password line, then the marker and payload, then EOF.
@@ -327,6 +363,7 @@ async fn sudo_once(
             }
             ChannelEvent::Stderr(d) => stderr.extend(d),
             ChannelEvent::Exit(code) => exit_status = Some(code),
+            ChannelEvent::Signal(_) => {}
         }
     }
     Ok(ExecOutput {
@@ -440,6 +477,22 @@ impl ClusterAdmin<'_> {
             MAX_PASSWORD_ATTEMPTS
         )
         .into())
+    }
+
+    /// Checks the password with sudo on `t`, prompting as `run_sudo` does, and returns
+    /// it for a [`sudo_stream_command`].
+    pub async fn checked_password(
+        &self,
+        t: &dyn ExecTransport,
+        node_name: &str,
+    ) -> Result<Zeroizing<String>, Box<dyn Error>> {
+        let out = self
+            .run_sudo(t, node_name, VERIFY_COMMAND, None, false)
+            .await?;
+        if out.exit_status != Some(0) {
+            return Err(anyhow!("{}: sudo check failed: {}", node_name, out.stderr.trim()).into());
+        }
+        self.password(node_name, false).await
     }
 
     /// Runs the fixed `command` as root on `t`, sending the password once on stdin and
