@@ -15,16 +15,22 @@ use crate::util::NamespacedName;
 use crate::validation::validate_resource_names;
 use anyhow::anyhow;
 use clap::Args;
+use futures::FutureExt;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use std::error::Error;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 const HEADER: &str = "# Please edit the object below. Lines beginning with a '#' will be ignored,\n# and an empty file will abort the edit. If an error occurs while saving this file will be\n# reopened with the relevant failures.\n#\n";
+
+const MODIFIED: &str = "the object has been modified; please apply your changes to the latest version and try again. Run `skate edit` again to edit the latest version.";
 
 #[derive(Debug, Clone, Args)]
 pub struct EditArgs {
@@ -76,6 +82,20 @@ struct Target {
     name: String,
 }
 
+/// The kind names `skate get` and `skate delete` take, plus kubectl's short names.
+fn parse_kind(kind: &str) -> Option<ResourceType> {
+    let kind = kind.to_lowercase();
+    let kind = match kind.as_str() {
+        "deploy" => "deployment",
+        "ds" => "daemonset",
+        "svc" => "service",
+        "cj" => "cronjob",
+        "ing" | "ingresses" => "ingress",
+        k => k,
+    };
+    ResourceType::from_str(kind).ok()
+}
+
 impl Target {
     fn from_args(args: &EditArgs) -> Result<Self, SkateError> {
         let (kind, name) = match (args.resource.split_once('/'), &args.name) {
@@ -86,8 +106,7 @@ impl Target {
             }
             (None, None) => return Err(anyhow!("a resource name is needed").into()),
         };
-        let kind = ResourceType::from_str(&kind.to_lowercase())
-            .map_err(|_| anyhow!("unknown resource kind `{}`", kind))?;
+        let kind = parse_kind(kind).ok_or_else(|| anyhow!("unknown resource kind `{}`", kind))?;
         if matches!(kind, ResourceType::Node | ResourceType::Namespace) {
             return Err(anyhow!("`skate edit` does not support {}s", kind).into());
         }
@@ -107,10 +126,14 @@ impl Target {
             name,
         })
     }
+
+    fn id(&self) -> NamespacedName {
+        NamespacedName::new(&self.name, &self.namespace)
+    }
 }
 
 /// The resource as the user applied it, and the manifest the editor shows for it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Editable {
     id: NamespacedName,
     resource: SupportedResources,
@@ -132,7 +155,7 @@ impl Editable {
         let shown = match &resource {
             SupportedResources::Secret(s) => {
                 if is_redacted(s) {
-                    return Err(anyhow!("the values of Secret {} could not be read", id).into());
+                    return Err(redacted_error(&id, None));
                 }
                 SupportedResources::Secret(secret_as_data(s.clone()))
             }
@@ -182,6 +205,50 @@ fn is_redacted(secret: &Secret) -> bool {
             .any(|(_, v)| v.0.as_slice() == marker)
 }
 
+fn redacted_error(id: &NamespacedName, node: Option<&str>) -> SkateError {
+    let source = node.map(|n| format!(" on node {n}")).unwrap_or_default();
+    anyhow!(
+        "the values of Secret {id} could not be read: a value of the copy{source} is exactly `{REDACTED_SECRET_VALUE}`, \
+the text skate puts in place of a hidden value. skate does not edit the Secret, because it cannot tell a hidden value from a real one"
+    )
+    .into()
+}
+
+/// Fails if any node's copy of the Secret came back with hidden values.
+fn check_secret_copies(state: &ClusterState, target: &Target) -> Result<(), SkateError> {
+    let id = target.id();
+    for node in &state.nodes {
+        let Some(si) = node.host_info.as_ref().and_then(|h| h.system_info.as_ref()) else {
+            continue;
+        };
+        for object in si
+            .resources
+            .iter()
+            .filter(|o| o.resource_type == ResourceType::Secret && o.name == id)
+        {
+            if let Ok(SupportedResources::Secret(s)) = SupportedResources::try_from(object)
+                && is_redacted(&s)
+            {
+                return Err(redacted_error(&id, Some(&node.node_name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What tells two reads of the resource apart: the copy the catalogue picks, by its
+/// manifest hash and generation.
+fn fingerprint(state: &ClusterState, target: &Target) -> Option<(String, i64)> {
+    state
+        .quiet_catalogue(
+            std::slice::from_ref(&target.kind),
+            Some(&target.namespace),
+            Some(&target.name),
+        )
+        .first()
+        .map(|i| (i.object.manifest_hash.clone(), i.object.generation))
+}
+
 /// Moves every `stringData` value into `data`, as `kubectl edit` shows a Secret.
 fn secret_as_data(mut secret: Secret) -> Secret {
     if let Some(string_data) = secret.string_data.take() {
@@ -207,7 +274,6 @@ fn with_error(body: &str, error: &str) -> String {
     format!("{HEADER}# The edit failed:\n{lines}#\n{body}")
 }
 
-#[derive(Debug)]
 enum Step {
     Cancelled,
     GiveUp,
@@ -268,46 +334,125 @@ fn parse(editable: &Editable, body: &str) -> Result<Option<SupportedResources>, 
     Ok(Some(edited))
 }
 
-/// A file only the user can read, removed on drop unless kept.
+/// A file only the user can read, in a directory only the user can open. The directory
+/// is removed on drop unless kept.
 struct EditFile {
+    dir: PathBuf,
     path: PathBuf,
     keep: bool,
 }
 
 impl EditFile {
     fn create(text: &str) -> Result<Self, SkateError> {
-        let path =
-            std::env::temp_dir().join(format!("skate-edit-{}.yaml", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("skate-edit-{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let file_guard = EditFile {
+            path: dir.join("edit.yaml"),
+            dir,
+            keep: false,
+        };
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&path)?;
-        let file_guard = EditFile { path, keep: false };
+            .open(&file_guard.path)?;
         file.write_all(text.as_bytes())?;
         Ok(file_guard)
     }
 
     fn write(&self, text: &str) -> Result<(), SkateError> {
-        Ok(fs::write(&self.path, text)?)
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        Ok(file.write_all(text.as_bytes())?)
     }
 
     fn read(&self) -> Result<String, SkateError> {
-        Ok(fs::read_to_string(&self.path)?)
+        let meta = fs::symlink_metadata(&self.path)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_file() || meta.uid() != uid {
+            return Err(anyhow!(
+                "{} is no longer a regular file owned by you",
+                self.path.display()
+            )
+            .into());
+        }
+        let mut text = String::new();
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)?
+            .read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    /// Keeps the file and names it in the error.
+    fn keep(&mut self, reason: &str) -> SkateError {
+        self.keep = true;
+        anyhow!(
+            "{reason} A copy of your changes is in {}",
+            self.path.display()
+        )
+        .into()
     }
 }
 
 impl Drop for EditFile {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_dir_all(&self.dir);
         }
     }
 }
 
+/// The signals that end an edit while the file exists.
+struct Signals {
+    int: Signal,
+    term: Signal,
+    hup: Signal,
+}
+
+impl Signals {
+    fn new() -> Result<Self, SkateError> {
+        Ok(Signals {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+            hup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// The first signal that ends the edit. SIGINT is left to the editor while it runs,
+    /// as `git` does, so Ctrl-C in the editor does not end the edit.
+    async fn ending(&mut self, editor_runs: bool) -> &'static str {
+        loop {
+            tokio::select! {
+                _ = self.term.recv() => return "SIGTERM",
+                _ = self.hup.recv() => return "SIGHUP",
+                _ = self.int.recv() => if !editor_runs { return "SIGINT" },
+            }
+        }
+    }
+
+    fn forget_editor_interrupts(&mut self) {
+        while let Some(Some(())) = self.int.recv().now_or_never() {}
+    }
+}
+
+const MAY_HAVE_APPLIED: &str =
+    "An earlier apply may have partly succeeded; check the resource with `skate get`.";
+
+fn interrupted(signal: &str, applied: bool) -> SkateError {
+    let note = if applied { MAY_HAVE_APPLIED } else { "" };
+    anyhow!("Edit interrupted by {signal}, the edit file was removed. {note}").into()
+}
+
 pub struct Edit<D: ApplyDeps> {
     pub deps: D,
-    pub editor: Box<dyn Editor>,
+    pub editor: Arc<dyn Editor>,
 }
 
 impl<D: ApplyDeps> Edit<D> {
@@ -322,26 +467,44 @@ impl<D: ApplyDeps> Edit<D> {
         let state = self
             .state(&config, context.clone(), &target, session)
             .await?;
+        if target.kind == ResourceType::Secret {
+            check_secret_copies(&state, &target)?;
+        }
         let editable = Editable::new(find(&state, &target)?)?;
+        let expected = fingerprint(&state, &target);
+        drop(state);
 
-        let file = EditFile::create(&format!("{HEADER}{}", editable.text()?))?;
+        let mut signals = Signals::new()?;
+        let mut file = EditFile::create(&format!("{HEADER}{}", editable.text()?))?;
         let mut failed: Option<String> = None;
+        let mut applied = false;
         loop {
-            self.editor.edit(&file.path)?;
+            let edited = tokio::select! {
+                r = self.run_editor(&file.path) => r,
+                s = signals.ending(true) => return Err(interrupted(s, applied)),
+            };
+            signals.forget_editor_interrupts();
+            if let Err(e) = edited {
+                let reason = format!("the editor failed: {e}.");
+                return Err(match failed {
+                    Some(_) => file.keep(&reason),
+                    None => anyhow!("{reason}").into(),
+                });
+            }
             let text = file.read()?;
             let resource = match review(&editable, &text, failed.as_deref()) {
+                Step::Cancelled if applied => {
+                    return Err(anyhow!("Edit cancelled. {MAY_HAVE_APPLIED}").into());
+                }
                 Step::Cancelled => {
                     println!("Edit cancelled, no changes made.");
                     return Ok(());
                 }
                 Step::GiveUp => {
-                    let mut file = file;
-                    file.keep = true;
-                    return Err(anyhow!(
-                        "Edit cancelled, no valid changes were saved. A copy of your changes is in {}",
-                        file.path.display()
-                    )
-                    .into());
+                    let note = if applied { MAY_HAVE_APPLIED } else { "" };
+                    return Err(file.keep(&format!(
+                        "Edit cancelled, no valid changes were saved. {note}"
+                    )));
                 }
                 Step::Retry(error) => {
                     let body = strip_comments(&text);
@@ -351,15 +514,29 @@ impl<D: ApplyDeps> Edit<D> {
                 }
                 Step::Apply(resource) => *resource,
             };
-            match Apply::<D>::apply_supported_resources(
-                &self.deps,
-                &config,
-                context.clone(),
-                vec![resource],
-                false,
-            )
-            .await
-            {
+            let reached = AtomicBool::new(false);
+            let unchanged = |state: &ClusterState| {
+                if fingerprint(state, &target) != expected {
+                    return Err(anyhow!(MODIFIED).into());
+                }
+                reached.store(true, Ordering::SeqCst);
+                Ok(())
+            };
+            let result = tokio::select! {
+                r = Apply::<D>::apply_checked(
+                    &self.deps,
+                    &config,
+                    context.clone(),
+                    vec![resource],
+                    false,
+                    Some(&unchanged),
+                ) => r,
+                s = signals.ending(false) => {
+                    return Err(interrupted(s, applied || reached.load(Ordering::SeqCst)));
+                }
+            };
+            applied |= reached.load(Ordering::SeqCst);
+            match result {
                 Ok(()) => {
                     println!("{}/{} edited", target.kind, target.name);
                     return Ok(());
@@ -371,6 +548,14 @@ impl<D: ApplyDeps> Edit<D> {
                 }
             }
         }
+    }
+
+    async fn run_editor(&self, path: &Path) -> Result<(), String> {
+        let editor = self.editor.clone();
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || editor.edit(&path).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// The cluster state holding `target`. Secret values only come over the admin path.
@@ -468,6 +653,8 @@ mod tests {
         fn edit(&self, path: &Path) -> Result<(), Box<dyn Error>> {
             let text = fs::read_to_string(path)?;
             let mode = fs::metadata(path)?.permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(path.parent().unwrap())?.permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700, "the directory must be private");
             self.seen
                 .lock()
                 .unwrap()
@@ -505,7 +692,7 @@ mod tests {
         let nodes = Nodes::new(vec![node.clone(), n2.clone()]);
         let edit = Edit {
             deps: nodes,
-            editor: Box::new(editor),
+            editor: Arc::new(editor),
         };
         let res = edit
             .edit_with(
@@ -527,10 +714,27 @@ mod tests {
     #[test]
     fn target_parses_both_forms_and_defaults() {
         let dir = TempDir::new();
-        let t = Target::from_args(&args(&dir, "deploy/api", None));
-        assert!(t.is_err(), "deploy is not a kind skate knows");
-        let t = Target::from_args(&args(&dir, "deployment/api", None)).unwrap();
-        assert_eq!((t.kind, t.name.as_str()), (ResourceType::Deployment, "api"));
+        for kind in ["deploy", "deployment", "deployments", "Deployment"] {
+            let t = Target::from_args(&args(&dir, &format!("{kind}/api"), None)).unwrap();
+            assert_eq!((t.kind, t.name.as_str()), (ResourceType::Deployment, "api"));
+        }
+        for (kind, want) in [
+            ("secrets", ResourceType::Secret),
+            ("sts", ResourceType::StatefulSet),
+            ("configmaps", ResourceType::ConfigMap),
+            ("pvcs", ResourceType::PersistentVolumeClaim),
+            ("persistentvolumeclaim", ResourceType::PersistentVolumeClaim),
+            ("ds", ResourceType::DaemonSet),
+            ("svc", ResourceType::Service),
+        ] {
+            assert_eq!(
+                Target::from_args(&args(&dir, kind, Some("x")))
+                    .unwrap()
+                    .kind,
+                want
+            );
+        }
+        assert!(Target::from_args(&args(&dir, "nope", Some("x"))).is_err());
         let t = Target::from_args(&args(&dir, "cm", Some("conf"))).unwrap();
         assert_eq!(
             (t.kind, t.namespace.as_str()),
@@ -620,8 +824,13 @@ mod tests {
             unreachable!()
         };
         let redacted = crate::skatelet::system::redact_secret_values(s, false);
-        let err = Editable::new(SupportedResources::Secret(redacted)).unwrap_err();
-        assert!(err.to_string().contains("could not be read"), "{err}");
+        let err = Editable::new(SupportedResources::Secret(redacted))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(err.contains("exactly `<redacted>`"), "{err}");
+        assert!(err.contains("hidden value"), "{err}");
     }
 
     #[test]
@@ -683,7 +892,10 @@ mod tests {
         assert_eq!(seen[0].1, 0o600);
         assert!(seen[0].0.starts_with(HEADER));
         assert!(seen[0].0.contains("image: busybox"));
-        assert!(!seen[0].2.exists(), "the file must be removed");
+        assert!(
+            !seen[0].2.parent().unwrap().exists(),
+            "the directory must be removed"
+        );
     }
 
     #[tokio::test]
@@ -748,7 +960,7 @@ mod tests {
         assert!(err.contains(&path.display().to_string()), "{err}");
         assert!(path.exists(), "a copy of the changes is kept");
         assert!(fs::read_to_string(&path).unwrap().contains("image: nginx"));
-        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]
@@ -763,5 +975,333 @@ mod tests {
         .await;
         assert!(res.unwrap_err().to_string().contains("not found"));
         assert!(editor.seen().is_empty());
+    }
+
+    fn calls_of(calls: &[(String, String)], op: &str) -> Vec<String> {
+        calls
+            .iter()
+            .filter(|(o, _)| o == op)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
+    fn keep_out(path: &Path) {
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn every_node_reads_the_secret_with_its_values() {
+        let dir = TempDir::new();
+        let n1 = node_with(&[SECRET]);
+        let n2 = MockNodeClient::new("n2").with_host_info(node_state("n2").host_info.unwrap());
+        let nodes = Nodes::new(vec![n1.clone(), n2.clone()]);
+        let editor = Scripted::new(vec![Box::new(|t| t.replace("type: Opaque", "type: Other"))]);
+        let edit = Edit {
+            deps: nodes,
+            editor: Arc::new(editor),
+        };
+        edit.edit_with(
+            args(&dir, "secret", Some("db")),
+            &AdminSession::with_password(Some("pw".to_string().into())),
+        )
+        .await
+        .unwrap();
+        for node in [n1, n2] {
+            let calls = node.calls();
+            let lease = calls
+                .iter()
+                .position(|(op, _)| op == "take_write_lease")
+                .unwrap();
+            let fetches = calls_of(&calls[..lease], "get_node_system_info");
+            assert!(!fetches.is_empty(), "{calls:?}");
+            assert!(
+                fetches.iter().all(|f| f.starts_with("Include")),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removed_secret_key_is_removed() {
+        let dir = TempDir::new();
+        let editor = Scripted::new(vec![Box::new(|t| {
+            t.lines()
+                .filter(|l| !l.contains("token:"))
+                .map(|l| format!("{l}\n"))
+                .collect()
+        })]);
+        let (res, calls) = run(
+            node_with(&[SECRET]),
+            editor,
+            args(&dir, "secret", Some("db")),
+        )
+        .await;
+        res.unwrap();
+        let manifests = applied(&calls);
+        assert!(!manifests.is_empty(), "{calls:?}");
+        for m in manifests {
+            assert!(!m.contains("token"), "{m}");
+            assert!(m.contains("aHVudGVyMg==") || m.contains("hunter2"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn added_string_data_merges_with_unchanged_data() {
+        let dir = TempDir::new();
+        let editor = Scripted::new(vec![Box::new(|t| {
+            format!("{t}stringData:\n  extra: more\n")
+        })]);
+        let (res, calls) = run(
+            node_with(&[SECRET]),
+            editor,
+            args(&dir, "secret", Some("db")),
+        )
+        .await;
+        res.unwrap();
+        let manifests = applied(&calls);
+        assert!(!manifests.is_empty(), "{calls:?}");
+        for m in manifests {
+            assert!(m.contains("extra: more"), "{m}");
+            assert!(m.contains("token: c2VjcmV0"), "{m}");
+            assert!(m.contains("password: aHVudGVyMg=="), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redacted_copy_on_a_later_node_aborts() {
+        let dir = TempDir::new();
+        let n1 = node_with(&[SECRET]);
+        let redacted = {
+            let mut item = stored_record(SECRET, |_| {});
+            let SupportedResources::Secret(s) = SupportedResources::try_from(&item).unwrap() else {
+                unreachable!()
+            };
+            let s = crate::skatelet::system::redact_secret_values(s, false);
+            item.manifest = Some(to_manifest(&SupportedResources::Secret(s)).unwrap());
+            item
+        };
+        let mut host = node_state("n2").host_info.unwrap();
+        host.system_info.as_mut().unwrap().resources = vec![redacted];
+        let n2 = MockNodeClient::new("n2").with_host_info(host);
+        let editor = Scripted::new(vec![]);
+        let edit = Edit {
+            deps: Nodes::new(vec![n1.clone(), n2.clone()]),
+            editor: Arc::new(editor.clone()),
+        };
+        let err = edit
+            .edit_with(
+                args(&dir, "secret", Some("db")),
+                &AdminSession::with_password(Some("pw".to_string().into())),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("on node n2"), "{err}");
+        assert!(editor.seen().is_empty());
+        assert!(applied(&[n1.calls(), n2.calls()].concat()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_resource_changed_while_editing_is_not_applied() {
+        let dir = TempDir::new();
+        let changed = DEPLOYMENT.replace("image: busybox", "image: redis");
+        let mut later = node_state("n1").host_info.unwrap();
+        later.system_info.as_mut().unwrap().resources =
+            vec![stored_record(&changed, |m| m.generation = Some(2))];
+        let node = node_with(&[DEPLOYMENT]).then_host_info(later);
+        let editor = Scripted::new(vec![
+            Box::new(|t| t.replace("busybox", "nginx")),
+            Box::new(|t| {
+                assert!(t.contains("# the object has been modified"), "{t}");
+                assert!(t.contains("image: nginx"), "{t}");
+                t.to_string()
+            }),
+        ]);
+        let (res, calls) = run(node, editor.clone(), args(&dir, "deployment", Some("api"))).await;
+        let err = res.unwrap_err().to_string();
+        assert!(applied(&calls).is_empty(), "{calls:?}");
+        assert!(!err.contains("may have partly succeeded"), "{err}");
+        keep_out(&editor.seen()[0].2);
+    }
+
+    #[tokio::test]
+    async fn skate_apply_has_no_precondition() {
+        let dir = TempDir::new();
+        let mut later = node_state("n1").host_info.unwrap();
+        later.system_info.as_mut().unwrap().resources = vec![stored_record(
+            &DEPLOYMENT.replace("busybox", "redis"),
+            |m| m.generation = Some(2),
+        )];
+        let node = node_with(&[DEPLOYMENT]).then_host_info(later);
+        let n2 = MockNodeClient::new("n2").with_host_info(node_state("n2").host_info.unwrap());
+        let nodes = Nodes::new(vec![node.clone(), n2]);
+        let resource = SupportedResources::try_from(
+            &serde_yaml::from_str::<serde_yaml::Value>(&DEPLOYMENT.replace("busybox", "nginx"))
+                .unwrap(),
+        )
+        .unwrap();
+        let config = Config::load(Some(config_args(&dir, None).skateconfig)).unwrap();
+        Apply::apply_supported_resources(&nodes, &config, None, vec![resource], false)
+            .await
+            .unwrap();
+        assert!(!applied(&node.calls()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revert_after_a_failed_apply_does_not_claim_no_changes() {
+        for revert in [
+            Box::new(|t: &str| t.replace("nginx", "busybox")) as EditStep,
+            Box::new(|_: &str| String::new()),
+        ] {
+            let dir = TempDir::new();
+            let node = node_with(&[DEPLOYMENT]).rejecting_apply("image: nginx");
+            let editor = Scripted::new(vec![Box::new(|t| t.replace("busybox", "nginx")), revert]);
+            let (res, calls) =
+                run(node, editor.clone(), args(&dir, "deployment", Some("api"))).await;
+            assert!(!applied(&calls).is_empty(), "{calls:?}");
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("may have partly succeeded"), "{err}");
+            assert!(!editor.seen()[0].2.parent().unwrap().exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_editor_failure_after_a_failed_apply_keeps_the_file() {
+        struct FailSecond(Scripted);
+        impl Editor for FailSecond {
+            fn edit(&self, path: &Path) -> Result<(), Box<dyn Error>> {
+                if !self.0.seen().is_empty() {
+                    return Err("boom".into());
+                }
+                self.0.edit(path)
+            }
+        }
+        let dir = TempDir::new();
+        let node = node_with(&[DEPLOYMENT]).rejecting_apply("image: nginx");
+        let scripted = Scripted::new(vec![Box::new(|t| t.replace("busybox", "nginx"))]);
+        let edit = Edit {
+            deps: Nodes::new(vec![node]),
+            editor: Arc::new(FailSecond(scripted.clone())),
+        };
+        let err = edit
+            .edit_with(
+                args(&dir, "deployment", Some("api")),
+                &AdminSession::with_password(None),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        let path = scripted.seen()[0].2.clone();
+        assert!(err.contains("boom"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(fs::read_to_string(&path).unwrap().contains("image: nginx"));
+        keep_out(&path);
+    }
+
+    #[tokio::test]
+    async fn errors_never_hold_secret_values() {
+        let dir = TempDir::new();
+        let node = node_with(&[SECRET]).rejecting_apply("type: Other");
+        let editor = Scripted::new(vec![
+            Box::new(|t| {
+                t.replace("type: Opaque", "type: Other")
+                    .replace("aHVudGVyMg==", "aHVudGVyMw==")
+            }),
+            Box::new(|t| t.to_string()),
+        ]);
+        let (res, _) = run(node, editor.clone(), args(&dir, "secret", Some("db"))).await;
+        let err = res.unwrap_err().to_string();
+        for value in ["hunter", "aHVudGVy", "c2VjcmV0"] {
+            assert!(!err.contains(value), "{err}");
+        }
+        keep_out(&editor.seen()[0].2);
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_edit_file_is_not_read() {
+        let dir = TempDir::new();
+        let target = dir.path().join("elsewhere.yaml");
+        fs::write(&target, DEPLOYMENT.replace("busybox", "nginx")).unwrap();
+        struct Swap(PathBuf, Arc<Mutex<Option<PathBuf>>>);
+        impl Editor for Swap {
+            fn edit(&self, path: &Path) -> Result<(), Box<dyn Error>> {
+                *self.1.lock().unwrap() = Some(path.to_path_buf());
+                fs::remove_file(path)?;
+                std::os::unix::fs::symlink(&self.0, path)?;
+                Ok(())
+            }
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let node = node_with(&[DEPLOYMENT]);
+        let edit = Edit {
+            deps: Nodes::new(vec![node.clone()]),
+            editor: Arc::new(Swap(target, seen.clone())),
+        };
+        let err = edit
+            .edit_with(
+                args(&dir, "deployment", Some("api")),
+                &AdminSession::with_password(None),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no longer a regular file"), "{err}");
+        assert!(applied(&node.calls()).is_empty());
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_edit_removes_the_file() {
+        struct Waiting {
+            opened: Mutex<std::sync::mpsc::Sender<PathBuf>>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl Editor for Waiting {
+            fn edit(&self, path: &Path) -> Result<(), Box<dyn Error>> {
+                self.opened.lock().unwrap().send(path.to_path_buf())?;
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+                Ok(())
+            }
+        }
+        let dir = TempDir::new();
+        let (opened_tx, opened) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let edit = Edit {
+            deps: Nodes::new(vec![node_with(&[SECRET])]),
+            editor: Arc::new(Waiting {
+                opened: Mutex::new(opened_tx),
+                release: Mutex::new(release_rx),
+            }),
+        };
+        let session = AdminSession::with_password(Some("pw".to_string().into()));
+        let mut fut = Box::pin(edit.edit_with(args(&dir, "secret", Some("db")), &session));
+        let path = loop {
+            tokio::select! {
+                r = &mut fut => panic!("the edit ended early: {:?}", r.err()),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    if let Ok(p) = opened.try_recv() { break p }
+                }
+            }
+        };
+        assert!(fs::read_to_string(&path).unwrap().contains("aHVudGVyMg=="));
+        drop(fut);
+        assert!(
+            !path.parent().unwrap().exists(),
+            "the directory must be removed"
+        );
+        release.send(()).unwrap();
     }
 }

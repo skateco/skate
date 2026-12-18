@@ -198,6 +198,8 @@ mod mock_transport {
         /// `get_node_system_info` reports this, renamed to the node, instead of an empty
         /// host.
         host_info: Option<HostInfo>,
+        /// Later `get_node_system_info` calls report these in turn, then the last one.
+        later_host_infos: Arc<Mutex<(usize, Vec<HostInfo>)>>,
         /// `remove_resource` fails with this error.
         remove_error: Option<String>,
         /// `logs` sends these chunks before it returns.
@@ -387,6 +389,12 @@ mod mock_transport {
             self
         }
 
+        /// Reports `host_info` from the next `get_node_system_info` call on.
+        pub fn then_host_info(self, host_info: HostInfo) -> Self {
+            self.later_host_infos.lock().unwrap().1.push(host_info);
+            self
+        }
+
         /// Fails `remove_resource` with `error`.
         pub fn failing_remove(mut self, error: &str) -> Self {
             self.remove_error = Some(error.to_string());
@@ -502,7 +510,20 @@ mod mock_transport {
             if let Some(e) = &self.system_info_error {
                 return Err(anyhow::anyhow!("{e}").into());
             }
-            Ok(match &self.host_info {
+            let host_info = {
+                let mut later = self.later_host_infos.lock().unwrap();
+                later.0 += 1;
+                match later.0 {
+                    1 => self.host_info.clone(),
+                    n => later
+                        .1
+                        .get(n - 2)
+                        .or(later.1.last())
+                        .cloned()
+                        .or(self.host_info.clone()),
+                }
+            };
+            Ok(match &host_info {
                 Some(h) => HostInfo {
                     node_name: self.name.clone(),
                     ..h.clone()

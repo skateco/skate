@@ -37,6 +37,8 @@ immediate shutdown.")]
     pub dry_run: bool,
 }
 
+pub(crate) type Precondition<'a> = &'a (dyn Fn(&ClusterState) -> Result<(), SkateError> + Sync);
+
 pub trait ApplyDeps: With<dyn SshManager> + RefreshDeps {}
 
 pub struct Apply<D: ApplyDeps> {
@@ -61,6 +63,19 @@ impl<D: ApplyDeps> Apply<D> {
         context: Option<String>,
         resources: Vec<SupportedResources>,
         dry_run: bool,
+    ) -> Result<(), SkateError> {
+        Self::apply_checked(deps, config, context, resources, dry_run, None).await
+    }
+
+    /// As [`Self::apply_supported_resources`], but `precondition` sees the state read
+    /// under the write lease and stops the apply before anything is written if it fails.
+    pub(crate) async fn apply_checked(
+        deps: &D,
+        config: &Config,
+        context: Option<String>,
+        resources: Vec<SupportedResources>,
+        dry_run: bool,
+        precondition: Option<Precondition<'_>>,
     ) -> Result<(), SkateError> {
         // fix up and validate before connecting, so invalid manifests fail early
         let objects: Vec<Result<_, _>> = resources
@@ -112,6 +127,10 @@ impl<D: ApplyDeps> Apply<D> {
             &InfoScope::placing(&kinds),
         )
         .await?;
+
+        if let Some(check) = precondition {
+            check(&state)?;
+        }
 
         if !dry_run {
             let keep: Vec<_> = objects

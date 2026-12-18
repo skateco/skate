@@ -232,7 +232,7 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
         Commands::Edit(args) => {
             let edit = Edit {
                 deps,
-                editor: Box::new(EnvEditor),
+                editor: std::sync::Arc::new(EnvEditor),
             };
             edit.edit(args).await
         }
