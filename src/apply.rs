@@ -178,7 +178,9 @@ pub fn read_manifests(filenames: Vec<String>) -> Result<Vec<SupportedResources>,
 
 /// A document is either a single resource or a `kind: List` whose `items` are
 /// each a resource (the shape `skate get -o yaml` emits). Nested Lists are not supported.
-fn resources_from_document(value: &Value) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
+pub(crate) fn resources_from_document(
+    value: &Value,
+) -> Result<Vec<SupportedResources>, Box<dyn Error>> {
     let is_list = value.get("kind").and_then(Value::as_str) == Some("List");
     let items = match value.get("items") {
         Some(Value::Sequence(items)) if is_list => items,

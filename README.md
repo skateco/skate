@@ -751,6 +751,22 @@ prints, and it applies resources in kind order (StorageClasses and PVCs, then
 Secrets, ClusterIssuers, Services, workloads and Ingresses), whatever order the files
 list them in.
 
+## Editing resources
+
+`skate edit` opens one stored resource in `$KUBE_EDITOR`, `$EDITOR` or `vi`, and applies
+it when you save, as `skate apply` would.
+
+```shell
+skate edit deployment api -n web
+skate edit secret/db -n web       # asks for the sudo password
+```
+
+The editor shows the manifest as you applied it, without skate's additions. A Secret
+shows its real values, base64-encoded in `data`, read over the admin credential. If you
+save without changes, nothing is applied. If the file does not parse or the apply fails,
+the editor opens again with the error at the top. The edit file has mode `0600` and is
+removed at the end.
+
 ## Developing
 
 ### Mac

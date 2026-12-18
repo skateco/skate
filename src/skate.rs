@@ -10,6 +10,7 @@ use crate::delete::{Delete, DeleteArgs, DeleteDeps};
 use crate::deps::SkateDeps;
 use crate::describe::{Describe, DescribeArgs, DescribeDeps};
 use crate::drain::{Drain, DrainArgs, DrainDeps};
+use crate::edit::{Edit, EditArgs, EnvEditor};
 use crate::errors::SkateError;
 use crate::get::{Get, GetArgs, GetDeps};
 use crate::logs::{LogArgs, Logs, LogsDeps};
@@ -91,6 +92,10 @@ enum Commands {
     Ui(UiArgs),
     #[command(long_about = "Start a shell on a node")]
     NodeShell(NodeShellArgs),
+    #[command(
+        long_about = "Edit a resource in $KUBE_EDITOR, $EDITOR or vi, and apply it on save. Secrets show their values, read over the admin credential."
+    )]
+    Edit(EditArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -223,6 +228,13 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
         Commands::NodeShell(args) => {
             let node_shell = NodeShell { deps };
             node_shell.node_shell(args).await
+        }
+        Commands::Edit(args) => {
+            let edit = Edit {
+                deps,
+                editor: Box::new(EnvEditor),
+            };
+            edit.edit(args).await
         }
     }?;
     Ok(())
