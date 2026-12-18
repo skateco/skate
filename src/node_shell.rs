@@ -1,7 +1,7 @@
 use crate::config::{Cluster, Config};
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
-use crate::gateway_session::{ChannelEvent, ExecChannel, WriteStep};
+use crate::gateway_session::{ChannelEvent, ExecChannel, PtySize, WriteStep};
 use crate::skate::ConfigFileArgs;
 use anyhow::anyhow;
 use clap::Args;
@@ -33,7 +33,7 @@ impl<D: NodeShellDeps> NodeShell<D> {
             cluster,
             &args.node_name,
             &args.cmd,
-            read_stdin(),
+            read_stdin(false),
             &mut tokio::io::stdout(),
             &mut tokio::io::stderr(),
         )
@@ -60,7 +60,7 @@ impl<D: NodeShellDeps> NodeShell<D> {
         let conn = ssh_mgr.node_connect_admin(cluster, node).await?;
         let mut ch = conn.exec_channel(&cmd.join(" ")).await?;
         // OpenSSH sends no exit status when a signal ends the command
-        match pump(ch.as_mut(), stdin, out, err).await? {
+        match pump(ch.as_mut(), stdin, None, out, err).await? {
             Some(0) => Ok(()),
             Some(code) => Err(anyhow!("exit status {}", code).into()),
             None => Err(anyhow!("remote command ended without an exit status").into()),
@@ -70,14 +70,14 @@ impl<D: NodeShellDeps> NodeShell<D> {
 
 const STDIN_CHUNK: usize = 32 * 1024;
 
-/// Reads local stdin in chunks, if it is not a terminal. There is no remote terminal, so
-/// a terminal's input is not sent, and the remote command gets end of input at once.
+/// Reads local stdin in chunks. Without `terminal`, a terminal's input is not read: there
+/// is no remote terminal, and the remote command gets end of input at once.
 ///
 /// A plain thread reads, not `tokio::io::stdin`: its read can't be cancelled, so the
 /// runtime would wait for it at exit when the remote command ends before stdin does.
-fn read_stdin() -> mpsc::Receiver<Vec<u8>> {
+pub(crate) fn read_stdin(terminal: bool) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(4);
-    if std::io::stdin().is_terminal() {
+    if !terminal && std::io::stdin().is_terminal() {
         return rx;
     }
     std::thread::spawn(move || {
@@ -102,10 +102,12 @@ fn read_stdin() -> mpsc::Receiver<Vec<u8>> {
 /// Sends `stdin` to the channel and copies its output to `out` and `err` until the
 /// channel closes. Returns the remote exit status, if the node sent one. Output is
 /// copied while a write waits for the remote to read. The remote command can end before
-/// it reads all its input, so a failed stdin write only stops the forwarding.
-async fn pump(
+/// it reads all its input, so a failed stdin write only stops the forwarding. Sizes from
+/// `resize` go to the remote terminal.
+pub(crate) async fn pump(
     ch: &mut dyn ExecChannel,
     stdin: mpsc::Receiver<Vec<u8>>,
+    mut resize: Option<mpsc::Receiver<PtySize>>,
     out: &mut (impl AsyncWrite + Unpin + Send),
     err: &mut (impl AsyncWrite + Unpin + Send),
 ) -> anyhow::Result<Option<u32>> {
@@ -141,6 +143,15 @@ async fn pump(
                     }
                     continue;
                 }
+                size = next_size(&mut resize) => {
+                    match size {
+                        Some(size) => {
+                            let _ = ch.resize(size).await;
+                        }
+                        None => resize = None,
+                    }
+                    continue;
+                }
                 event = ch.next_event() => event,
             },
         };
@@ -163,6 +174,13 @@ async fn pump(
 /// The next stdin chunk, `None` at end of input, or never once forwarding has stopped.
 async fn next_chunk(stdin: &mut Option<mpsc::Receiver<Vec<u8>>>) -> Option<Vec<u8>> {
     match stdin {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_size(resize: &mut Option<mpsc::Receiver<PtySize>>) -> Option<PtySize> {
+    match resize {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
@@ -383,7 +401,7 @@ mod tests {
 
         let exit = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            pump(&mut ch, rx, &mut out, &mut err),
+            pump(&mut ch, rx, None, &mut out, &mut err),
         )
         .await
         .expect("pump hung")

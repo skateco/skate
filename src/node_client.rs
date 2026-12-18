@@ -2,7 +2,7 @@ use crate::admin_session::ClusterAdmin;
 use crate::config::{Cluster, Node};
 use crate::gateway_session::{
     ChannelEvent, Collected, ExecChannel, ExecTransport, GatewayPool, GatewaySession, LeaseOutcome,
-    NODE_CONCURRENCY, SignAnswer, WriteStep,
+    NODE_CONCURRENCY, PtySize, SignAnswer, WriteStep,
 };
 use crate::github;
 use crate::skate::{Distribution, Platform};
@@ -114,6 +114,15 @@ pub trait NodeClient: Send + Sync {
     ) -> Result<(), Box<dyn Error>>;
     /// Starts `cmd` and gives its stdin and its output as events, for `skate node-shell`.
     async fn exec_channel(&self, cmd: &str) -> Result<Box<dyn ExecChannel>, Box<dyn Error>>;
+    /// `exec_channel` on a remote terminal of type `term`, for `skate exec -t`.
+    async fn exec_pty_channel(
+        &self,
+        _cmd: &str,
+        _term: &str,
+        _size: PtySize,
+    ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+        Err(anyhow!("node {} can't open a terminal", self.node_name()).into())
+    }
     async fn execute_to_sender(
         &self,
         cmd: &str,
@@ -296,6 +305,10 @@ impl ExecChannel for SshExecChannel {
 
     async fn close_stdin(&mut self) -> anyhow::Result<()> {
         Ok(self.write.eof().await?)
+    }
+
+    async fn resize(&mut self, size: PtySize) -> anyhow::Result<()> {
+        Ok(self.write.window_change(size.cols, size.rows, 0, 0).await?)
     }
 
     async fn next_event(&mut self) -> Option<ChannelEvent> {
@@ -1169,6 +1182,18 @@ impl NodeClient for RealSsh {
         cmd: &str,
     ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
         Ok(ExecTransport::open_exec(self, cmd).await?)
+    }
+    async fn exec_pty_channel(
+        self: &RealSsh,
+        cmd: &str,
+        term: &str,
+        size: PtySize,
+    ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+        let ch = self.client.get_channel().await?;
+        ch.request_pty(true, term, size.cols, size.rows, 0, 0, &[])
+            .await?;
+        ch.exec(true, cmd).await?;
+        Ok(Box::new(SshExecChannel::new(ch)))
     }
     async fn execute(self: &RealSsh, cmd: &str, print_cmd: bool) -> Result<String, Box<dyn Error>> {
         if print_cmd {

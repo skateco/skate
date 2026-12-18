@@ -15,6 +15,7 @@ use crate::errors::SkateError;
 use crate::get::{Get, GetArgs, GetDeps};
 use crate::logs::{LogArgs, Logs, LogsDeps};
 use crate::node_shell::{NodeShell, NodeShellArgs, NodeShellDeps};
+use crate::pod_exec::{Exec, ExecArgs, ExecDeps};
 use crate::refresh::{Refresh, RefreshArgs, RefreshDeps};
 use crate::rollout::{Rollout, RolloutArgs, RolloutDeps};
 use crate::skate::Distribution::{Debian, Fedora, FedoraCoreOs, Raspbian, Ubuntu, Unknown};
@@ -70,6 +71,8 @@ enum Commands {
     Top(TopArgs),
     #[command(long_about = "View resource logs")]
     Logs(LogArgs),
+    #[command(long_about = "Run a command in a pod's container")]
+    Exec(ExecArgs),
     #[command(long_about = "Configuration actions")]
     Config(ConfigArgs),
     #[command(long_about = "Taint a node as unschedulable")]
@@ -121,6 +124,7 @@ impl RefreshDeps for SkateDeps {}
 impl GetDeps for SkateDeps {}
 impl DescribeDeps for SkateDeps {}
 impl LogsDeps for SkateDeps {}
+impl ExecDeps for SkateDeps {}
 impl RolloutDeps for SkateDeps {}
 
 impl TopDeps for SkateDeps {}
@@ -142,6 +146,7 @@ pub trait AllDeps:
     + GetDeps
     + DescribeDeps
     + LogsDeps
+    + ExecDeps
     + RolloutDeps
     + TopDeps
     + UpgradeDeps
@@ -193,6 +198,7 @@ async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateErro
             let logs = Logs { deps };
             logs.logs(args).await
         }
+        Commands::Exec(args) => Exec { deps }.exec(args).await,
         Commands::Config(args) => crate::config_cmd::config(args),
         Commands::Cordon(args) => {
             let cordon = Cordon { deps };
@@ -366,6 +372,7 @@ mod tests {
     impl GetDeps for TestDeps {}
     impl DescribeDeps for TestDeps {}
     impl LogsDeps for TestDeps {}
+    impl crate::pod_exec::ExecDeps for TestDeps {}
     impl RolloutDeps for TestDeps {}
     impl crate::top::TopDeps for TestDeps {}
     impl UpgradeDeps for TestDeps {}
@@ -441,6 +448,7 @@ mod tests {
         impl GetDeps for Recording {}
         impl DescribeDeps for Recording {}
         impl LogsDeps for Recording {}
+        impl crate::pod_exec::ExecDeps for Recording {}
         impl RolloutDeps for Recording {}
         impl crate::top::TopDeps for Recording {}
         impl UpgradeDeps for Recording {}

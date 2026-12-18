@@ -71,6 +71,17 @@ pub trait ExecChannel: Send {
     async fn close_stdin(&mut self) -> anyhow::Result<()>;
     /// The next output event, or `None` once the channel has closed.
     async fn next_event(&mut self) -> Option<ChannelEvent>;
+    /// Tells the remote terminal its new size, if the channel has one.
+    async fn resize(&mut self, _size: PtySize) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A terminal's size, in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtySize {
+    pub cols: u32,
+    pub rows: u32,
 }
 
 /// Something that can start a remote command, such as an SSH connection.

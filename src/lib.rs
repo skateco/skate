@@ -40,6 +40,7 @@ mod github;
 mod host_key;
 mod move_signer;
 mod node_shell;
+mod pod_exec;
 mod rollout;
 pub mod sind;
 pub(crate) mod supported_resources;

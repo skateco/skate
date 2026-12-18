@@ -687,6 +687,21 @@ mod mock_transport {
                 None => Ok(Default::default()),
             }
         }
+        async fn exec_pty_channel(
+            &self,
+            cmd: &str,
+            term: &str,
+            size: crate::gateway_session::PtySize,
+        ) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
+            self.record(
+                "exec_pty_channel",
+                &format!("{term} {}x{} {cmd}", size.cols, size.rows),
+            );
+            match &self.admin_transport {
+                Some(t) => Ok(t.open_exec(cmd).await?),
+                None => Err("no transport for exec_pty_channel".into()),
+            }
+        }
         async fn exec_channel(&self, cmd: &str) -> Result<Box<dyn ExecChannel>, Box<dyn Error>> {
             self.record("exec_channel", cmd);
             match &self.admin_transport {
