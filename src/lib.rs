@@ -24,6 +24,7 @@ mod cordon;
 mod cron;
 mod describe;
 mod drain;
+mod edit;
 mod logs;
 mod object_list_item;
 mod oci;
