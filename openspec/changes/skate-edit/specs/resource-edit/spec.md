@@ -25,7 +25,7 @@ If the saved file is empty, or holds the same manifest as shown, the command SHA
 - **THEN** the command prints `Edit cancelled, no changes made.` and the cluster does not change
 
 ### Requirement: Errors reopen the editor
-If the file does not parse, holds more than one resource, changes the kind, name or namespace, or fails to apply, the command SHALL reopen the editor with the error as `#` comments at the top of the file. If the user saves the same failed content again, the command SHALL stop with an error that gives the path of the kept file.
+If the file does not parse, holds more than one resource, changes the kind, name or namespace, or fails to apply, the command SHALL reopen the editor with the error as `#` comments at the top of the file. If the user saves the same failed content again, the command SHALL stop with an error that gives the path of the kept file. For a Secret, the command SHALL remove the file and SHALL NOT give a path.
 
 #### Scenario: Rejected apply
 - **WHEN** a node rejects the edited resource

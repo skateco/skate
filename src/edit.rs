@@ -335,15 +335,16 @@ fn parse(editable: &Editable, body: &str) -> Result<Option<SupportedResources>, 
 }
 
 /// A file only the user can read, in a directory only the user can open. The directory
-/// is removed on drop unless kept.
+/// is removed on drop unless kept. A file that holds Secret values is never kept.
 struct EditFile {
     dir: PathBuf,
     path: PathBuf,
     keep: bool,
+    secret: bool,
 }
 
 impl EditFile {
-    fn create(text: &str) -> Result<Self, SkateError> {
+    fn create(text: &str, secret: bool) -> Result<Self, SkateError> {
         let dir =
             std::env::temp_dir().join(format!("skate-edit-{}", uuid::Uuid::new_v4().simple()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -351,6 +352,7 @@ impl EditFile {
             path: dir.join("edit.yaml"),
             dir,
             keep: false,
+            secret,
         };
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -390,8 +392,11 @@ impl EditFile {
         Ok(text)
     }
 
-    /// Keeps the file and names it in the error.
+    /// Keeps the file and names it in the error, unless it holds Secret values.
     fn keep(&mut self, reason: &str) -> SkateError {
+        if self.secret {
+            return anyhow!("{reason} The edit file held Secret values, so it was removed.").into();
+        }
         self.keep = true;
         anyhow!(
             "{reason} A copy of your changes is in {}",
@@ -475,7 +480,10 @@ impl<D: ApplyDeps> Edit<D> {
         drop(state);
 
         let mut signals = Signals::new()?;
-        let mut file = EditFile::create(&format!("{HEADER}{}", editable.text()?))?;
+        let mut file = EditFile::create(
+            &format!("{HEADER}{}", editable.text()?),
+            target.kind == ResourceType::Secret,
+        )?;
         let mut failed: Option<String> = None;
         let mut applied = false;
         loop {
@@ -1214,7 +1222,10 @@ mod tests {
         for value in ["hunter", "aHVudGVy", "c2VjcmV0"] {
             assert!(!err.contains(value), "{err}");
         }
-        keep_out(&editor.seen()[0].2);
+        let path = editor.seen()[0].2.clone();
+        assert!(err.contains("held Secret values, so it was removed"), "{err}");
+        assert!(!err.contains(&path.display().to_string()), "{err}");
+        assert!(!path.parent().unwrap().exists(), "a Secret edit file is never kept");
     }
 
     #[tokio::test]
