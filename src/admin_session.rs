@@ -363,6 +363,7 @@ async fn sudo_once(
             }
             ChannelEvent::Stderr(d) => stderr.extend(d),
             ChannelEvent::Exit(code) => exit_status = Some(code),
+            ChannelEvent::Signal(_) => {}
         }
     }
     Ok(ExecOutput {

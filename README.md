@@ -716,9 +716,12 @@ skate exec -i -c sidecar api-1 -- sh -c 'cat > /tmp/in' < local-file
 ```
 
 The target is a pod, or `deployment/`, `statefulset/` or `daemonset/` and a name. The
-container is `-c`, else the pod's first container. `-i` passes stdin, and `-t` runs the
-command on a terminal; without `-t`, stdout and stderr stay separate. Skate exits with
-the command's exit status.
+container is `-c`, else the container that the `kubectl.kubernetes.io/default-container`
+annotation names in the pod's applied manifest (the Pod, or its workload's pod
+template), else the pod's first container. `-i` passes stdin, and `-t` runs the command
+on a terminal. `-t` needs `-i` and a terminal as stdin; otherwise skate ignores it, as
+kubectl does. Without a terminal, stdout and stderr stay separate. Skate exits with the
+command's exit status, or 128 plus the signal number if a signal ended the command.
 
 Podman runs pods as root, so `skate exec` connects with the admin credential and runs
 `sudo podman exec` on the pod's node. It needs the sudo password, as admin operations do.

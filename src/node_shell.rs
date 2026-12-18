@@ -60,7 +60,7 @@ impl<D: NodeShellDeps> NodeShell<D> {
         let conn = ssh_mgr.node_connect_admin(cluster, node).await?;
         let mut ch = conn.exec_channel(&cmd.join(" ")).await?;
         // OpenSSH sends no exit status when a signal ends the command
-        match pump(ch.as_mut(), stdin, None, out, err).await? {
+        match pump(ch.as_mut(), stdin, None, out, err).await?.status {
             Some(0) => Ok(()),
             Some(code) => Err(anyhow!("exit status {}", code).into()),
             None => Err(anyhow!("remote command ended without an exit status").into()),
@@ -99,8 +99,15 @@ pub(crate) fn read_stdin(terminal: bool) -> mpsc::Receiver<Vec<u8>> {
     rx
 }
 
+/// How the remote command ended, as far as the node said.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RemoteExit {
+    pub status: Option<u32>,
+    pub signal: Option<u32>,
+}
+
 /// Sends `stdin` to the channel and copies its output to `out` and `err` until the
-/// channel closes. Returns the remote exit status, if the node sent one. Output is
+/// channel closes. Returns how the remote command ended. Output is
 /// copied while a write waits for the remote to read. The remote command can end before
 /// it reads all its input, so a failed stdin write only stops the forwarding. Sizes from
 /// `resize` go to the remote terminal.
@@ -110,11 +117,11 @@ pub(crate) async fn pump(
     mut resize: Option<mpsc::Receiver<PtySize>>,
     out: &mut (impl AsyncWrite + Unpin + Send),
     err: &mut (impl AsyncWrite + Unpin + Send),
-) -> anyhow::Result<Option<u32>> {
+) -> anyhow::Result<RemoteExit> {
     let mut stdin = Some(stdin);
     // the chunk being sent, and how much of it has been sent
     let mut input: Option<(Vec<u8>, usize)> = None;
-    let mut exit = None;
+    let mut exit = RemoteExit::default();
     loop {
         let event = match &mut input {
             Some((data, sent)) => match ch.write_some(&data[*sent..]).await {
@@ -164,7 +171,8 @@ pub(crate) async fn pump(
                 err.write_all(&data).await?;
                 err.flush().await?;
             }
-            Some(ChannelEvent::Exit(code)) => exit = Some(code),
+            Some(ChannelEvent::Exit(code)) => exit.status = Some(code),
+            Some(ChannelEvent::Signal(n)) => exit.signal = Some(n),
             None => break,
         }
     }
@@ -407,7 +415,7 @@ mod tests {
         .expect("pump hung")
         .unwrap();
 
-        assert_eq!(exit, Some(0));
+        assert_eq!(exit.status, Some(0));
         assert_eq!(out, b"y\n");
         drop(tx);
     }

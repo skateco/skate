@@ -238,9 +238,32 @@ impl SshExecChannel {
             ChannelMsg::Data { data } => Some(ChannelEvent::Stdout(data.to_vec())),
             ChannelMsg::ExtendedData { data, ext: 1 } => Some(ChannelEvent::Stderr(data.to_vec())),
             ChannelMsg::ExitStatus { exit_status } => Some(ChannelEvent::Exit(exit_status)),
+            ChannelMsg::ExitSignal { signal_name, .. } => {
+                signal_number(&signal_name).map(ChannelEvent::Signal)
+            }
             _ => None,
         }
     }
+}
+
+fn signal_number(sig: &russh::Sig) -> Option<u32> {
+    use russh::Sig;
+    Some(match sig {
+        Sig::HUP => 1,
+        Sig::INT => 2,
+        Sig::QUIT => 3,
+        Sig::ILL => 4,
+        Sig::ABRT => 6,
+        Sig::FPE => 8,
+        Sig::KILL => 9,
+        Sig::USR1 => 10,
+        Sig::SEGV => 11,
+        Sig::PIPE => 13,
+        Sig::ALRM => 14,
+        Sig::TERM => 15,
+        Sig::Custom(name) if name == "USR2" => 12,
+        Sig::Custom(_) => return None,
+    })
 }
 
 const STDIN_CHUNK: usize = 32 * 1024;
@@ -1336,6 +1359,28 @@ mod tests {
     use crate::test_helpers::ssh_mocks::MockTransport;
 
     const MANIFEST: &str = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n";
+
+    #[test]
+    fn an_exit_signal_becomes_its_number() {
+        let msg = |sig| ChannelMsg::ExitSignal {
+            signal_name: sig,
+            core_dumped: false,
+            error_message: String::new(),
+            lang_tag: String::new(),
+        };
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::KILL)),
+            Some(ChannelEvent::Signal(9))
+        );
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::Custom("USR2".into()))),
+            Some(ChannelEvent::Signal(12))
+        );
+        assert_eq!(
+            SshExecChannel::to_event(msg(russh::Sig::Custom("XCPU".into()))),
+            None
+        );
+    }
 
     #[test]
     fn deploy_credential_selection_defaults_to_skate_deploy_unless_overridden() {

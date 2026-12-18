@@ -45,6 +45,8 @@ pub enum ChannelEvent {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
     Exit(u32),
+    /// The signal number that ended the remote command, sent instead of an exit status.
+    Signal(u32),
 }
 
 /// What [`ExecChannel::write_some`] did.
@@ -346,6 +348,7 @@ impl<'a> GatewaySession<'a> {
                 }
                 ChannelEvent::Stderr(data) => diagnostics.extend(data),
                 ChannelEvent::Exit(code) => exit = Some(code),
+                ChannelEvent::Signal(_) => {}
             }
         };
         if answer.is_some() {
@@ -435,7 +438,7 @@ impl<'a> GatewaySession<'a> {
                     }
                 }
                 ChannelEvent::Stderr(data) => diagnostics.extend(data),
-                ChannelEvent::Exit(_) => {}
+                ChannelEvent::Exit(_) | ChannelEvent::Signal(_) => {}
             }
         }
         let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
@@ -614,7 +617,7 @@ impl OpenSession {
         }
         match tokio::time::timeout(std::time::Duration::ZERO, self.ch.next_event()).await {
             Err(_) => false,
-            Ok(None) | Ok(Some(ChannelEvent::Exit(_))) => true,
+            Ok(None) | Ok(Some(ChannelEvent::Exit(_) | ChannelEvent::Signal(_))) => true,
             Ok(Some(ChannelEvent::Stdout(data))) => {
                 self.buf.extend(data);
                 false
@@ -716,7 +719,7 @@ impl GatewayConnection {
             match session.ch.next_event().await {
                 Some(ChannelEvent::Stdout(data)) => session.buf.extend(data),
                 Some(ChannelEvent::Stderr(data)) => diagnostics.extend(data),
-                Some(ChannelEvent::Exit(_)) | None => {
+                Some(ChannelEvent::Exit(_) | ChannelEvent::Signal(_)) | None => {
                     let diagnostics = String::from_utf8_lossy(&diagnostics).trim().to_string();
                     let mut message = "channel closed before the gateway reported".to_string();
                     if !diagnostics.is_empty() {
@@ -755,6 +758,7 @@ pub async fn exec_with_stdin(
             ChannelEvent::Stdout(d) => stdout.extend(d),
             ChannelEvent::Stderr(d) => stderr.extend(d),
             ChannelEvent::Exit(code) => exit_status = Some(code),
+            ChannelEvent::Signal(_) => {}
         }
     }
     Ok(ExecOutput {

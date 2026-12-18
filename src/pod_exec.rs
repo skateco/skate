@@ -3,28 +3,38 @@
 //! Podman runs pods as root, and the deploy credential only reaches the gateway, so the
 //! command runs as `sudo podman exec` over the admin credential.
 use crate::admin_session::{AdminSession, shell_quote, sudo_stream_command, sudo_stream_preamble};
+use crate::api::pod_source::resolve_source;
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport, PtySize};
 use crate::node_client::NodeClient;
-use crate::node_shell::{pump, read_stdin};
+use crate::node_shell::{RemoteExit, pump, read_stdin};
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::InfoScope;
 use crate::skatelet::system::podman::{PodmanPodInfo, PodmanPodStatus};
 use crate::state::state::ClusterState;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use clap::Args;
+use std::error::Error;
 use std::io::IsTerminal;
+use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 const DEFAULT_CONTAINER_ANNOTATION: &str = "kubectl.kubernetes.io/default-container";
 
 /// Printed once the remote terminal no longer echoes, so the password can be sent.
 const READY_MARKER: &str = "SKATE-EXEC-READY";
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_READY_OUTPUT: usize = 64 * 1024;
+
+const NO_TTY_WARNING: &str =
+    "Unable to use a TTY - input is not a terminal or the right kind of file";
 
 #[derive(Debug, Clone, Args)]
 #[command(arg_required_else_help(true))]
@@ -40,12 +50,16 @@ pub struct ExecArgs {
     #[arg(
         long,
         short,
-        long_help = "Container to run the command in. Defaults to the pod's `kubectl.kubernetes.io/default-container` annotation, or else its first container."
+        long_help = "Container to run the command in. Defaults to the container that the `kubectl.kubernetes.io/default-container` annotation of the pod's applied manifest (the Pod, or its workload's pod template) names, or else the pod's first container."
     )]
     container: Option<String>,
     #[arg(long, short = 'i', long_help = "Pass stdin to the command.")]
     stdin: bool,
-    #[arg(long, short = 't', long_help = "Run the command on a terminal.")]
+    #[arg(
+        long,
+        short = 't',
+        long_help = "Run the command on a terminal. Needs `-i` and a terminal as stdin; otherwise ignored."
+    )]
     tty: bool,
     #[arg(name = "POD | TYPE/NAME")]
     target: String,
@@ -119,10 +133,21 @@ fn resolve_pod(
         })
 }
 
+/// The default container that the pod's applied manifest names. Podman keeps no pod
+/// annotations, so it comes from the stored Pod or workload.
+fn default_container(state: &ClusterState, pod: &PodmanPodInfo) -> Option<String> {
+    resolve_source(state, pod)
+        .ok()?
+        .metadata
+        .annotations?
+        .remove(DEFAULT_CONTAINER_ANNOTATION)
+}
+
 /// The podman name of the container to run in, and its name in the pod spec.
 fn select_container(
     pod: &PodmanPodInfo,
     requested: Option<&str>,
+    default: Option<&str>,
     warn: &mut dyn FnMut(String),
 ) -> Result<(String, String), String> {
     let prefix = format!("{}-", pod.name);
@@ -151,7 +176,7 @@ fn select_container(
             )
         });
     }
-    if let Some(name) = pod.labels.get(DEFAULT_CONTAINER_ANNOTATION) {
+    if let Some(name) = default {
         match find(name) {
             Some(c) => return Ok(c),
             None => warn(format!(
@@ -174,6 +199,16 @@ fn select_container(
     Ok(first)
 }
 
+/// Whether to use a remote terminal, and the warning to print, as kubectl decides: `-t`
+/// needs `-i` and a local terminal.
+fn terminal_choice(tty: bool, stdin: bool, local_tty: bool) -> (bool, Option<&'static str>) {
+    match (tty, stdin, local_tty) {
+        (true, true, true) => (true, None),
+        (true, true, false) => (false, Some(NO_TTY_WARNING)),
+        _ => (false, None),
+    }
+}
+
 /// The `podman exec` command line for `container`, each argument quoted.
 fn podman_exec_command(container: &str, command: &[String], stdin: bool, tty: bool) -> String {
     let mut argv = vec!["podman".to_string(), "exec".to_string()];
@@ -189,13 +224,15 @@ fn podman_exec_command(container: &str, command: &[String], stdin: bool, tty: bo
     format!("exec {}", quoted.join(" "))
 }
 
-/// What the node runs. On a terminal, echo is off while sudo reads the password, and the
-/// client sends it only after `READY_MARKER`.
+/// What the node runs. On a terminal, echo is off while the shell reads the password and
+/// marker lines, which the client sends only after `READY_MARKER`. sudo gets those two
+/// lines on a pipe, so a rejected password ends sudo at end of input and no keystroke is
+/// read as a password. The command then takes the terminal as its stdin.
 fn remote_command(podman: &str, tty: bool) -> String {
     if tty {
         format!(
-            "stty -echo && echo {READY_MARKER} && {}",
-            sudo_stream_command(&format!("stty echo\n{podman}"))
+            r#"stty -echo && echo {READY_MARKER} && IFS= read -r p && IFS= read -r m && printf '%s\n%s\n' "$p" "$m" | {}"#,
+            sudo_stream_command(&format!("exec </dev/tty\nstty echo\n{podman}"))
         )
     } else {
         sudo_stream_command(podman)
@@ -228,6 +265,28 @@ struct Plan {
     tty: Option<Terminal>,
 }
 
+/// The local side of a session. Each call starts reading from the local terminal, so
+/// [`session`] makes them only once the password is known.
+trait LocalTerminal: Send + Sync {
+    fn raw_mode(&self) -> std::io::Result<Box<dyn Send>>;
+    fn stdin(&self) -> mpsc::Receiver<Vec<u8>>;
+    fn resizes(&self) -> mpsc::Receiver<PtySize>;
+}
+
+struct Console;
+
+impl LocalTerminal for Console {
+    fn raw_mode(&self) -> std::io::Result<Box<dyn Send>> {
+        Ok(Box::new(RawMode::enable()?))
+    }
+    fn stdin(&self) -> mpsc::Receiver<Vec<u8>> {
+        read_stdin(true)
+    }
+    fn resizes(&self) -> mpsc::Receiver<PtySize> {
+        watch_resize()
+    }
+}
+
 impl<D: ExecDeps> Exec<D> {
     pub async fn exec(&self, args: ExecArgs) -> Result<(), SkateError> {
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
@@ -241,8 +300,15 @@ impl<D: ExecDeps> Exec<D> {
             eprintln!("{errors}");
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to connect to any node"))?;
+        // the stored manifests give the default container annotation
         let scope = InfoScope {
-            kinds: Some(vec![]),
+            kinds: Some(vec![
+                ResourceType::Pod,
+                ResourceType::Deployment,
+                ResourceType::StatefulSet,
+                ResourceType::DaemonSet,
+                ResourceType::CronJob,
+            ]),
             pods: true,
             host: false,
             pod_names: None,
@@ -250,8 +316,13 @@ impl<D: ExecDeps> Exec<D> {
         let state = Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &scope).await?;
 
         let (pod, node_name) = resolve_pod(&state, target, &ns)?;
-        let (container, _) =
-            select_container(&pod, args.container.as_deref(), &mut |w| eprintln!("{w}"))?;
+        let default = default_container(&state, &pod);
+        let (container, _) = select_container(
+            &pod,
+            args.container.as_deref(),
+            default.as_deref(),
+            &mut |w| eprintln!("{w}"),
+        )?;
         let node = cluster
             .nodes
             .iter()
@@ -259,49 +330,34 @@ impl<D: ExecDeps> Exec<D> {
             .ok_or_else(|| anyhow!("node {node_name} is not in the cluster config"))?;
         let conn = ssh_mgr.node_connect_admin(cluster, node).await?;
 
-        let local_tty = std::io::stdin().is_terminal();
-        if args.tty && !local_tty {
-            eprintln!("Unable to use a TTY - input is not a terminal");
+        let (tty, warning) = terminal_choice(args.tty, args.stdin, std::io::stdin().is_terminal());
+        if let Some(w) = warning {
+            eprintln!("{w}");
         }
-        let tty = args.tty.then(|| Terminal {
-            term: std::env::var("TERM").unwrap_or("xterm".to_string()),
-            size: terminal_size().unwrap_or(PtySize { cols: 80, rows: 24 }),
-        });
         let plan = Plan {
             node_name,
             container,
             command: args.command,
             stdin: args.stdin,
-            tty,
+            tty: tty.then(|| Terminal {
+                term: std::env::var("TERM").unwrap_or("xterm".to_string()),
+                size: terminal_size().unwrap_or(PtySize { cols: 80, rows: 24 }),
+            }),
         };
-        let stdin = if args.stdin {
-            read_stdin(true)
-        } else {
-            mpsc::channel(1).1
-        };
-        let session = AdminSession::for_cli();
-        let admin = session.cluster(&cluster.name);
-        let password = admin
-            .checked_password(&ClientTransport(conn.as_ref()), &plan.node_name)
-            .await?;
-
-        let _raw = match (&plan.tty, local_tty) {
-            (Some(_), true) => Some(RawMode::enable()?),
-            _ => None,
-        };
-        let resize = plan.tty.as_ref().map(|_| watch_resize());
-        let code = run(
+        let session_admin = AdminSession::for_cli();
+        let admin = session_admin.cluster(&cluster.name);
+        let transport = ClientTransport(conn.as_ref());
+        let password = admin.checked_password(&transport, &plan.node_name);
+        let exit = session(
             conn.as_ref(),
             &plan,
-            &password,
-            stdin,
-            resize,
+            password,
+            &Console,
             &mut tokio::io::stdout(),
             &mut tokio::io::stderr(),
         )
-        .await;
-        drop(_raw);
-        match code? {
+        .await?;
+        match exit_code(exit) {
             Some(0) => Ok(()),
             Some(code) => std::process::exit(code as i32),
             None => Err(anyhow!("remote command ended without an exit status").into()),
@@ -309,8 +365,37 @@ impl<D: ExecDeps> Exec<D> {
     }
 }
 
-/// Runs `plan` on `conn`, the admin connection to its node. Returns the remote exit
-/// status, if the node sent one.
+/// skate's exit status for `exit`: the remote one, else 128 plus the signal number.
+fn exit_code(exit: RemoteExit) -> Option<u32> {
+    exit.status.or(exit.signal.map(|n| 128 + n))
+}
+
+/// Runs `plan` once `password` resolves. Only then does it read the local terminal: in
+/// raw mode for a remote terminal, and stdin with `-i`. The terminal is restored before
+/// it returns.
+async fn session(
+    conn: &dyn NodeClient,
+    plan: &Plan,
+    password: impl Future<Output = Result<Zeroizing<String>, Box<dyn Error>>>,
+    local: &dyn LocalTerminal,
+    out: &mut (impl AsyncWrite + Unpin + Send),
+    err: &mut (impl AsyncWrite + Unpin + Send),
+) -> Result<RemoteExit, SkateError> {
+    let password = password.await?;
+    let _raw = match plan.tty {
+        Some(_) => Some(local.raw_mode()?),
+        None => None,
+    };
+    let stdin = if plan.stdin {
+        local.stdin()
+    } else {
+        mpsc::channel(1).1
+    };
+    let resize = plan.tty.as_ref().map(|_| local.resizes());
+    run(conn, plan, &password, stdin, resize, out, err).await
+}
+
+/// Runs `plan` on `conn`, the admin connection to its node.
 async fn run(
     conn: &dyn NodeClient,
     plan: &Plan,
@@ -319,31 +404,55 @@ async fn run(
     resize: Option<mpsc::Receiver<PtySize>>,
     out: &mut (impl AsyncWrite + Unpin + Send),
     err: &mut (impl AsyncWrite + Unpin + Send),
-) -> Result<Option<u32>, SkateError> {
-    let podman = podman_exec_command(
-        &plan.container,
-        &plan.command,
-        plan.stdin,
-        plan.tty.is_some(),
-    );
-    let command = remote_command(&podman, plan.tty.is_some());
+) -> Result<RemoteExit, SkateError> {
+    let tty = plan.tty.is_some();
+    let podman = podman_exec_command(&plan.container, &plan.command, plan.stdin, tty);
+    let command = remote_command(&podman, tty);
     let mut ch = match &plan.tty {
         Some(t) => conn.exec_pty_channel(&command, &t.term, t.size).await?,
         None => conn.exec_channel(&command).await?,
     };
-    if plan.tty.is_some() {
-        let rest = wait_ready(ch.as_mut(), err).await?;
+    drive(ch.as_mut(), tty, password, stdin, resize, out, err)
+        .await
+        .map_err(|e| anyhow!("{}: {e}", plan.node_name).into())
+}
+
+/// Sends the password, on a terminal only after `READY_MARKER`, then pumps the streams.
+async fn drive(
+    ch: &mut dyn ExecChannel,
+    tty: bool,
+    password: &str,
+    stdin: mpsc::Receiver<Vec<u8>>,
+    resize: Option<mpsc::Receiver<PtySize>>,
+    out: &mut (impl AsyncWrite + Unpin + Send),
+    err: &mut (impl AsyncWrite + Unpin + Send),
+) -> anyhow::Result<RemoteExit> {
+    if tty {
+        let rest = wait_ready(ch, err, READY_TIMEOUT).await?;
         out.write_all(&rest).await?;
         out.flush().await?;
     }
-    ch.write_stdin(&sudo_stream_preamble(password))
-        .await
-        .map_err(|e| anyhow!("{}: {e}", plan.node_name))?;
-    Ok(pump(ch.as_mut(), stdin, resize, out, err).await?)
+    ch.write_stdin(&sudo_stream_preamble(password)).await?;
+    pump(ch, stdin, resize, out, err).await
 }
 
 /// Reads output until `READY_MARKER`, and returns what came after it.
 async fn wait_ready(
+    ch: &mut dyn ExecChannel,
+    err: &mut (impl AsyncWrite + Unpin + Send),
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    tokio::time::timeout(timeout, read_until_ready(ch, err))
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "the remote terminal did not start within {}s",
+                timeout.as_secs()
+            ))
+        })
+}
+
+async fn read_until_ready(
     ch: &mut dyn ExecChannel,
     err: &mut (impl AsyncWrite + Unpin + Send),
 ) -> anyhow::Result<Vec<u8>> {
@@ -363,9 +472,15 @@ async fn wait_ready(
                     rest.drain(..eol);
                     return Ok(rest);
                 }
+                if buf.len() > MAX_READY_OUTPUT {
+                    return Err(anyhow!(
+                        "the remote terminal did not start: no {READY_MARKER} in the first {MAX_READY_OUTPUT} bytes of output"
+                    ));
+                }
             }
             ChannelEvent::Stderr(data) => err.write_all(&data).await?,
             ChannelEvent::Exit(code) => exit = Some(code),
+            ChannelEvent::Signal(_) => {}
         }
     }
     Err(anyhow!(
@@ -407,8 +522,12 @@ fn watch_resize() -> mpsc::Receiver<PtySize> {
     rx
 }
 
-/// The local terminal in raw mode, restored on drop.
-struct RawMode(libc::termios);
+/// The local terminal in raw mode, restored on drop, and before skate exits on
+/// `SIGTERM`, `SIGHUP` or `SIGQUIT`.
+struct RawMode {
+    saved: libc::termios,
+    signals: tokio::task::JoinHandle<()>,
+}
 
 impl RawMode {
     fn enable() -> std::io::Result<Self> {
@@ -417,17 +536,41 @@ impl RawMode {
             return Err(std::io::Error::last_os_error());
         }
         let saved = t;
+        let signals = restore_on_signals(saved)?;
         unsafe { libc::cfmakeraw(&mut t) };
         if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) } != 0 {
+            signals.abort();
             return Err(std::io::Error::last_os_error());
         }
-        Ok(RawMode(saved))
+        Ok(RawMode { saved, signals })
     }
+}
+
+fn restore_terminal(saved: &libc::termios) {
+    unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved) };
+}
+
+/// Listens before raw mode starts, so no signal can end skate with the terminal raw.
+fn restore_on_signals(saved: libc::termios) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut quit = signal(SignalKind::quit())?;
+    Ok(tokio::spawn(async move {
+        let n = tokio::select! {
+            _ = term.recv() => libc::SIGTERM,
+            _ = hup.recv() => libc::SIGHUP,
+            _ = quit.recv() => libc::SIGQUIT,
+        };
+        restore_terminal(&saved);
+        std::process::exit(128 + n);
+    }))
 }
 
 impl Drop for RawMode {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+        self.signals.abort();
+        restore_terminal(&self.saved);
     }
 }
 
@@ -624,22 +767,19 @@ mod tests {
         assert!(err.contains("no pods found for deployment api"), "{err}");
     }
 
-    fn multi(labels: &[(&str, &str)]) -> PodmanPodInfo {
+    fn multi() -> PodmanPodInfo {
         let mut p = pod("web", "default", PodmanPodStatus::Running, &[]);
         p.containers
             .as_mut()
             .unwrap()
             .push(container("web.default-sidecar"));
-        for (k, v) in labels {
-            p.labels.insert(k.to_string(), v.to_string());
-        }
         p
     }
 
     #[test]
     fn the_first_container_is_the_default() {
         let mut warnings = vec![];
-        let c = select_container(&multi(&[]), None, &mut |w| warnings.push(w)).unwrap();
+        let c = select_container(&multi(), None, None, &mut |w| warnings.push(w)).unwrap();
         assert_eq!(c, ("web.default-app".to_string(), "app".to_string()));
         assert_eq!(
             warnings,
@@ -648,28 +788,93 @@ mod tests {
 
         let mut warnings = vec![];
         let single = pod("web", "default", PodmanPodStatus::Running, &[]);
-        select_container(&single, None, &mut |w| warnings.push(w)).unwrap();
+        select_container(&single, None, None, &mut |w| warnings.push(w)).unwrap();
         assert!(warnings.is_empty());
     }
 
     #[test]
-    fn the_annotation_and_the_flag_choose_the_container() {
-        let annotated = multi(&[(DEFAULT_CONTAINER_ANNOTATION, "sidecar")]);
-        let c = select_container(&annotated, None, &mut |_| {}).unwrap();
+    fn the_default_and_the_flag_choose_the_container() {
+        let c = select_container(&multi(), None, Some("sidecar"), &mut |_| {}).unwrap();
         assert_eq!(c.1, "sidecar");
-        let c = select_container(&annotated, Some("app"), &mut |_| {}).unwrap();
+        let c = select_container(&multi(), Some("app"), Some("sidecar"), &mut |_| {}).unwrap();
         assert_eq!(c.1, "app");
 
         let mut warnings = vec![];
-        let stale = multi(&[(DEFAULT_CONTAINER_ANNOTATION, "gone")]);
-        let c = select_container(&stale, None, &mut |w| warnings.push(w)).unwrap();
+        let c = select_container(&multi(), None, Some("gone"), &mut |w| warnings.push(w)).unwrap();
         assert_eq!(c.1, "app");
         assert!(warnings[0].contains("default container gone not found"));
     }
 
+    /// A running pod `web` in `default` with containers `app` and `sidecar`, and its
+    /// stored manifest with `annotations`.
+    fn stored_pod(annotations: &str) -> ClusterState {
+        use crate::object_list_item::ObjectListItem;
+        use crate::supported_resources::SupportedResources;
+        use crate::util::{NamespacedName, hash_k8s_resource};
+        let v: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "apiVersion: v1\nkind: Pod\nmetadata: {{name: web, namespace: default, annotations: {{{annotations}}}}}\nspec:\n  containers:\n  - {{name: app, image: busybox}}\n  - {{name: sidecar, image: busybox}}\n"
+        ))
+        .unwrap();
+        let SupportedResources::Pod(mut p) =
+            SupportedResources::try_from(&v).unwrap().fixup().unwrap()
+        else {
+            unreachable!()
+        };
+        let hash = hash_k8s_resource(&mut p);
+        let mut info = multi();
+        info.labels = p.metadata.labels.clone().unwrap();
+        let mut s = state(&[("n1", vec![info])]);
+        s.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![ObjectListItem {
+            resource_type: ResourceType::Pod,
+            name: NamespacedName::new("web", "default"),
+            manifest_hash: hash,
+            manifest: Some(serde_yaml::to_value(&p).unwrap()),
+            generation: 1,
+            updated_at: Local::now(),
+            created_at: Local::now(),
+        }];
+        s
+    }
+
+    #[test]
+    fn the_annotation_of_the_stored_manifest_names_the_default() {
+        let s = stored_pod("kubectl.kubernetes.io/default-container: sidecar");
+        let (p, _) = resolve_pod(&s, Target::Pod("web"), "default").unwrap();
+        assert_eq!(default_container(&s, &p).as_deref(), Some("sidecar"));
+        let c =
+            select_container(&p, None, default_container(&s, &p).as_deref(), &mut |_| {}).unwrap();
+        assert_eq!(c.1, "sidecar");
+
+        let s = stored_pod("example.com/x: y");
+        let (p, _) = resolve_pod(&s, Target::Pod("web"), "default").unwrap();
+        assert_eq!(default_container(&s, &p), None);
+        // a stale record is not the pod's manifest
+        let mut s = stored_pod("kubectl.kubernetes.io/default-container: sidecar");
+        let (mut p, _) = resolve_pod(&s, Target::Pod("web"), "default").unwrap();
+        p.labels
+            .insert(SkateLabels::Hash.to_string(), "other".to_string());
+        assert_eq!(default_container(&s, &p), None);
+        s.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![];
+        assert_eq!(default_container(&s, &p), None);
+    }
+
     #[test]
     fn an_unknown_container_is_an_error() {
-        let err = select_container(&multi(&[]), Some("db"), &mut |_| {}).unwrap_err();
+        let err = select_container(&multi(), Some("db"), None, &mut |_| {}).unwrap_err();
         assert_eq!(
             err,
             "container db not found in pod web.default; choose one of: app, sidecar"
@@ -714,14 +919,75 @@ mod tests {
     fn the_sudo_script_survives_a_second_round_of_quoting() {
         let podman = podman_exec_command("c", &["echo".into(), "it's \"x\"".into()], false, true);
         let line = remote_command(&podman, true);
-        assert!(line.starts_with("stty -echo && echo SKATE-EXEC-READY && sudo -k -S -p '' sh -c "));
+        assert!(line.starts_with("stty -echo && echo SKATE-EXEC-READY && IFS= read -r p"));
+        assert!(line.contains(r#"| sudo -k -S -p '' sh -c "#));
         let quoted = line.split_once("sh -c ").unwrap().1;
         let script = sh_argv(&format!("set -- {quoted}")).remove(0);
         assert!(
-            script.ends_with("\nstty echo\nexec podman exec -t c echo 'it'\\''s \"x\"'"),
+            script.ends_with(
+                "\nexec </dev/tty\nstty echo\nexec podman exec -t c echo 'it'\\''s \"x\"'"
+            ),
             "{script}"
         );
         assert!(script.starts_with("IFS= read -r l"));
+    }
+
+    /// Runs the terminal's remote command with `stdin`, a no-op `stty`, and a `sudo` that
+    /// rejects the password. Returns the command's stdout and what sudo got on stdin and
+    /// as arguments.
+    fn run_with_rejecting_sudo(stdin: &[u8]) -> (std::process::Output, String, String) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "skate-exec-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script("stty", "exit 0");
+        script(
+            "sudo",
+            &format!(
+                "printf '%s\\n' \"$@\" > {d}/argv; cat > {d}/stdin; exit 1",
+                d = dir.display()
+            ),
+        );
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(remote_command("exec podman exec -i -t c sh", true))
+            .env(
+                "PATH",
+                format!("{}:{}", dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+        let res = (out, read("stdin"), read("argv"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        res
+    }
+
+    #[test]
+    fn a_rejected_password_fails_without_reading_keystrokes() {
+        let (out, sudo_stdin, sudo_argv) =
+            run_with_rejecting_sudo(b"secret-pw\nSKATE-PAYLOAD-1\nls -la\nmore typing\n");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"SKATE-EXEC-READY\n");
+        assert_eq!(sudo_stdin, "secret-pw\nSKATE-PAYLOAD-1\n");
+        assert!(!sudo_argv.contains("secret-pw"), "{sudo_argv}");
+        assert!(
+            sudo_argv.starts_with("-k\n-S\n-p\n\nsh\n-c\n"),
+            "{sudo_argv}"
+        );
     }
 
     fn plan(tty: bool) -> Plan {
@@ -771,7 +1037,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(code, Some(3));
+        assert_eq!(code.status, Some(3));
         assert_eq!((out.as_slice(), err.as_slice()), (&b"out"[..], &b"err"[..]));
         let calls = transport.calls();
         assert_eq!(
@@ -803,7 +1069,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(code, Some(0));
+        assert_eq!(code.status, Some(0));
         assert_eq!(out, b"$ ");
         let podman = "exec podman exec -i -t web.default-app cat";
         assert_eq!(
@@ -857,5 +1123,239 @@ mod tests {
         let calls = transport.calls();
         assert!(calls[0].command.starts_with("sudo -k -S -p '' sh -c"));
         assert!(calls[0].stdin.starts_with(b"pw\n"));
+    }
+
+    #[test]
+    fn a_terminal_needs_stdin_and_a_local_terminal() {
+        assert_eq!(terminal_choice(true, true, true), (true, None));
+        // `echo hi | skate exec -it web -- cat`
+        assert_eq!(
+            terminal_choice(true, true, false),
+            (false, Some(NO_TTY_WARNING))
+        );
+        // as kubectl, -t without -i is dropped without a warning
+        assert_eq!(terminal_choice(true, false, true), (false, None));
+        assert_eq!(terminal_choice(true, false, false), (false, None));
+        assert_eq!(terminal_choice(false, true, true), (false, None));
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Log {
+        fn push(&self, s: impl Into<String>) {
+            self.0.lock().unwrap().push(s.into());
+        }
+        fn get(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct FakeLocal(Log);
+
+    impl LocalTerminal for FakeLocal {
+        fn raw_mode(&self) -> std::io::Result<Box<dyn Send>> {
+            self.0.push("raw");
+            Ok(Box::new(()))
+        }
+        fn stdin(&self) -> mpsc::Receiver<Vec<u8>> {
+            self.0.push("stdin");
+            stdin_of(&[b"typed"])
+        }
+        fn resizes(&self) -> mpsc::Receiver<PtySize> {
+            self.0.push("resizes");
+            mpsc::channel(1).1
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_terminal_is_read_only_once_the_password_is_known() {
+        for tty in [true, false] {
+            let log = Log::default();
+            let transport = MockTransport::with_events(vec![ChannelEvent::Stdout(
+                b"SKATE-EXEC-READY\r\n".to_vec(),
+            )])
+            .staying_open();
+            let client = MockNodeClient::new("n1").with_admin_transport(transport.clone());
+            let password = {
+                let log = log.clone();
+                async move {
+                    tokio::task::yield_now().await;
+                    log.push("password");
+                    Ok::<_, Box<dyn Error>>(Zeroizing::new("pw".to_string()))
+                }
+            };
+
+            session(
+                &client,
+                &plan(tty),
+                password,
+                &FakeLocal(log.clone()),
+                &mut vec![],
+                &mut vec![],
+            )
+            .await
+            .unwrap();
+
+            let expected: &[&str] = if tty {
+                &["password", "raw", "stdin", "resizes"]
+            } else {
+                &["password", "stdin"]
+            };
+            assert_eq!(log.get(), expected);
+            assert_eq!(transport.calls()[0].stdin, b"pw\nSKATE-PAYLOAD-1\ntyped");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_password_check_reads_nothing_locally() {
+        let log = Log::default();
+        let client = MockNodeClient::new("n1");
+        let password =
+            async { Err::<Zeroizing<String>, Box<dyn Error>>("sudo check failed".into()) };
+
+        let err = session(
+            &client,
+            &plan(true),
+            password,
+            &FakeLocal(log.clone()),
+            &mut vec![],
+            &mut vec![],
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("sudo check failed"), "{err}");
+        assert!(log.get().is_empty());
+        assert!(client.calls().is_empty());
+    }
+
+    /// Logs each output event it hands out and each write, in order.
+    struct Ordered {
+        events: std::collections::VecDeque<ChannelEvent>,
+        log: Log,
+    }
+
+    #[async_trait]
+    impl ExecChannel for Ordered {
+        async fn write_stdin(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            self.log
+                .push(format!("write {}", String::from_utf8_lossy(data)));
+            Ok(())
+        }
+        async fn close_stdin(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn next_event(&mut self) -> Option<ChannelEvent> {
+            let event = self.events.pop_front();
+            if let Some(ChannelEvent::Stdout(d)) = &event {
+                self.log
+                    .push(format!("read {}", String::from_utf8_lossy(d)));
+            }
+            event
+        }
+    }
+
+    #[tokio::test]
+    async fn the_password_is_written_only_after_the_whole_marker() {
+        let log = Log::default();
+        let mut ch = Ordered {
+            events: vec![
+                ChannelEvent::Stdout(b"SKATE-EX".to_vec()),
+                ChannelEvent::Stdout(b"EC-READY\r\n$ ".to_vec()),
+                ChannelEvent::Exit(0),
+            ]
+            .into(),
+            log: log.clone(),
+        };
+        let mut out = vec![];
+
+        let exit = drive(
+            &mut ch,
+            true,
+            "pw",
+            stdin_of(&[]),
+            None,
+            &mut out,
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(exit.status, Some(0));
+        assert_eq!(out, b"$ ");
+        assert_eq!(
+            log.get(),
+            [
+                "read SKATE-EX",
+                "read EC-READY\r\n$ ",
+                "write pw\nSKATE-PAYLOAD-1\n"
+            ]
+        );
+    }
+
+    /// Repeats `Some` output for ever, or with `None` never sends anything.
+    struct Endless(Option<Vec<u8>>);
+
+    #[async_trait]
+    impl ExecChannel for Endless {
+        async fn write_stdin(&mut self, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn close_stdin(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn next_event(&mut self) -> Option<ChannelEvent> {
+            match &self.0 {
+                Some(d) => Some(ChannelEvent::Stdout(d.clone())),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_terminal_is_bounded() {
+        let err = wait_ready(
+            &mut Endless(Some(vec![b'x'; 1000])),
+            &mut vec![],
+            READY_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("in the first 65536 bytes"),
+            "{err}"
+        );
+
+        let err = wait_ready(&mut Endless(None), &mut vec![], READY_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the remote terminal did not start within 15s"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signal_exit_maps_like_kubectl() {
+        let transport = MockTransport::with_events(vec![ChannelEvent::Signal(9)]);
+        let client = MockNodeClient::new("n1").with_admin_transport(transport);
+        let exit = run(
+            &client,
+            &plan(false),
+            "pw",
+            stdin_of(&[]),
+            None,
+            &mut vec![],
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit_code(exit), Some(137));
+
+        let exit = |status, signal| RemoteExit { status, signal };
+        assert_eq!(exit_code(exit(Some(3), None)), Some(3));
+        assert_eq!(exit_code(exit(Some(0), Some(15))), Some(0));
+        assert_eq!(exit_code(exit(None, None)), None);
     }
 }
