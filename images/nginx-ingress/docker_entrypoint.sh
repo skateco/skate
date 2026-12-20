@@ -5,9 +5,19 @@ set -eu
 CONF_DIR="/var/lib/skate/ingress/"
 CONF_FILE_PATH="${CONF_DIR}nginx.conf"
 
-# copy templates so they're accessible to skate
-cp /etc/nginx-ingress/nginx.conf.tmpl $CONF_DIR
-cp /etc/nginx-ingress/service.conf.tmpl $CONF_DIR
+# Current skatelets embed their templates. Only seed missing legacy files or
+# repair the exact incompatible copies installed by 1.1.0. Never replace local edits.
+install_legacy_template() {
+    local target="${CONF_DIR}$1" broken="$2" tmp
+    if [[ -e "$target" ]]; then
+        [[ "$(sha256sum "$target")" == "$broken  $target" ]] || return 0
+    fi
+    tmp=$(mktemp "${target}.XXXXXX")
+    install -m 0644 "/etc/nginx-ingress/legacy/$1" "$tmp"
+    mv -f "$tmp" "$target"
+}
+install_legacy_template service.conf.tmpl 20342a69b698e142ca99dc23347aaec7b2c5cf28bd68c49c9de9f1066e69d0aa
+install_legacy_template nginx.conf.tmpl 32d216805cde3f41a12200623c377714cd0f31e0b5b773267bb6d37bd3dcab42
 
 if [ ! -f "$CONF_DIR"mime.types ]; then
     cp /etc/openresty/mime.types ${CONF_DIR}mime.types
@@ -24,7 +34,7 @@ ensure_self_signed() {
     ssl_path="/usr/local/openresty/nginx/ssl/${domain}"
     if [ ! -d "$ssl_path" ]; then
         echo "generating self signed cert for $domain"
-        mkdir -p $ssl_path
+        mkdir -p "$ssl_path"
         country=SE
         state=Kalmar
         city=Kalmar
@@ -59,7 +69,7 @@ prepare_config() {
     # ensure self signed cert exists for base url
     domains=$(grep -R "# anchor::domain" "$CONF_DIR/services" | awk '{print $NF}' | sort -u)
     for domain in $domains; do
-        ensure_self_signed $domain
+        ensure_self_signed "$domain"
     done
 
     # Format it
@@ -88,7 +98,7 @@ reload_and_wait() {
     # lock
     if {
         set -C
-        2>/dev/null >/tmp/ingressreload.lock
+        : 2>/dev/null >/tmp/ingressreload.lock
     }; then
         # have lock
         pid="$(cat $pidfile 2>/dev/null || echo '')"
@@ -122,4 +132,4 @@ pid="$(cat $pidfile)"
 echo "master process pid found ($pid)"
 
 echo "waiting on process"
-wait $pid
+wait "$pid"

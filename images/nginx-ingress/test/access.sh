@@ -1,5 +1,6 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "OpenResty check failed on line $LINENO" >&2' ERR
 cd /var/lib/skate/ingress
 mkdir -p services /etc/resty-auto-ssl/storage
 chown nobody /etc/resty-auto-ssl/storage
@@ -15,8 +16,10 @@ check() {
     local status
     local -a bind=()
     if [[ -n "${6:-}" ]]; then bind=(--interface "$6"); fi
-    status=$(curl --noproxy '*' "${bind[@]}" -ksS --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: $2.test" \
-        -H 'X-Forwarded-For: 10.13.13.1' -H 'X-Real-IP: 10.13.13.1' "$3://${5:-127.0.0.1}${4:-/}")
+    local port=80
+    if [[ "$3" == https ]]; then port=443; fi
+    status=$(curl --resolve "$2.test:$port:${5:-127.0.0.1}" --noproxy '*' "${bind[@]}" -ksS --max-time 4 -o /dev/null -w '%{http_code}' -H "Host: $2.test" \
+        -H 'X-Forwarded-For: 10.13.13.1' -H 'X-Real-IP: 10.13.13.1' "$3://$2.test${4:-/}")
     [[ "$status" == "$1" ]] || { echo "$2 $3 expected $1, got $status" >&2; exit 1; }
 }
 for scheme in http https; do
@@ -36,6 +39,76 @@ echo proof > /etc/resty-auto-ssl/storage/file/restricted.test%3Achallenge%3Aknow
 check 200 restricted http /.well-known/acme-challenge/known
 check 404 restricted http /.well-known/acme-challenge/unknown
 [[ $(wc -l < /tmp/backend.log) == 8 ]]
+# The image has OpenSSL 3. Permit old client ciphers here so that rejection
+# must come from the server. Confirm both supported protocol versions too.
+handshake() {
+    timeout 6 "$tls_client" s_client -connect 127.0.0.1:443 -brief "$@" </dev/null > /tmp/tls.log 2>&1
+}
+tls_client=openssl
+if [[ "$2" == hybrid ]]; then
+    tls_client=/usr/local/openresty/openssl3/bin/openssl
+    # Verify the negotiated group, not just the list advertised by the library.
+    for offer in X25519MLKEM768 X25519:X25519MLKEM768; do
+        handshake -tls1_3 -servername public.test -groups "$offer"
+        grep -qi 'Negotiated TLS1.3 group: X25519MLKEM768' /tmp/tls.log || { cat /tmp/tls.log >&2; exit 1; }
+    done
+    handshake -tls1_3 -servername public.test -groups X25519
+    grep -qi 'Peer Temp Key: X25519,' /tmp/tls.log || { cat /tmp/tls.log >&2; exit 1; }
+fi
+for protocol in tls1 tls1_1; do
+    if handshake -servername public.test "-$protocol" -cipher 'DEFAULT:@SECLEVEL=0'; then exit 1; fi
+    grep -qi 'alert protocol version' /tmp/tls.log
+done
+for protocol in tls1_2 tls1_3; do
+    handshake -servername public.test "-$protocol"
+    grep -q 'CONNECTION ESTABLISHED' /tmp/tls.log
+done
+if handshake -noservername; then exit 1; fi
+grep -qi 'unrecognized name' /tmp/tls.log
+if handshake -servername missing.test; then exit 1; fi
+grep -qi 'unrecognized name' /tmp/tls.log
+
+for host in missing.test private.test; do
+    code=$(curl -ksS --noproxy '*' --resolve public.test:443:127.0.0.1 --max-time 4 \
+        -H "Host: $host" -o /dev/null -w '%{http_code}' https://public.test/)
+    [[ "$code" == 421 ]]
+done
+[[ $(wc -l < /tmp/backend.log) == 8 ]]
+
+for scheme in http https; do
+    port=80
+    if [[ "$scheme" == https ]]; then port=443; fi
+    result=$(curl -kfsS --noproxy '*' --resolve "public.test:$port:127.0.0.1" --max-time 4 \
+        -D /tmp/response -H 'X-Forwarded-For: 192.0.2.9' -H 'X-Real-IP: 192.0.2.9' \
+        -H 'Forwarded: for=192.0.2.9' -H 'X-Forwarded-Proto: other' -H 'X-Forwarded-Prefix: /old' \
+        -H 'X-Forwarded-Port: 123' -H 'X-Forwarded-Host: other.test' \
+        -H 'Connection: Upgrade' -H 'Upgrade: websocket' "$scheme://public.test/headers")
+    [[ "$result" == "127.0.0.1|127.0.0.1|$scheme|public.test|$port|||websocket|upgrade" ]] || {
+        echo "incorrect upstream headers: $result" >&2
+        exit 1
+    }
+    if grep -Ei '^server: .*/[0-9]' /tmp/response; then exit 1; fi
+done
+curl -ksS --noproxy '*' --resolve restricted.test:443:127.0.0.1 --max-time 4 -i https://restricted.test/ >/tmp/error
+grep -q '403 Forbidden' /tmp/error
+if grep -Ei '(openresty|nginx)/[0-9]' /tmp/error; then exit 1; fi
+
+# A partial request must time out before reaching the upstream.
+python3 - <<'PY'
+import socket
+import time
+with socket.create_connection(("127.0.0.1", 80), timeout=15) as client:
+    start = time.monotonic()
+    client.sendall(b"GET / HTTP/1.1\r\nHost: public.test\r\n")
+    response = client.recv(1024)
+    assert not response or b"408" in response, response
+    assert 8 < time.monotonic() - start < 15
+PY
+[[ $(wc -l < /tmp/backend.log) == 10 ]]
+code=$(curl -ksS --noproxy '*' --resolve public.test:443:127.0.0.1 --max-time 4 \
+    -H 'Host: PUBLIC.test:443' -o /dev/null -w '%{http_code}' https://public.test/)
+[[ "$code" == 204 ]]
+
 cp repeat nginx.next
 cp anchors domains.next
 bash activate.sh "$1"

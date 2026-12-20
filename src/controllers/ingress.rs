@@ -352,6 +352,52 @@ mod tests {
     }
 
     #[test]
+    fn ingress_transport_defaults_apply_before_site_selection() {
+        for sites in [vec![], routes()] {
+            let config = render(&sites, &IngressAccess::default(), None, "127.0.0.1")
+                .unwrap()
+                .config;
+            let (defaults, _) = config.split_once("listen 443 ssl default_server;").unwrap();
+            for directive in [
+                "ssl_protocols TLSv1.2 TLSv1.3;",
+                "server_tokens off;",
+                "client_header_timeout 10s;",
+                "client_body_timeout 30s;",
+                "keepalive_timeout 30s;",
+                "send_timeout 30s;",
+            ] {
+                assert!(defaults.contains(directive), "{directive}");
+            }
+            assert!(config.contains(r#""remote_addr": "$remote_addr""#));
+            assert!(!config.contains("$http_x_forwarded_for"));
+            assert_eq!(config.matches("ssl_protocols ").count(), 1);
+            let tls_sites = config.matches("listen 443 ssl;").count();
+            assert_eq!(
+                config.matches("ssl_prefer_server_ciphers on;").count(),
+                tls_sites + 1
+            );
+            assert_eq!(
+                config.matches("if ($skate_tls_host_ok = 0)").count(),
+                tls_sites
+            );
+            assert_eq!(
+                config.matches("more_clear_input_headers").count(),
+                config.matches("proxy_pass $upstream").count()
+            );
+            for directive in [
+                "ssl_reject_handshake on;",
+                "proxy_connect_timeout 5s;",
+                "proxy_send_timeout 30s;",
+                "proxy_read_timeout 120s;",
+            ] {
+                assert!(config.contains(directive), "{directive}");
+            }
+            assert!(!config.contains("$proxy_add_x_forwarded_for"));
+            assert!(!config.contains("$http_x_forwarded_proto"));
+        }
+    }
+
+    #[test]
     fn ingress_rebuilds_every_route_with_effective_policy() {
         let render_with = |access| render(&routes(), &access, None, "127.0.0.1").unwrap();
         let private = render_with(IngressAccess::default());
@@ -566,6 +612,82 @@ mod tests {
         controller.reconcile(false).await.unwrap();
     }
 
+    // The old renderer consumes templates on the shared volume. Check that the
+    // startup hook repairs 1.1.0's copies and that the legacy data still routes.
+    fn legacy_ingress_startup(docker: &dyn ShellExec, image: &str) {
+        use base64::Engine;
+        let mut script = String::from(
+            "set -eu\nmkdir -p /var/lib/skate/ingress/services/site\ncd /var/lib/skate/ingress\n",
+        );
+        let mut templates = crate::template::new();
+        // Preserve the exact bytes installed by 1.1.0, including final newlines.
+        for (name, fixture) in [
+            (
+                "nginx.conf.tmpl",
+                include_bytes!("../../images/nginx-ingress/test/1.1.0/nginx.conf.tmpl").as_slice(),
+            ),
+            (
+                "service.conf.tmpl",
+                include_bytes!("../../images/nginx-ingress/test/1.1.0/service.conf.tmpl")
+                    .as_slice(),
+            ),
+        ] {
+            let previous = base64::engine::general_purpose::STANDARD.encode(fixture);
+            script.push_str(&format!("base64 -d > {name} <<'END'\n{previous}\nEND\n"));
+            let source = docker
+                .exec(
+                    "docker",
+                    &[
+                        "run",
+                        "--rm",
+                        "--network",
+                        "none",
+                        "--entrypoint",
+                        "cat",
+                        image,
+                        &format!("/etc/nginx-ingress/legacy/{name}"),
+                    ],
+                    None,
+                )
+                .unwrap();
+            templates.register_template_string(name, source).unwrap();
+        }
+        let main = templates.render("nginx.conf.tmpl", &json!({
+            "resolver":"127.0.0.1", "letsEncrypt":{"endpoint":"", "email":"", "allowDomains":[]}
+        })).unwrap().replace("http {", "http {\n server { listen 127.0.0.1:18080; return 204; }");
+        script.push_str(&format!("cat > nginx.conf <<'END'\n{main}\nEND\n"));
+        let mut data: serde_json::Value =
+            serde_json::from_str(include_str!("../../images/nginx-ingress/test/80.json")).unwrap();
+        for port in [80, 443] {
+            data["port"] = json!(port);
+            let service = templates
+                .render("service.conf.tmpl", &data)
+                .unwrap()
+                .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080");
+            script.push_str(&format!(
+                "cat > services/site/{port}.conf <<'END'\n{service}\nEND\n"
+            ));
+        }
+        script.push_str(include_str!("../../images/nginx-ingress/test/legacy.sh"));
+        docker
+            .exec(
+                "docker",
+                &[
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--network",
+                    "none",
+                    "--entrypoint",
+                    "bash",
+                    image,
+                    "-s",
+                ],
+                Some(script),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn ingress_openresty() {
         // The Linux CI job runs cargo test with Docker available. Local runs
@@ -592,10 +714,17 @@ mod tests {
             // keeping actual IPv4 and IPv6 peer addresses for all other requests.
             .replace("geo $remote_addr ", "geo $test_peer ")
             .replace("listen 80;", "listen 80; listen [::1]:80;")
+            .replace("listen 443 ssl default_server;", "listen 443 ssl default_server; listen [::1]:443 ssl default_server;")
+            // Test real SNI with fallback certificates without contacting an ACME CA.
+            .replace("return allowed[domain]", "return false")
             .replace("listen 443 ssl;", "listen 443 ssl; listen [::1]:443 ssl;")
             .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080")
-            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }\n server { listen 127.0.0.1:18080; access_log /tmp/backend.log; return 204; }");
+            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }\n include backend.conf;");
         for (name, data) in [
+            (
+                "backend.conf",
+                include_str!("../../images/nginx-ingress/test/backend.conf"),
+            ),
             ("nginx.next", config.as_str()),
             ("domains.next", &candidate.domains),
             ("activate.sh", ACTIVATE),
@@ -606,25 +735,50 @@ mod tests {
         ] {
             script.push_str(&format!("cat > {name} <<'SKATE_EOF'\n{data}\nSKATE_EOF\n"));
         }
-        script.push_str("bash test.sh \"$1\"\n");
-        crate::exec::RealExec {}
+        script.push_str("bash test.sh \"$1\" \"$2\"\n");
+        // Exercise the same published image that Skate installs on nodes.
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../manifests/ingress.yaml")).unwrap();
+        let image = manifest["spec"]["template"]["spec"]["containers"][0]["image"]
+            .as_str()
+            .expect("ingress DaemonSet must specify an image");
+        let docker = crate::exec::RealExec {};
+        // Test the Dockerfile in this checkout before anyone publishes a new image.
+        let local = docker
             .exec(
                 "docker",
-                &[
-                    "run",
-                    "--rm",
-                    "-i",
-                    "--network",
-                    "none",
-                    "--entrypoint",
-                    "bash",
-                    "ghcr.io/skateco/nginx-ingress:1.0.6",
-                    "-s",
-                    "--",
-                    &candidate.generation,
-                ],
-                Some(script),
+                &["build", "--quiet", "--load", "images/nginx-ingress"],
+                None,
             )
-            .unwrap();
+            .expect("build the local ingress image");
+        for (tag, mode) in [
+            (local.as_str(), "hybrid"),
+            (image, "hybrid"),
+            (crate::scheduler::LEGACY_INGRESS_IMAGE, "legacy"),
+        ] {
+            if mode == "hybrid" {
+                legacy_ingress_startup(&docker, tag);
+            }
+            docker
+                .exec(
+                    "docker",
+                    &[
+                        "run",
+                        "--rm",
+                        "-i",
+                        "--network",
+                        "none",
+                        "--entrypoint",
+                        "bash",
+                        tag,
+                        "-s",
+                        "--",
+                        &candidate.generation,
+                        mode,
+                    ],
+                    Some(script.clone()),
+                )
+                .unwrap_or_else(|e| panic!("{mode} ingress image {tag}: {e}"));
+        }
     }
 }

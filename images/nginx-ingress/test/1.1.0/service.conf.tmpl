@@ -1,0 +1,113 @@
+{{!--
+{
+  "port": 80,
+  "apiVersion": "networking.k8s.io/v1",
+  "kind": "Ingress",
+  "metadata": {
+    "name": "foo-external",
+    "annotations": {
+    },
+  },
+  "spec": {
+    "rules": [
+      {
+        "host": "foo.example.com",
+        "http": {
+          "paths": [
+            {
+              "path": "/",
+              "pathType": "Prefix",
+              "backend": {
+                "service": {
+                  "name": "foo",
+                  "port": {
+                    "number": 80
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+
+--}}
+{{#*inline "enableTLS"}}
+    # anchor::domain {{domain}}
+
+    ssl_certificate_by_lua_block {
+        auto_ssl:ssl_certificate()
+    }
+    if ($skate_tls_host_ok = 0) { return 421; }
+    # fallback certs
+    ssl_certificate "/usr/local/openresty/nginx/ssl/{{domain}}/server.crt";
+    ssl_certificate_key "/usr/local/openresty/nginx/ssl/{{domain}}/server.key";
+{{/inline}}
+
+{{#*inline "enableMaxBody"}}
+    {{#if max}}
+        client_max_body_size {{ max }};
+    {{else}}
+        client_max_body_size 5M;
+    {{/if}}
+{{/inline}}
+
+{{#*inline "proxyPassLocation"}}
+    more_clear_input_headers 'Forwarded' 'X-Forwarded-*' 'X-Real-IP';
+    set $upstream http://{{backend.service.name}}.svc.cluster.skate:{{backend.service.port.number}};
+    proxy_pass $upstream;
+{{/inline}}
+
+{{#each spec.rules}}
+server {
+    set $template_root /usr/local/openresty/nginx/lua/templates;
+
+    # create the server based on the service
+    server_name {{this.host}};
+    listen {{../port}}{{#if (eq ../port 443)}} ssl{{/if}};
+    access_log "/usr/local/openresty/nginx/logs/access.log" vhost;
+
+    {{#if (eq ../port 443)}}
+        {{> enableTLS domain=this.host}}
+    {{else}}
+    location /.well-known/acme-challenge/ {
+        content_by_lua_block {
+            auto_ssl:challenge_server()
+        }
+    }
+    {{/if}}
+
+    {{> enableMaxBody max=../metadata.annotations.[nginx.ingress.kubernetes.io/proxy-body-size]}}
+
+    add_header Strict-Transport-Security "max-age=31536000";
+    add_header X-Request-ID $request_id; # Return to client
+
+    {{#if (and (eq ../port 80) (eq (default ../metadata.annotations.[nginx.ingress.kubernetes.io/ssl-redirect] "true") "true"))}}
+        # redirect to https if port 80 and not disabled
+
+        location / {
+            if ($skate_allowed_{{../policy}} = 0) { return 403; }
+            return 301 https://$host$request_uri;
+        }
+
+    {{else}}
+        {{#if this.needsFallback}}
+        location / {
+            if ($skate_allowed_{{@root.policy}} = 0) { return 403; }
+            return 404;
+        }
+        {{/if}}
+        {{#each this.http.paths as |path|}}
+            {{#if (eq path.pathType "Prefix")}}
+            location {{path.path}} {
+                if ($skate_allowed_{{@root.policy}} = 0) { return 403; }
+                {{> proxyPassLocation path}}
+            }
+            {{/if}}
+        {{/each}}
+    {{/if}}
+
+}
+{{/each}}

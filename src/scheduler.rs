@@ -295,6 +295,46 @@ pub(crate) fn labels_claims<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<Stri
         .collect()
 }
 
+/// Only skatelets with the Wave 2 renderer understand the image-owned TLS
+/// settings. Feature negotiation works for prerelease and locally built binaries.
+pub(crate) const INGRESS_TRANSPORT_FEATURE: &str = "ingress-transport-v1";
+
+pub(crate) const LEGACY_INGRESS_IMAGE: &str = "ghcr.io/skateco/nginx-ingress@sha256:ce379a407db13c4789f00d260371556dee7aa186ee0f3b94396fee01ee6dfff1";
+
+fn is_legacy_ingress_image(image: &str) -> bool {
+    match image.split_once('@') {
+        None => image == "ghcr.io/skateco/nginx-ingress:1.0.6",
+        Some(("ghcr.io/skateco/nginx-ingress" | "ghcr.io/skateco/nginx-ingress:1.0.6", digest)) => {
+            LEGACY_INGRESS_IMAGE
+                .split_once('@')
+                .is_some_and(|(_, expected)| digest == expected)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn check_ingress_compatibility(state: &ClusterState) -> anyhow::Result<()> {
+    let mut incompatible = Vec::new();
+    for node in &state.nodes {
+        match node.system_info() {
+            None => incompatible.push(format!("{}: reconnect the node and retry", node.node_name)),
+            Some(info) if !info.features.iter().any(|f| f == INGRESS_TRANSPORT_FEATURE) => {
+                incompatible.push(format!(
+                    "{}: outdated skatelet. Run `skate upgrade node {}` with the matching CLI",
+                    node.node_name, node.node_name
+                ))
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        incompatible.is_empty(),
+        "Cannot replace ingress. Check these nodes:\n{}",
+        incompatible.join("\n")
+    );
+    Ok(())
+}
+
 impl DefaultScheduler {
     /// A scheduler with its own admin session, which asks for the sudo password (see
     /// `AdminSession::for_cli`) if an admin-path resource is scheduled.
@@ -477,6 +517,19 @@ impl DefaultScheduler {
             .ok_or(anyhow!("no daemonset name"))?;
 
         let ns = ds.metadata.namespace.clone().unwrap_or("".to_string());
+        if ns == "skate" && daemonset_name == "nginx-ingress" {
+            // Keep the legacy image available as a rollback target.
+            let legacy = ds
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.template.spec.as_ref())
+                .and_then(|pod| pod.containers.iter().find(|c| c.name == "nginx"))
+                .and_then(|c| c.image.as_deref())
+                .is_some_and(is_legacy_ingress_image);
+            if !legacy {
+                check_ingress_compatibility(state)?;
+            }
+        }
         let existing_daemonset = state.catalogue(
             None,
             &[ResourceType::DaemonSet],
@@ -4026,6 +4079,70 @@ mod tests {
             .map(|op| op.resource)
             .filter(|r| matches!(r, SupportedResources::Pod(_)))
             .collect()
+    }
+
+    #[test]
+    fn ingress_rollout_requires_every_node_including_cordoned_and_unknown_nodes() {
+        let mut current = test_helpers::objects::node_state("current");
+        let mut old = test_helpers::objects::node_state("old");
+        let info = old
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap();
+        info.features.clear();
+        info.cordoned = true;
+        let mut offline = test_helpers::objects::node_state("offline");
+        offline.host_info = None;
+        let state = cluster_of(vec![current.clone(), old, offline]);
+        let SupportedResources::DaemonSet(mut ds) =
+            fixed_up(include_str!("../manifests/ingress.yaml")).remove(0)
+        else {
+            panic!()
+        };
+        let err = DefaultScheduler::plan_daemonset(&state, &ds)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("skate upgrade node old") && err.contains("offline: reconnect"),
+            "{err}"
+        );
+        assert!(!err.contains("upgrade node current"));
+        assert!(DefaultScheduler::plan_daemonset(&cluster_of(vec![current.clone()]), &ds).is_ok());
+        current
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .features
+            .clear();
+        let state = cluster_of(vec![current]);
+        for image in [
+            "ghcr.io/skateco/nginx-ingress:1.0.6",
+            LEGACY_INGRESS_IMAGE,
+            &LEGACY_INGRESS_IMAGE.replace('@', ":1.0.6@"),
+        ] {
+            ds.spec
+                .as_mut()
+                .unwrap()
+                .template
+                .spec
+                .as_mut()
+                .unwrap()
+                .containers[0]
+                .image = Some(image.into());
+            assert!(
+                DefaultScheduler::plan_daemonset(&state, &ds).is_ok(),
+                "{image}"
+            );
+        }
+        assert!(!is_legacy_ingress_image(
+            "ghcr.io/skateco/nginx-ingress:1.0.6@sha256:bad"
+        ));
     }
 
     // Pods the scheduler builds carry skate's own additions (skate.io/* and nodeselector/*

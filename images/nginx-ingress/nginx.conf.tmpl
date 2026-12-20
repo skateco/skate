@@ -32,11 +32,32 @@ http {
 
     lua_package_path "$prefix/lua/?.lua;;";
 
-    # If we receive X-Forwarded-Proto, pass it through; otherwise, pass along the
-    # scheme used to connect to this server
-    map $http_x_forwarded_proto $proxy_x_forwarded_proto {
-        default $http_x_forwarded_proto;
-        ''      $scheme;
+    server_tokens off;
+    client_header_timeout 10s;
+    client_body_timeout 30s;
+    keepalive_timeout 30s;
+    send_timeout 30s;
+
+    # Protocol selection happens before SNI virtual host selection.
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    # An empty glob keeps the same configuration valid on pre-3.5 images.
+    include /etc/nginx-ingress/tls-groups*.conf;
+    ssl_session_timeout 5m;
+    ssl_session_cache shared:SSL:50m;
+
+    # $host is normalized by nginx. SNI may use different casing.
+    map "$ssl_server_name:$host" $skate_tls_host_ok {
+        default 0;
+        ~*^([^:]+):\1$ 1;
+    }
+
+    server {
+        listen 443 ssl default_server;
+        server_name _;
+        ssl_prefer_server_ciphers on;
+        ssl_reject_handshake on;
+        return 421;
     }
 
     # If we receive Upgrade, set Connection to "upgrade"; otherwise, delete any
@@ -58,7 +79,6 @@ http {
      '"request_method": "$request_method", '
      '"host": "$host",'
      '"upstream_addr": "$upstream_addr",'
-     '"http_x_forwarded_for": "$http_x_forwarded_for",'
      '"http_referrer": "$http_referer", '
      '"http_user_agent": "$http_user_agent", '
      '"http_version": "$server_protocol", '
@@ -75,18 +95,20 @@ http {
     # HTTP 1.1 support
     proxy_http_version 1.1;
     proxy_buffering off;
-    proxy_set_header Host $http_host;
+    proxy_set_header Host $host;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $proxy_connection;
     proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Port $server_port;
     proxy_set_header X-Request-ID $request_id; # Pass to app server
 
-    proxy_connect_timeout       120;
-    proxy_send_timeout          120;
-    proxy_read_timeout          120;
-    send_timeout                120;
+    proxy_connect_timeout 5s;
+    proxy_send_timeout 30s;
+    # Retain the idle interval for WebSockets and streaming responses.
+    proxy_read_timeout 120s;
 
     init_by_lua_block {
         auto_ssl = (require "resty.auto-ssl").new()
