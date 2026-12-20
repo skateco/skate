@@ -10,7 +10,17 @@ cp nginx.next repeat
 cp domains.next anchors
 mkdir -p services/old
 touch services/old/{80,443}.conf
+# Hold a request open so the old worker drains instead of exiting. It must
+# stop taking new requests before activation returns.
+master=$(cat /usr/local/openresty/nginx/logs/nginx.pid)
+old=$(awk '{print $1}' "/proc/$master/task/$master/children")
+exec 7<>/dev/tcp/127.0.0.1/80
+printf 'GET / HTTP/1.1\r\n' >&7
 bash activate.sh "$1"
+if [[ -e "/proc/$old/cmdline" ]]; then
+    grep -aq "worker process is shutting down" "/proc/$old/cmdline"
+fi
+exec 7>&-
 [[ ! -e services/old && -s services/active-domains ]]
 check() {
     local status

@@ -9,6 +9,22 @@ active() {
     [[ "$(curl --noproxy '*' -fsS --max-time 0.2 http://127.0.0.1:8999/skate-generation 2>/dev/null)" == "$generation" ]]
 }
 
+# During a graceful reload, the new worker can answer the generation probe
+# before the old workers stop accepting requests on shared listeners.
+accepting() {
+    local title
+    IFS= read -r -d '' title 2>/dev/null < "/proc/$1/cmdline" || return 1
+    [[ "$title" == "nginx: worker process" ]]
+}
+
+old_workers_draining() {
+    local pid
+    for pid in "${old_workers[@]}"; do
+        if accepting "$pid"; then return 1; fi
+    done
+    return 0
+}
+
 # The legacy entrypoint scans services recursively for certificate anchors.
 # Keep the files until rollback no longer needs the previous includes.
 cleanup_legacy() {
@@ -40,6 +56,12 @@ while read -r _ _ domain; do
 done < domains.next
 
 "$nginx" -t -c "$PWD/nginx.next"
+master=$(cat /usr/local/openresty/nginx/logs/nginx.pid)
+children=$(cat "/proc/$master/task/$master/children")
+old_workers=()
+for pid in $children; do
+    if accepting "$pid"; then old_workers+=("$pid"); fi
+done
 cp nginx.conf nginx.previous
 mkdir -p services
 if [[ -f services/active-domains ]]; then
@@ -49,7 +71,7 @@ mv domains.next services/active-domains
 mv nginx.next nginx.conf
 if "$nginx" -c "$PWD/nginx.conf" -s reload; then
     for _ in {1..50}; do
-        if active; then
+        if old_workers_draining && active; then
             rm -f nginx.previous domains.previous
             cleanup_legacy
             exit 0
