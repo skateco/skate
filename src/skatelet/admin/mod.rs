@@ -33,6 +33,11 @@ struct SetupArgs {
     spec: PathBuf,
     #[arg(long, long_help = "List the planned changes without making them.")]
     dry_run: bool,
+    #[arg(
+        long,
+        help = "Reconfigure an installed node and defer unavailable ingress routes"
+    )]
+    reconfigure: bool,
 }
 
 pub async fn admin(args: AdminArgs) -> anyhow::Result<()> {
@@ -57,7 +62,15 @@ async fn admin_setup(args: SetupArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|_| PathBuf::from(format!("{VAR_PATH}/db.sqlite")));
     let exec = RealExec {};
     let mut host = Host::new("/", &exec, args.dry_run);
-    setup::setup(&mut host, &spec, &SetupOptions { db_path }).await?;
+    let opts = SetupOptions { db_path };
+    setup_node(
+        &mut host,
+        &spec,
+        &opts,
+        args.reconfigure,
+        Box::new(RealExec {}),
+    )
+    .await?;
 
     let count = |o| host.results().iter().filter(|r| r.outcome == o).count();
     let changed = count(Outcome::Changed);
@@ -68,6 +81,35 @@ async fn admin_setup(args: SetupArgs) -> anyhow::Result<()> {
         println!("dry run: {planned} planned, {unchanged} unchanged, nothing modified");
     } else {
         println!("setup: {changed} changed, {unchanged} unchanged, {warnings} warnings");
+    }
+    Ok(())
+}
+
+async fn setup_node(
+    host: &mut Host<'_>,
+    spec: &NodeSpec,
+    opts: &SetupOptions,
+    reconfigure: bool,
+    exec: Box<dyn crate::exec::ShellExec>,
+) -> anyhow::Result<()> {
+    setup::setup(host, spec, opts).await?;
+    if host.dry_run() {
+        return Ok(());
+    }
+    let db = setup::open_db(&opts.db_path).await?;
+    let controller =
+        crate::controllers::ingress::IngressController::under_root(db, exec, &host.path("/"));
+    if let Err(e) = controller.reconcile(true).await {
+        if !reconfigure {
+            return Err(anyhow!(
+                "{}: ingress migration failed: {e}. Previous routes may still be public. \
+                 Remove this node from public traffic, correct the error and retry setup.",
+                spec.node_name
+            ));
+        }
+        host.record("ingress", Outcome::Warning, format!(
+            "{}: ingress activation pending: {e}. Previous routes may still be public. The routes timer will retry.", spec.node_name
+        ));
     }
     Ok(())
 }

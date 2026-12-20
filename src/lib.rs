@@ -5,6 +5,7 @@ mod apply;
 mod config;
 mod create;
 mod delete;
+mod ingress_access;
 mod node_client;
 mod node_spec;
 mod refresh;

@@ -97,6 +97,7 @@ impl<D: CreateDeps> Create<D> {
             default_user: args.default_user,
             deploy_keys: vec![],
             name: args.name.clone(),
+            ingress: Default::default(),
             policy: None,
             pinned_id_region: None,
             nodes: vec![],

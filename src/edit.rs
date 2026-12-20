@@ -1223,9 +1223,15 @@ mod tests {
             assert!(!err.contains(value), "{err}");
         }
         let path = editor.seen()[0].2.clone();
-        assert!(err.contains("held Secret values, so it was removed"), "{err}");
+        assert!(
+            err.contains("held Secret values, so it was removed"),
+            "{err}"
+        );
         assert!(!err.contains(&path.display().to_string()), "{err}");
-        assert!(!path.parent().unwrap().exists(), "a Secret edit file is never kept");
+        assert!(
+            !path.parent().unwrap().exists(),
+            "a Secret edit file is never kept"
+        );
     }
 
     #[tokio::test]

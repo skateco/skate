@@ -446,7 +446,7 @@ fn sorted(peers: Vec<Peer>) -> Vec<(String, String, String)> {
     v
 }
 
-async fn open_db(db_path: &PathBuf) -> anyhow::Result<SqlitePool> {
+pub(super) async fn open_db(db_path: &PathBuf) -> anyhow::Result<SqlitePool> {
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(true);
@@ -568,6 +568,13 @@ fn dns(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
 /// write to.
 fn policy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
     h.ensure_dir("policy", "/etc/skate", Some(0o755), Some(ROOT))?;
+    h.ensure_file(
+        "ingress",
+        crate::ingress_access::PATH,
+        &serde_json::to_vec(&spec.ingress)?,
+        0o644,
+        ROOT,
+    )?;
     h.ensure_file(
         "policy",
         crate::admission::POLICY_PATH,

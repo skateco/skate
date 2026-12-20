@@ -53,6 +53,43 @@ You can deploy:
 An nginx ingress runs on port 80 and 443 on all nodes.
 Lets-encrypt provides the certificates.
 
+### Ingress source ranges
+
+Application routes on ports 80 and 443 accept loopback, RFC 1918 IPv4 and IPv6 unique
+local sources by default. The ranges are `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `::1/128` and `fc00::/7`. Other clients receive HTTP 403 before
+a redirect or proxy request. HTTP-01 challenges on port 80 remain available for
+certificate validation.
+
+To restrict a cluster to a LAN and VPN, put this under its entry in
+`~/.skate/config.yaml` and run `skate upgrade node <name>` on each existing node.
+
+```yaml
+ingress:
+  defaultAllowSourceRanges:
+    - 192.168.1.0/24
+    - 10.13.13.0/24
+```
+
+To publish one Ingress, add this to its manifest and apply it.
+
+```yaml
+metadata:
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "0.0.0.0/0,::/0"
+```
+
+The annotation replaces the cluster list for every host and path on that Ingress.
+Either list can allow or restrict access. Anyone who can write an Ingress can publish
+it. Specify at least one valid CIDR. Omitted address families are denied. IPv6
+ranges apply where the listener accepts IPv6.
+
+Skate checks the TCP peer address and ignores forwarding headers for this decision.
+A router or proxy that translates public traffic to a private source can make all
+its clients appear private. Preserve source addresses or enforce restrictions at
+that upstream boundary. Direct connections to NodePorts or host ports are outside
+this policy.
+
 ## Getting Started
 
 See the [quickstart](https://skateco.github.io/docs/getting-started/) for a guide on how to get started.

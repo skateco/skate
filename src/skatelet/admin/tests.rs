@@ -243,6 +243,7 @@ fn spec(distribution: Distribution) -> NodeSpec {
         default_user: None,
         default_key: None,
         deploy_keys: vec![],
+        ingress: Default::default(),
         policy: None,
         pinned_id_region: None,
         nodes: vec![
@@ -702,6 +703,24 @@ async fn setup_upgrade_from_remain_after_exit_unit_runs_routes_and_starts_timer(
 }
 
 #[tokio::test]
+async fn setup_replaces_and_removes_ingress_overrides() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let mut wanted = spec(Distribution::Ubuntu);
+    let path = root.path().join("etc/skate/ingress.json");
+    for ranges in [
+        vec!["10.1.0.0/16".to_string()],
+        crate::ingress_access::IngressAccess::default().ranges,
+    ] {
+        wanted.ingress.ranges = ranges;
+        run(root.path(), &node, &wanted, false).await.unwrap();
+        assert_eq!(
+            crate::ingress_access::IngressAccess::load(&path).unwrap(),
+            wanted.ingress
+        );
+    }
+}
+
+#[tokio::test]
 async fn setup_policy_change_is_written_and_reported_changed() {
     let (root, node) = converge_twice(Distribution::Ubuntu).await;
     node.clear_calls();
@@ -999,4 +1018,66 @@ async fn setup_moves_legacy_ipvsmon_units_to_the_shared_sync() {
         again.iter().all(|r| r.outcome == Outcome::Unchanged),
         "{again:?}"
     );
+}
+
+#[tokio::test]
+async fn ingress_upgrade_requires_activation_but_peer_changes_can_defer_it() {
+    use crate::skatelet::database::resource::{Resource, ResourceType, upsert_resource};
+    use crate::test_helpers::exec::RecordingExec;
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let wanted = spec(Distribution::Ubuntu);
+    let opts = SetupOptions {
+        db_path: root.path().join("var/lib/skate/db.sqlite"),
+    };
+    let db = super::setup::open_db(&opts.db_path).await.unwrap();
+    let mut stored = Resource {
+        name: "site".into(),
+        namespace: "default".into(),
+        resource_type: ResourceType::Ingress,
+        manifest: serde_json::from_str(include_str!("../../../images/nginx-ingress/test/80.json"))
+            .unwrap(),
+        ..Default::default()
+    };
+    upsert_resource(&db, &stored).await.unwrap();
+    let mut host = Host::new(root.path(), &node, false).quiet();
+    let pending = root.path().join("var/lib/skate/ingress/activation.pending");
+    let offline = || Box::new(RecordingExec::default());
+    let err = super::setup_node(&mut host, &wanted, &opts, false, offline())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("node-1: ingress migration failed"));
+    assert!(err.to_string().contains("may still be public"));
+    super::setup_node(&mut host, &wanted, &opts, true, offline())
+        .await
+        .unwrap();
+    assert!(pending.exists());
+    assert!(
+        host.results()
+            .iter()
+            .any(|r| r.outcome == Outcome::Warning && r.detail.contains("activation pending"))
+    );
+    for _ in 0..2 {
+        let exec = RecordingExec::with_responses(&["container", ""]);
+        super::setup_node(&mut host, &wanted, &opts, false, Box::new(exec.clone()))
+            .await
+            .unwrap();
+        assert!(
+            exec.calls()
+                .last()
+                .unwrap()
+                .starts_with("podman exec -i container ")
+        );
+        assert!(!pending.exists());
+    }
+    stored.manifest["metadata"]["annotations"][crate::ingress_access::ANNOTATION] =
+        serde_json::json!("invalid");
+    upsert_resource(&db, &stored).await.unwrap();
+    let err = super::setup_node(&mut host, &wanted, &opts, false, offline())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(crate::ingress_access::ANNOTATION));
+    super::setup_node(&mut host, &wanted, &opts, true, offline())
+        .await
+        .unwrap();
+    assert!(pending.exists());
 }
