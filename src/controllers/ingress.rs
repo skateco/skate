@@ -743,19 +743,15 @@ mod tests {
             .as_str()
             .expect("ingress DaemonSet must specify an image");
         let docker = crate::exec::RealExec {};
-        // Test the Dockerfile in this checkout before anyone publishes a new image.
-        let local = docker
-            .exec(
-                "docker",
-                &["build", "--quiet", "--load", "images/nginx-ingress"],
-                None,
-            )
-            .expect("build the local ingress image");
-        for (tag, mode) in [
-            (local.as_str(), "hybrid"),
+        let local = std::env::var("SKATE_TEST_INGRESS_IMAGE").ok();
+        let mut images = vec![
             (image, "hybrid"),
             (crate::scheduler::LEGACY_INGRESS_IMAGE, "legacy"),
-        ] {
+        ];
+        if let Some(tag) = local.as_deref() {
+            images.push((tag, "hybrid"));
+        }
+        for (tag, mode) in images {
             if mode == "hybrid" {
                 legacy_ingress_startup(&docker, tag);
             }

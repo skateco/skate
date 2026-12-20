@@ -320,6 +320,12 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run lint
+      - name: Build the ingress image for the OpenResty tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          docker build -t skate-ingress:ci images/nginx-ingress
+          echo "SKATE_TEST_INGRESS_IMAGE=skate-ingress:ci" >> "$GITHUB_ENV"
+          echo "SKATE_TEST_OPENRESTY=1" >> "$GITHUB_ENV"
       - name: Normal Tests
         run:
           cargo test
