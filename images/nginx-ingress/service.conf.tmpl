@@ -96,13 +96,21 @@ server {
         # redirect to https if port 80 and not disabled
 
         location / {
+            if ($skate_allowed_{{../policy}} = 0) { return 403; }
             return 301 https://$host$request_uri;
         }
 
     {{else}}
+        {{#if this.needsFallback}}
+        location / {
+            if ($skate_allowed_{{@root.policy}} = 0) { return 403; }
+            return 404;
+        }
+        {{/if}}
         {{#each this.http.paths as |path|}}
             {{#if (eq path.pathType "Prefix")}}
             location {{path.path}} {
+                if ($skate_allowed_{{@root.policy}} = 0) { return 403; }
                 {{> proxyPassLocation path}}
             }
             {{/if}}

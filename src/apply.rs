@@ -250,6 +250,7 @@ mod tests {
                 default_user: None,
                 default_key: None,
                 deploy_keys: vec![],
+                ingress: Default::default(),
                 policy: None,
                 pinned_id_region: None,
                 nodes: vec![Node {

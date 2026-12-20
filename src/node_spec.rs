@@ -137,6 +137,8 @@ pub struct NodeSpec {
     pub disable_units: Vec<String>,
     /// Content of `/etc/skate/policy.yaml`.
     pub policy: String,
+    // An older CLI must not reset an explicitly configured source policy.
+    pub ingress: crate::ingress_access::IngressAccess,
     /// The other nodes in the cluster.
     pub peers: Vec<Peer>,
     /// Images to pull if missing.
@@ -453,6 +455,7 @@ impl NodeSpec {
             ],
             disable_units: disable_units.into_iter().map(String::from).collect(),
             policy: policy_for_cluster(cluster)?,
+            ingress: cluster.ingress.clone(),
             peers: cluster
                 .nodes
                 .iter()
@@ -937,6 +940,7 @@ mod tests {
             default_user: None,
             default_key: None,
             deploy_keys: vec![],
+            ingress: Default::default(),
             policy: None,
             pinned_id_region: Some(PinnedRegion {
                 base: 102_400_000,
@@ -1253,6 +1257,18 @@ mod tests {
             mutate(&mut s);
             assert!(s.validate().is_err(), "{name} should be rejected");
         }
+    }
+
+    #[test]
+    fn node_spec_requires_ingress_even_when_cluster_uses_defaults() {
+        let mut value = serde_json::to_value(spec_for(Distribution::Ubuntu)).unwrap();
+        value.as_object_mut().unwrap().remove("ingress");
+        assert!(
+            serde_json::from_value::<NodeSpec>(value)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field `ingress`")
+        );
     }
 
     #[test]

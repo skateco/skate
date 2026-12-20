@@ -600,6 +600,11 @@ pub fn admin_setup_script(stage: &AdminStage, install_path: &str) -> anyhow::Res
         ),
         None => Default::default(),
     };
+    let mode = if binary_sha256.is_none() {
+        " --reconfigure"
+    } else {
+        ""
+    };
     // No single quotes: the script goes inside sh -c '...'.
     Ok(format!(
         r#"set -eu
@@ -608,7 +613,7 @@ trap "rm -rf \"$d\"" EXIT
 {copy_binary}cp {dir}/node-spec.json "$d/node-spec.json"
 check() {{ [ "$(sha256sum "$1" | cut -d" " -f1)" = "$2" ] || {{ echo "skate: checksum mismatch for $3, aborting before install" >&2; exit {CHECKSUM_MISMATCH_EXIT}; }}; }}
 {check_binary}check "$d/node-spec.json" {spec_sha256} node-spec.json
-{install}{install_path} admin setup --spec "$d/node-spec.json""#
+{install}{install_path} admin setup --spec "$d/node-spec.json"{mode}"#
     ))
 }
 
@@ -994,6 +999,7 @@ mod tests {
     #[test]
     fn admin_setup_command_verifies_before_install() {
         let cmd = admin_setup_command(&stage(), SKATELET_INSTALL_PATH).unwrap();
+        assert!(!cmd.contains("--reconfigure"));
         assert!(cmd.starts_with("sudo -k -S -p '' sh -c '"));
         assert!(cmd.ends_with('\''));
         // exactly one quoted argument
@@ -1030,6 +1036,7 @@ mod tests {
             ..stage()
         };
         let cmd = admin_setup_command(&stage, SKATELET_INSTALL_PATH).unwrap();
+        assert!(cmd.contains("--reconfigure"));
         assert!(!cmd.contains("install -m"));
         assert!(!cmd.contains("$d/skatelet\""));
         let check = cmd.find("check \"$d/node-spec.json\"").unwrap();

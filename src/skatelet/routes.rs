@@ -243,7 +243,15 @@ impl<D: RoutesDeps> Routes<D> {
         // Self::exec_or_log_err(&exec,"sysctl", &["-w", "net.ipv4.all.arp_ignore=1"]);
         // Self::exec_or_log_err(&exec,"sysctl", &["-w", "net.ipv4.all.arp_announce=2"]);
 
-        exec.exec_stdout("sysctl", &["-p"], None)?;
+        let sysctl = exec.exec_stdout("sysctl", &["-p"], None);
+        // The ingress container may have been unavailable during deletion or setup.
+        if let Err(e) = crate::controllers::ingress::IngressController::new(db, exec)
+            .retry_pending()
+            .await
+        {
+            log::warn!("ingress activation still pending: {e}");
+        }
+        sysctl?;
         Ok(())
     }
 

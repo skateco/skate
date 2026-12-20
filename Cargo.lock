@@ -3574,6 +3574,7 @@ dependencies = [
  "fs2",
  "futures",
  "handlebars",
+ "ipnet",
  "itertools",
  "k8s-openapi",
  "libc",

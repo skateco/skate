@@ -43,8 +43,7 @@ impl ClusterIssuerController {
 
         upsert_resource(&self.db, &object).await?;
         // need to retemplate nginx.conf
-        self.ingress_controller.render_nginx_conf().await?;
-        self.ingress_controller.reload()?;
+        self.ingress_controller.reconcile(false).await?;
 
         Ok(())
     }
@@ -60,8 +59,7 @@ impl ClusterIssuerController {
         .await?;
 
         // need to retemplate nginx.conf
-        self.ingress_controller.render_nginx_conf().await?;
-        self.ingress_controller.reload()?;
+        self.ingress_controller.reconcile(false).await?;
 
         Ok(())
     }

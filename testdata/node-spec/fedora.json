@@ -192,6 +192,16 @@
     "firewalld.service"
   ],
   "policy": "# Default skate node admission policy.\n#\n# Grants the `skate` namespace exactly what manifests/ingress.yaml and\n# manifests/coredns.yaml need. Every other namespace gets `defaults`, which grant\n# no host privileges.\nversion: 1\ndefaults: {}\nnamespaces:\n  skate:\n    # both daemonsets run with hostNetwork: true\n    hostNetwork: true\n    hostPath:\n      # coredns: reads and writes the addnhosts file\n      - prefix: /var/lib/skate/dns\n      # coredns: forwards public names to the host's resolvers\n      - prefix: /etc/resolv.conf\n        readOnly: true\n      # nginx-ingress: config, plus letsencrypt_storage below it\n      - prefix: /var/lib/skate/ingress\n",
+  "ingress": {
+    "defaultAllowSourceRanges": [
+      "10.0.0.0/8",
+      "127.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "::1/128",
+      "fc00::/7"
+    ]
+  },
   "peers": [
     {
       "node_name": "node-2",

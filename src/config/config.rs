@@ -24,6 +24,8 @@ pub struct DeployKeyConfig {
 
 #[derive(Serialize, Deserialize, Hash, Clone, Default)]
 pub struct Cluster {
+    #[serde(default)]
+    pub ingress: crate::ingress_access::IngressAccess,
     pub name: String,
     #[serde(default)]
     pub admin_user: Option<String>,

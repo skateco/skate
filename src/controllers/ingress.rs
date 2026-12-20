@@ -1,4 +1,5 @@
 use crate::exec::ShellExec;
+use crate::ingress_access::IngressAccess;
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::{
@@ -8,42 +9,48 @@ use crate::spec::cert::ClusterIssuer;
 use crate::util::linux::get_resolv_conf_dns;
 use crate::util::{SkateLabels, get_skate_label_value, metadata_name};
 use anyhow::anyhow;
+use fs2::FileExt;
 use itertools::Itertools;
 use k8s_openapi::api::networking::v1::Ingress;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::error::Error;
-use std::io::Write;
-use std::process::Stdio;
-use std::{fs, process};
+use std::fs;
+
+const MAIN: &str = include_str!("../../images/nginx-ingress/nginx.conf.tmpl");
+const SERVICE: &str = include_str!("../../images/nginx-ingress/service.conf.tmpl");
+const ACTIVATE: &str = include_str!("../../images/nginx-ingress/activate.sh");
 
 pub struct IngressController {
     db: SqlitePool,
     execer: Box<dyn ShellExec>,
-    ingress_path: String,
+    ingress_path: std::path::PathBuf,
+    access_path: std::path::PathBuf,
 }
 
 impl IngressController {
     pub fn new(db: SqlitePool, execer: Box<dyn ShellExec>) -> Self {
+        Self::under_root(db, execer, std::path::Path::new("/"))
+    }
+
+    pub(crate) fn under_root(
+        db: SqlitePool,
+        execer: Box<dyn ShellExec>,
+        root: &std::path::Path,
+    ) -> Self {
         IngressController {
             db,
             execer,
-            ingress_path: format!("{}/ingress", VAR_PATH),
+            access_path: root.join(crate::ingress_access::PATH.trim_start_matches('/')),
+            ingress_path: root.join(VAR_PATH.trim_start_matches('/')).join("ingress"),
         }
     }
 
     pub async fn apply(&self, ingress: &Ingress) -> Result<(), Box<dyn Error>> {
         let fq_name = metadata_name(ingress);
-        let name = fq_name.to_string();
-
-        self.execer.exec(
-            "mkdir",
-            &["-p", &format!("{}/services/{}", self.ingress_path, name)],
-            None,
-        )?;
-
-        let hash = get_skate_label_value(&ingress.metadata.labels, &SkateLabels::Hash)
-            .unwrap_or("".to_string());
+        let hash =
+            get_skate_label_value(&ingress.metadata.labels, &SkateLabels::Hash).unwrap_or_default();
         let generation = ingress.metadata.generation.unwrap_or_default();
 
         let object = resource::Resource {
@@ -51,78 +58,60 @@ impl IngressController {
             namespace: fq_name.namespace,
             resource_type: resource::ResourceType::Ingress,
             manifest: serde_json::to_value(ingress)?,
-            hash: hash.clone(),
+            hash,
             generation,
             ..Default::default()
         };
 
+        let _lock = self.lock().await?;
+        // Render the proposed update in memory. Keep the old row on validation or
+        // reload failure, without holding a SQLite write lock across Podman calls.
+        self.activate(Some(&object), false).await?;
         upsert_resource(&self.db, &object).await?;
-
-        self.render_nginx_conf().await?;
-
-        let _ns_name = metadata_name(ingress);
-
-        ////////////////////////////////////////////////////
-        // Template service nginx confs for http/https
-        ////////////////////////////////////////////////////
-
-        for port in [80, 443] {
-            // convert manifest to json
-            // set "port" key
-            let mut json_ingress = serde_json::to_value(ingress)
-                .map_err(|e| anyhow!(e).context("failed to serialize manifest to json"))?;
-            json_ingress["port"] = json!(port);
-
-            let json_ingress_string = json_ingress.to_string();
-            let ingress_path = &self.ingress_path;
-
-            let child = process::Command::new("bash")
-                .args([
-                    "-c",
-                    &format!(
-                        "skatelet template --file {ingress_path}/service.conf.tmpl - > {ingress_path}/services/{name}/{port}.conf",
-                    ),
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?;
-
-            let _ = child
-                .stdin
-                .as_ref()
-                .unwrap()
-                .write(json_ingress_string.as_ref())
-                .unwrap();
-
-            let output = child
-                .wait_with_output()
-                .map_err(|e| anyhow!(e).context("failed to apply resource"))?;
-
-            if !output.status.success() {
-                return Err(anyhow!(
-                    "exit code {}, stderr: {}",
-                    output.status.code().unwrap(),
-                    String::from_utf8_lossy(&output.stderr).to_string()
-                )
-                .into());
-            }
-        }
-
-        self.reload()?;
-
+        self.clear_pending()?;
         Ok(())
+    }
+
+    fn root(&self) -> &std::path::Path {
+        &self.ingress_path
+    }
+
+    fn try_lock(&self) -> std::io::Result<Option<fs::File>> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root().join(".lock"))?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn lock(&self) -> std::io::Result<fs::File> {
+        loop {
+            if let Some(lock) = self.try_lock()? {
+                return Ok(lock);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    fn mark_pending(&self) -> std::io::Result<()> {
+        fs::write(self.root().join("activation.pending"), b"")
+    }
+
+    fn clear_pending(&self) -> std::io::Result<()> {
+        match fs::remove_file(self.root().join("activation.pending")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
 
     pub async fn delete(&self, ingress: &Ingress) -> Result<(), Box<dyn Error>> {
         let ns_name = metadata_name(ingress);
-        let dir = format!("{}/services/{}", self.ingress_path, ns_name);
-        let result = fs::remove_dir_all(&dir);
-        if result.is_err() && result.as_ref().unwrap_err().kind() != std::io::ErrorKind::NotFound {
-            return Err(anyhow!(result.unwrap_err())
-                .context(format!("failed to remove directory {}", dir))
-                .into());
-        }
-
+        let _lock = self.lock().await?;
+        self.mark_pending()?;
         delete_resource(
             &self.db,
             &ResourceType::Ingress,
@@ -130,15 +119,85 @@ impl IngressController {
             &ns_name.namespace,
         )
         .await?;
-
-        self.reload()?;
-
+        self.activate(None, false).await.map_err(|e| anyhow!(
+            "Ingress {ns_name} deleted from storage, activation pending: {e}. The old route may still be served until the routes timer retries."
+        ))?;
+        self.clear_pending()?;
         Ok(())
     }
 
-    pub fn reload(&self) -> Result<(), Box<dyn Error>> {
-        // trigger SIGHUP to ingress container
-        // sudo bash -c "podman kill --signal HUP \$(podman ps --filter label=skate.io/namespace=skate --filter label=skate.io/daemonset=nginx-ingress -q)"
+    pub async fn retry_pending(&self) -> Result<(), Box<dyn Error>> {
+        // Never delay the routes timer behind another activation. Recheck the
+        // marker under the lock in case that activation just completed.
+        let pending = self.root().join("activation.pending");
+        if pending.try_exists()?
+            && let Some(_lock) = self.try_lock()?
+            && pending.try_exists()?
+        {
+            self.activate(None, false).await?;
+            self.clear_pending()?;
+        }
+        Ok(())
+    }
+
+    pub async fn reconcile(&self, setup: bool) -> Result<(), Box<dyn Error>> {
+        let _lock = self.lock().await?;
+        self.mark_pending()?;
+        self.activate(None, setup).await?;
+        self.clear_pending()?;
+        Ok(())
+    }
+
+    async fn activate(
+        &self,
+        proposed: Option<&resource::Resource>,
+        setup: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut ingresses = list_resources_by_type(&self.db, &ResourceType::Ingress).await?;
+        let root = self.root();
+        if let Some(new) = proposed {
+            ingresses.retain(|r| r.name != new.name || r.namespace != new.namespace);
+            ingresses.push(new.clone());
+        }
+        if setup && ingresses.is_empty() && !root.join("nginx.conf").try_exists()? {
+            // New nodes are provisioned before the ingress DaemonSet is installed.
+            return Ok(());
+        }
+        ingresses.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        let ingresses = ingresses
+            .into_iter()
+            .map(|r| serde_json::from_value::<Ingress>(r.manifest))
+            .collect::<Result<Vec<_>, _>>()?;
+        let access = IngressAccess::load(&self.access_path)?;
+        let issuers = list_resources_by_type(&self.db, &ResourceType::ClusterIssuer).await?;
+        let issuer = issuers
+            .into_iter()
+            .next()
+            .map(|r| serde_json::from_value::<ClusterIssuer>(r.manifest))
+            .transpose()?;
+        let resolver = get_resolv_conf_dns()?;
+        let candidate = render(&ingresses, &access, issuer, &resolver)?;
+        if setup {
+            for ingress in &ingresses {
+                let ranges = access.resolve(ingress)?.join(", ");
+                let source = if ingress
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key(crate::ingress_access::ANNOTATION))
+                {
+                    "Ingress annotation"
+                } else {
+                    "cluster default"
+                };
+                for rule in ingress.spec.iter().flat_map(|s| s.rules.iter().flatten()) {
+                    println!(
+                        "ingress {} allows {ranges} ({source})",
+                        rule.host.as_deref().unwrap_or_default()
+                    );
+                }
+            }
+        }
         let id = self.execer.exec(
             "podman",
             &[
@@ -151,115 +210,421 @@ impl IngressController {
             ],
             None,
         )?;
-
-        if id.is_empty() {
-            return Err(anyhow!("no ingress container found").into());
+        if id.lines().count() != 1 {
+            return Err(anyhow!("expected one running ingress container").into());
         }
-
-        let _ = self.execer.exec(
+        // Retry the stored state if the process exits between activation and commit.
+        if proposed.is_some() {
+            self.mark_pending()?;
+        }
+        fs::write(root.join("nginx.next"), candidate.config)?;
+        fs::write(root.join("domains.next"), candidate.domains)?;
+        self.execer.exec(
             "podman",
-            &["kill", "--signal", "HUP", &id.to_string()],
-            None,
+            &["exec", "-i", &id, "bash", "-s", "--", &candidate.generation],
+            Some(ACTIVATE.into()),
         )?;
         Ok(())
     }
+}
 
-    pub async fn render_nginx_conf(&self) -> Result<(), Box<dyn Error>> {
-        let ingresses = list_resources_by_type(&self.db, &ResourceType::Ingress).await?;
+struct Candidate {
+    config: String,
+    domains: String,
+    generation: String,
+}
 
-        let le_allow_domains: Vec<_> = ingresses
-            .into_iter()
-            .filter_map(|i| {
-                let ingress = serde_json::from_value::<Ingress>(i.manifest).ok();
-                match ingress {
-                    Some(ingress) => {
-                        let rules = ingress.spec?.rules?;
-                        Some(
-                            rules
-                                .into_iter()
-                                .filter_map(|r| r.host)
-                                .collect::<Vec<String>>(),
-                        )
-                    }
-                    None => None,
-                }
-            })
-            .flatten()
-            .unique()
-            .collect();
-
-        ////////////////////////////////////////////////////
-        // Template main nginx conf
-        ////////////////////////////////////////////////////
-
-        let cluster_issuers = list_resources_by_type(&self.db, &ResourceType::ClusterIssuer)
-            .await
-            .ok();
-
-        let issuer = cluster_issuers.and_then(|list| list.first().cloned());
-
-        let (endpoint, email) = match issuer {
-            Some(issuer) => {
-                match serde_json::from_value::<ClusterIssuer>(issuer.manifest.clone()).ok() {
-                    Some(issuer) => Some((
-                        issuer.spec.clone().unwrap_or_default().acme.server.clone(),
-                        issuer.spec.unwrap_or_default().acme.email,
-                    )),
-                    None => None,
-                }
-            }
-            None => None,
-        }
-        .unwrap_or_default();
-
-        let endpoint = if endpoint.is_empty() {
-            // default to staging
-            "https://acme-staging-v02.api.letsencrypt.org/directory".to_string()
-        } else {
-            endpoint
-        };
-
-        // get resolver from /etc/resolv.conf -> nameserver [ip]
-        let resolver = get_resolv_conf_dns().unwrap_or_else(|e| {
-            log::warn!("failed to get resolver from /etc/resolv.conf: {}", e);
-            "".to_string()
-        });
-
-        let main_template_data = json!({
-            "resolver": resolver,
-            "letsEncrypt": {
-                "endpoint": endpoint, //
-                "email": email,
-                "allowDomains": le_allow_domains
-            },
-        });
-        let ingress_path = &self.ingress_path;
-
-        let child = process::Command::new("bash")
-            .args(["-c", &format!("skatelet template --file {ingress_path}/nginx.conf.tmpl - > {ingress_path}/nginx.conf")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-
-        let _ = child
-            .stdin
-            .as_ref()
-            .unwrap()
-            .write(main_template_data.to_string().as_ref())
-            .unwrap();
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| anyhow!(e).context("failed to apply resource"))?;
-
-        if !output.status.success() {
-            return Err(anyhow!(
-                "exit code {}, stderr: {}",
-                output.status.code().unwrap(),
-                String::from_utf8_lossy(&output.stderr).to_string()
+fn render(
+    ingresses: &[Ingress],
+    access: &IngressAccess,
+    issuer: Option<ClusterIssuer>,
+    resolver: &str,
+) -> anyhow::Result<Candidate> {
+    let mut templates = crate::template::new();
+    templates.register_template_string("main", MAIN)?;
+    templates.register_template_string("service", SERVICE)?;
+    let mut routes = String::new();
+    let mut policies: Vec<Vec<String>> = Vec::new();
+    let mut domains = Vec::new();
+    for ingress in ingresses {
+        let ranges = access.resolve(ingress).map_err(|e| {
+            anyhow!(
+                "Ingress {}/{}: {e}",
+                ingress.metadata.namespace.as_deref().unwrap_or_default(),
+                ingress.metadata.name.as_deref().unwrap_or_default()
             )
-            .into());
+        })?;
+        let policy = policies
+            .iter()
+            .position(|p| p == &ranges)
+            .unwrap_or_else(|| {
+                policies.push(ranges);
+                policies.len() - 1
+            });
+        for rule in ingress.spec.iter().flat_map(|s| s.rules.iter().flatten()) {
+            let domain = rule.host.as_deref().unwrap_or_default();
+            anyhow::ensure!(
+                !domain.is_empty()
+                    && domain != "."
+                    && domain != ".."
+                    && domain
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-*".contains(&b)),
+                "invalid ingress host {domain:?}"
+            );
+            domains.push(domain);
         }
-        Ok(())
+        let mut data = serde_json::to_value(ingress)?;
+        // Never let an unmatched path fall through to the image's static root.
+        if let Some(rules) = data
+            .pointer_mut("/spec/rules")
+            .and_then(|v| v.as_array_mut())
+        {
+            for rule in rules {
+                let root = rule
+                    .pointer("/http/paths")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|paths| {
+                        paths
+                            .iter()
+                            .any(|path| path["pathType"] == "Prefix" && path["path"] == "/")
+                    });
+                rule["needsFallback"] = json!(!root);
+            }
+        }
+        data["policy"] = json!(policy);
+        for port in [80, 443] {
+            data["port"] = json!(port);
+            routes.push_str(&templates.render("service", &data)?);
+        }
+    }
+    let le_allow_domains = domains.into_iter().unique().collect_vec();
+    let domains = le_allow_domains
+        .iter()
+        .map(|host| format!("# anchor::domain {host}\n"))
+        .collect();
+    let (endpoint, email) = issuer
+        .and_then(|i| i.spec)
+        .map(|s| (s.acme.server, s.acme.email))
+        .unwrap_or_default();
+    let endpoint = if endpoint.is_empty() {
+        "https://acme-staging-v02.api.letsencrypt.org/directory".to_string()
+    } else {
+        endpoint
+    };
+    let mut main = json!({
+        "resolver":resolver, "policies":policies, "routes":routes,
+        "letsEncrypt": {"endpoint":endpoint, "email":email, "allowDomains":le_allow_domains},
+    });
+    let generation = format!("{:x}", Sha256::digest(templates.render("main", &main)?));
+    main["generation"] = json!(generation);
+    Ok(Candidate {
+        config: templates.render("main", &main)?,
+        domains,
+        generation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingress_access::ANNOTATION;
+
+    fn route(host: &str, ranges: Option<&str>, redirect: bool) -> Ingress {
+        let mut data: serde_json::Value =
+            serde_json::from_str(include_str!("../../images/nginx-ingress/test/80.json")).unwrap();
+        data["spec"]["rules"][0]["host"] = json!(host);
+        let annotations = &mut data["metadata"]["annotations"];
+        annotations["nginx.ingress.kubernetes.io/ssl-redirect"] = json!(redirect.to_string());
+        if let Some(value) = ranges {
+            annotations[ANNOTATION] = json!(value);
+        }
+        serde_json::from_value(data).unwrap()
+    }
+
+    fn routes() -> Vec<Ingress> {
+        vec![
+            route("private.test", None, false),
+            route("public.test", Some("0.0.0.0/0,::/0"), false),
+            route("restricted.test", Some("10.13.13.0/24"), true),
+            route("redirect.test", None, true),
+        ]
+    }
+
+    #[test]
+    fn ingress_rebuilds_every_route_with_effective_policy() {
+        let render_with = |access| render(&routes(), &access, None, "127.0.0.1").unwrap();
+        let private = render_with(IngressAccess::default());
+        assert_eq!(private.config.matches("if ($skate_allowed_").count(), 8);
+        assert_eq!(private.config.matches("geo $remote_addr").count(), 3);
+        assert_eq!(
+            private.config.matches("if ($skate_allowed_0 = 0)").count(),
+            4
+        );
+        assert_eq!(
+            private.generation,
+            render_with(IngressAccess::default()).generation
+        );
+        let public = render_with(IngressAccess {
+            ranges: vec!["0.0.0.0/0".into(), "::/0".into()],
+        });
+        assert_ne!(private.generation, public.generation);
+        assert_eq!(public.config.matches("geo $remote_addr").count(), 2);
+        assert!(public.config.contains("10.13.13.0/24 1;"));
+    }
+
+    #[tokio::test]
+    async fn ingress_migration_reconciles_stored_routes_and_reports_failed_reload() {
+        use crate::test_helpers::{deps::test_db, exec::RecordingExec, tempdir::TempDir};
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let exec = RecordingExec::with_responses(&[
+            "ingress", "", "ingress", "", "ingress", "", "ingress",
+        ]);
+        let mut controller = IngressController::new(db.clone(), Box::new(exec.clone()));
+        controller.ingress_path = dir.path().to_owned();
+        controller.access_path = dir.path().join("policy.json");
+        controller.reconcile(true).await.unwrap();
+        assert!(exec.calls().is_empty());
+        let mut old = route("private.test", None, false);
+        old.metadata.labels = Some(
+            [
+                ("skate.io/name".into(), "app".into()),
+                ("skate.io/namespace".into(), "ns".into()),
+            ]
+            .into(),
+        );
+        upsert_resource(
+            &db,
+            &resource::Resource {
+                name: "app".into(),
+                namespace: "ns".into(),
+                resource_type: ResourceType::Ingress,
+                manifest: json!(old),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let staged = dir.path().join("nginx.next");
+        for (policy, expected) in [
+            (
+                r#"{"defaultAllowSourceRanges":["0.0.0.0/0"]}"#,
+                "0.0.0.0/0 1;",
+            ),
+            (
+                r#"{"defaultAllowSourceRanges":["10.1.1.0/24"]}"#,
+                "10.1.1.0/24 1;",
+            ),
+            ("{}", "192.168.0.0/16 1;"),
+        ] {
+            fs::write(&controller.access_path, policy).unwrap();
+            controller.reconcile(true).await.unwrap();
+            let config = fs::read_to_string(&staged).unwrap();
+            assert!(config.contains(expected));
+            assert_eq!(config.matches("server_name private.test;").count(), 2);
+        }
+        let mut changed = old.clone();
+        changed
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(ANNOTATION.into(), "bad".into());
+        assert!(
+            controller
+                .apply(&changed)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(ANNOTATION)
+        );
+        let activations = exec
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("podman exec -i ingress bash -s -- "))
+            .collect_vec();
+        assert_eq!(activations.len(), 3);
+        assert_ne!(activations[0], activations[1]);
+        assert_ne!(activations[1], activations[2]);
+        exec.clone().fail_on("podman exec");
+        changed
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(ANNOTATION.into(), "0.0.0.0/0".into());
+        assert!(controller.apply(&changed).await.is_err());
+        let stored = list_resources_by_type(&db, &ResourceType::Ingress)
+            .await
+            .unwrap();
+        assert_eq!(stored[0].manifest, json!(old));
+    }
+
+    #[tokio::test]
+    async fn ingress_delete_persists_and_retries_after_container_replacement() {
+        use crate::test_helpers::{deps::test_db, exec::RecordingExec, tempdir::TempDir};
+        for unavailable in ["", "first\nsecond"] {
+            let db = test_db().await;
+            let dir = TempDir::new();
+            let exec =
+                RecordingExec::with_responses(&["first", "", unavailable, "replacement", ""]);
+            let mut controller = IngressController::new(db.clone(), Box::new(exec.clone()));
+            controller.ingress_path = dir.path().to_owned();
+            controller.access_path = dir.path().join("policy.json");
+            fs::write(&controller.access_path, "{}").unwrap();
+            let mut site = route("removed.test", None, false);
+            site.metadata.labels = Some(
+                [
+                    ("skate.io/name".into(), "app".into()),
+                    ("skate.io/namespace".into(), "ns".into()),
+                ]
+                .into(),
+            );
+            controller.apply(&site).await.unwrap();
+            let err = controller.delete(&site).await.unwrap_err();
+            assert!(err.to_string().contains("activation pending"));
+            assert!(
+                list_resources_by_type(&db, &ResourceType::Ingress)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(dir.path().join("activation.pending").exists());
+            let lock = controller.lock().await.unwrap();
+            controller.retry_pending().await.unwrap();
+            assert!(dir.path().join("activation.pending").exists());
+            drop(lock);
+            controller.retry_pending().await.unwrap();
+            assert!(!dir.path().join("activation.pending").exists());
+            assert!(
+                !fs::read_to_string(dir.path().join("nginx.next"))
+                    .unwrap()
+                    .contains("removed.test")
+            );
+            assert!(
+                exec.calls()
+                    .last()
+                    .unwrap()
+                    .starts_with("podman exec -i replacement ")
+            );
+            let calls = exec.calls();
+            controller.retry_pending().await.unwrap();
+            assert_eq!(calls, exec.calls());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ingress_activation_serializes_files_without_blocking_sqlite_writers() {
+        use crate::test_helpers::{deps::test_db, tempdir::TempDir};
+        struct Probe(SqlitePool, std::path::PathBuf);
+        impl ShellExec for Probe {
+            fn exec(
+                &self,
+                _: &str,
+                args: &[&str],
+                _: Option<String>,
+            ) -> Result<String, Box<dyn Error>> {
+                if args[0] == "ps" {
+                    return Ok("ingress".into());
+                }
+                let lock = fs::File::open(self.1.join(".lock"))?;
+                assert_eq!(
+                    lock.try_lock_exclusive().unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                // The test pool has one connection. It must be free during activation.
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            sqlx::query("CREATE TABLE unrelated (id INTEGER)").execute(&self.0),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    })
+                });
+                Ok(String::new())
+            }
+            fn exec_stdout(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Option<String>,
+            ) -> Result<(), Box<dyn Error>> {
+                unreachable!()
+            }
+        }
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let mut controller =
+            IngressController::new(db.clone(), Box::new(Probe(db, dir.path().into())));
+        controller.ingress_path = dir.path().into();
+        controller.access_path = dir.path().join("policy.json");
+        fs::write(&controller.access_path, "{}").unwrap();
+        controller.reconcile(false).await.unwrap();
+    }
+
+    #[test]
+    fn ingress_openresty() {
+        // The Linux CI job runs cargo test with Docker available. Local runs
+        // opt in with SKATE_TEST_OPENRESTY=1 cargo test --lib ingress_openresty.
+        let linux_ci = std::env::var_os("GITHUB_ACTIONS").is_some()
+            && std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu");
+        if !linux_ci && std::env::var_os("SKATE_TEST_OPENRESTY").is_none() {
+            return;
+        }
+        let mut script =
+            String::from("set -eu\nmkdir -p /var/lib/skate/ingress\ncd /var/lib/skate/ingress\n");
+        let mut sites = routes();
+        let mut partial = route("partial.test", Some("10.13.13.0/24"), false);
+        partial.spec.as_mut().unwrap().rules.as_mut().unwrap()[0]
+            .http
+            .as_mut()
+            .unwrap()
+            .paths[0]
+            .path = Some("/app".into());
+        sites.push(partial);
+        let candidate = render(&sites, &IngressAccess::default(), None, "127.0.0.1").unwrap();
+        let config = candidate.config
+            // Loopback-only test network. Model a public peer for 127.0.0.2,
+            // keeping actual IPv4 and IPv6 peer addresses for all other requests.
+            .replace("geo $remote_addr ", "geo $test_peer ")
+            .replace("listen 80;", "listen 80; listen [::1]:80;")
+            .replace("listen 443 ssl;", "listen 443 ssl; listen [::1]:443 ssl;")
+            .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080")
+            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }\n server { listen 127.0.0.1:18080; access_log /tmp/backend.log; return 204; }");
+        for (name, data) in [
+            ("nginx.next", config.as_str()),
+            ("domains.next", &candidate.domains),
+            ("activate.sh", ACTIVATE),
+            (
+                "test.sh",
+                include_str!("../../images/nginx-ingress/test/access.sh"),
+            ),
+        ] {
+            script.push_str(&format!("cat > {name} <<'SKATE_EOF'\n{data}\nSKATE_EOF\n"));
+        }
+        script.push_str("bash test.sh \"$1\"\n");
+        crate::exec::RealExec {}
+            .exec(
+                "docker",
+                &[
+                    "run",
+                    "--rm",
+                    "-i",
+                    "--network",
+                    "none",
+                    "--entrypoint",
+                    "bash",
+                    "ghcr.io/skateco/nginx-ingress:1.0.6",
+                    "-s",
+                    "--",
+                    &candidate.generation,
+                ],
+                Some(script),
+            )
+            .unwrap();
     }
 }

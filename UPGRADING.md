@@ -1,5 +1,47 @@
 # Upgrading
 
+## Breaking change — private ingress by default
+
+Upgrading a node changes access to **existing** Ingresses immediately. Skatelet
+rebuilds HTTP and HTTPS routes from stored manifests and verifies the running
+OpenResty configuration. Reapplying every Ingress is unnecessary.
+
+1. Review the hosts and any existing `nginx.ingress.kubernetes.io/whitelist-source-range`
+   annotations. Previously ignored overrides now take effect. Correct invalid CIDRs
+   before upgrading. An empty list or annotation is an error.
+2. To keep individual sites public, apply the annotation in the
+   [ingress guide](README.md#ingress-source-ranges) before upgrading. To keep the
+   whole cluster public, set the following under its entry in `~/.skate/config.yaml`.
+   Per-Ingress overrides still take precedence.
+
+   ```yaml
+   ingress:
+     defaultAllowSourceRanges: ["0.0.0.0/0", "::/0"]
+   ```
+
+3. Keep unupgraded nodes out of public traffic. Install the matching CLI and run
+   `skate upgrade node <name>` on each node. Finish all nodes before other
+   configuration changes. Old skatelets may reject the new node spec. New
+   skatelets reject setup requests from older CLIs that omit the ingress policy.
+   The cluster configuration can still omit it to use the private defaults.
+   Setup prints the source ranges for each host and identifies annotation overrides.
+4. Verify allowed and denied clients on both ports before restoring traffic.
+   Check the source address seen by the node if a proxy or source NAT is involved.
+   A failed upgrade or rollback can leave earlier public routes active. Keep the
+   node isolated, correct the reported error and retry the upgrade.
+
+### Pending ingress changes
+
+If the ingress container is stopped or being replaced, deletion removes the route
+from Skate's database and reports pending activation. Reconfiguring peers on an
+existing node can also finish with a warning. A node upgrade still fails until
+Skate verifies the running configuration.
+
+The previous routes may remain reachable until activation succeeds. Keep the node
+out of public traffic, restore the ingress container or correct the invalid manifest,
+and verify access before restoring traffic. The routes timer retries pending changes
+each minute. An upgrade that reported failure must still be rerun.
+
 ## StatefulSets
 
 Skate now runs StatefulSets. See "StatefulSets" in the README.

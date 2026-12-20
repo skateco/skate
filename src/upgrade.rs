@@ -98,6 +98,10 @@ impl<D: UpgradeDeps> Upgrade<D> {
         // The same elevation as provisioning: the staged binary is verified against its
         // checksum before it is installed, then setup converges the node to its
         // regenerated spec, which is a no-op if nothing else changed.
+        eprintln!(
+            "Warning: upgrading {} applies private ingress defaults to existing routes unless overridden. Check ingress.defaultAllowSourceRanges and Ingress annotations before routing public traffic.",
+            node.name
+        );
         let session = AdminSession::for_cli();
         converge_node(
             conn.as_ref(),
@@ -276,6 +280,7 @@ mod tests {
     fn cluster() -> Cluster {
         Cluster {
             name: "c".into(),
+            ingress: Default::default(),
             policy: None,
             pinned_id_region: None,
             nodes: vec![
