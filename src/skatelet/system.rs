@@ -310,7 +310,10 @@ pub(crate) async fn info_json(
                 .join(crate::skatelet::routes::ROUTES_STATUS_FILE),
             chrono::Utc::now(),
         )),
-        features: vec![crate::scheduler::NODE_PORTS_FEATURE.to_string()],
+        features: vec![
+            crate::scheduler::NODE_PORTS_FEATURE.to_string(),
+            crate::scheduler::INGRESS_TRANSPORT_FEATURE.to_string(),
+        ],
     };
     Ok(serde_json::to_string(&info)?)
 }

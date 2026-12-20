@@ -203,6 +203,13 @@ jobs:
           sudo modprobe ip_tables
           sudo modprobe iptable_nat
           sudo modprobe nf_nat
+      # Sind nodes share the runner kernel. Load IPVS before Skate configures
+      # connection tracking in each node's network namespace.
+      - name: Load IPVS modules
+        run: |
+          sudo modprobe ip_vs
+          sudo modprobe ip_vs_wrr
+          test -e /proc/sys/net/ipv4/vs/conntrack
       - name: E2E Tests in Sind
         run: make run-e2e-tests-docker
         env:
@@ -246,6 +253,13 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-test-
       - name: Build binaries
         run: cargo build --locked --release
+      # Sind nodes share the runner kernel. Load IPVS before Skate configures
+      # connection tracking in each node's network namespace.
+      - name: Load IPVS modules
+        run: |
+          sudo modprobe ip_vs
+          sudo modprobe ip_vs_wrr
+          test -e /proc/sys/net/ipv4/vs/conntrack
       - name: E2E Tests in Sind (Fedora)
         run: make run-e2e-tests-docker-fedora
         env:
@@ -320,6 +334,12 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run lint
+      - name: Build the ingress image for the OpenResty tests
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          docker build -t skate-ingress:ci images/nginx-ingress
+          echo "SKATE_TEST_INGRESS_IMAGE=skate-ingress:ci" >> "$GITHUB_ENV"
+          echo "SKATE_TEST_OPENRESTY=1" >> "$GITHUB_ENV"
       - name: Normal Tests
         run:
           cargo test

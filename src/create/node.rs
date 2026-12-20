@@ -99,6 +99,45 @@ fn node_from_args(args: &CreateNodeArgs) -> Node {
     }
 }
 
+async fn connect_ingress_nodes<D: CreateDeps>(
+    deps: &D,
+    cluster: &Cluster,
+) -> Result<NodeClients, SkateError> {
+    let (conns, errors) = deps.get().cluster_connect(cluster).await;
+    if let Some(errors) = errors {
+        return Err(anyhow!(
+            "Cannot check ingress support. Reconnect these nodes and retry:\n{errors}"
+        )
+        .into());
+    }
+    conns.ok_or_else(|| anyhow!("Cannot check ingress support. No nodes connected.").into())
+}
+
+async fn check_ingress_peers<D: CreateDeps>(
+    deps: &D,
+    config: &Config,
+    cluster: &Cluster,
+    new_node: &str,
+) -> Result<(), SkateError> {
+    let mut peers = cluster.clone();
+    peers.nodes.retain(|n| n.name != new_node);
+    if peers.nodes.is_empty() {
+        return Ok(());
+    }
+    let conns = connect_ingress_nodes(deps, &peers).await?;
+    let scope = InfoScope {
+        kinds: Some(vec![]),
+        pods: false,
+        host: false,
+        pod_names: None,
+    };
+    let mut state = Refresh::<D>::refreshed_state(&cluster.name, &conns, config, &scope).await?;
+    // Refresh also includes configured nodes that have no connection.
+    state.nodes.retain(|n| n.node_name != new_node);
+    crate::scheduler::check_ingress_compatibility(&state)?;
+    Ok(())
+}
+
 /// Provisions a node: checks it, then stages the skatelet binary and a node spec and
 /// runs `skatelet admin setup` in one password-authenticated sudo elevation (design.md
 /// D5). Then it re-runs setup on the existing nodes so they learn the new peer, and
@@ -206,6 +245,10 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     }
     let spec_json = serde_json::to_vec_pretty(&spec)?;
 
+    // Adding a node reapplies the ingress DaemonSet. Check existing peers
+    // before persisting the new node or provisioning it, then recheck under
+    // the write lease before applying any cluster resources.
+    check_ingress_peers(deps, &config, &cluster, &node.name).await?;
     config.persist(Some(args.config.skateconfig.clone()))?;
 
     let binary = skatelet_binary(&info.platform, args.skatelet_binary.as_deref()).await?;
@@ -525,24 +568,92 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
     let config = Config::load(Some(args.skateconfig.clone()))?;
     let resources = cluster_manifests(cluster)?;
 
-    let (conns, errors) = deps.get().cluster_connect(cluster).await;
-    if let Some(errors) = errors {
-        for e in errors.errors {
-            eprintln!("{} - {}", e.node_name, e.error)
-        }
-    }
-    let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
-
+    let conns = connect_ingress_nodes(deps, cluster).await?;
     let lease = crate::write_lease::WriteLease::acquire(&conns, "skate create").await?;
     let mut state =
         Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
             .await?;
+    if let Err(e) = crate::scheduler::check_ingress_compatibility(&state) {
+        lease.release().await;
+        return Err(e.into());
+    }
     scheduler
         .schedule(&conns, &mut state, resources, false)
         .await?
         .check()?;
     lease.release().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+    use crate::test_helpers::{
+        cli_cluster::{Nodes, config_args},
+        objects::node_state,
+        ssh_mocks::MockNodeClient,
+        tempdir::TempDir,
+    };
+
+    fn peer(current: bool) -> MockNodeClient {
+        let mut host = node_state("n1").host_info.unwrap();
+        if !current {
+            host.system_info.as_mut().unwrap().features.clear();
+        }
+        MockNodeClient::new("n1").with_host_info(host)
+    }
+
+    #[tokio::test]
+    async fn ingress_precheck_excludes_the_node_being_added() {
+        let dir = TempDir::new();
+        let args = config_args(&dir, None);
+        let config = Config::load(Some(args.skateconfig)).unwrap();
+        let cluster = config.active_cluster(None).unwrap();
+        let deps = Nodes::new(vec![peer(true)]);
+        check_ingress_peers(&deps, &config, cluster, "n2")
+            .await
+            .unwrap();
+        assert_eq!(deps.connected().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ingress_blocks_node_creation_and_cluster_resources_for_old_or_offline_peers() {
+        let dir = TempDir::new();
+        let args = config_args(&dir, None);
+        let config = Config::load(Some(args.skateconfig.clone())).unwrap();
+        let cluster = config.active_cluster(None).unwrap();
+        for offline in [false, true] {
+            let client = peer(false);
+            let second =
+                MockNodeClient::new("n2").with_host_info(node_state("n2").host_info.unwrap());
+            let mut deps = Nodes::new(vec![]);
+            let expected = if offline {
+                deps.unreachable.push("n1".into());
+                "Reconnect"
+            } else {
+                deps.current.push(client.clone());
+                "skate upgrade node n1"
+            };
+            let err = check_ingress_peers(&deps, &config, cluster, "n2")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected) && err.contains("n1"), "{err}");
+            deps.current.push(second.clone());
+            let err = install_cluster_manifests(&deps, &args, cluster)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected) && err.contains("n1"), "{err}");
+            for node in [&client, &second] {
+                assert!(
+                    node.calls().iter().all(|(op, _)| !op.starts_with("apply")),
+                    "{:?}",
+                    node.calls()
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

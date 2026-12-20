@@ -1,46 +1,88 @@
 # Upgrading
 
-## Breaking change — private ingress by default
+## Skate after v1.2.0-rc14 (unreleased) — breaking ingress changes
 
-Upgrading a node changes access to **existing** Ingresses immediately. Skatelet
-rebuilds HTTP and HTTPS routes from stored manifests and verifies the running
-OpenResty configuration. Reapplying every Ingress is unnecessary.
+**Upgrade every skatelet before replacing the ingress image.** Skip 1.1.0.
+Its templates can cause older skatelets to drop all routes.
 
-1. Review the hosts and any existing `nginx.ingress.kubernetes.io/whitelist-source-range`
-   annotations. Previously ignored overrides now take effect. Correct invalid CIDRs
-   before upgrading. An empty list or annotation is an error.
-2. To keep individual sites public, apply the annotation in the
-   [ingress guide](README.md#ingress-source-ranges) before upgrading. To keep the
-   whole cluster public, set the following under its entry in `~/.skate/config.yaml`.
-   Per-Ingress overrides still take precedence.
+Use the CLI and skatelet from the same build. Older skatelets can reject the
+new settings. New skatelets reject setup requests from older CLIs. Finish all
+node upgrades before you change other cluster settings or add nodes.
 
-   ```yaml
-   ingress:
-     defaultAllowSourceRanges: ["0.0.0.0/0", "::/0"]
-   ```
+### Ingress transport compatibility
 
-3. Keep unupgraded nodes out of public traffic. Install the matching CLI and run
-   `skate upgrade node <name>` on each node. Finish all nodes before other
-   configuration changes. Old skatelets may reject the new node spec. New
-   skatelets reject setup requests from older CLIs that omit the ingress policy.
-   The cluster configuration can still omit it to use the private defaults.
-   Setup prints the source ranges for each host and identifies annotation overrides.
-4. Verify allowed and denied clients on both ports before restoring traffic.
-   Check the source address seen by the node if a proxy or source NAT is involved.
-   A failed upgrade or rollback can leave earlier public routes active. Keep the
-   node isolated, correct the reported error and retry the upgrade.
+- **Clients and probes** must use TLS 1.2 or 1.3. TLS 1.2 requires ECDHE with
+  AES-GCM or ChaCha20-Poly1305. Use the configured hostname in the URL so
+  SNI matches the request host. Unknown SNI fails the handshake. A mismatched
+  host returns HTTP 421.
+- **Proxies** must preserve the source IP and pass TLS through if applications
+  need the original client IP and scheme. Skate discards incoming forwarding
+  headers. Check redirects and [timeouts](README.md#ingress-transport).
+- **Certificates** — Request a new ACME certificate on a staging node with
+  image 1.1.1. Check the issuer and hostname on the certificate it serves.
+- **Access logs** — Use `remote_addr` for the direct peer. The log no longer
+  includes the client-supplied `http_x_forwarded_for` field.
+
+### Private ingress by default
+
+**Existing routes become private on upgrade** unless explicitly allowed.
+Skatelet rebuilds routes from stored manifests. Previously ignored
+`nginx.ingress.kubernetes.io/whitelist-source-range` annotations now override
+the cluster default. Fix empty lists and invalid CIDRs before upgrading.
+
+To keep selected sites public, [annotate those Ingresses](README.md#ingress-source-ranges)
+before upgrading. For a public cluster default, update
+the cluster entry in `~/.skate/config.yaml` as shown below.
+
+```yaml
+ingress:
+  defaultAllowSourceRanges: ["0.0.0.0/0", "::/0"]
+```
+
+### Ingress image 1.0.6 to 1.1.1 — enable hybrid TLS 1.3
+
+1. Install the matching CLI. Back up Ingress manifests and each node's
+   `/var/lib/skate/ingress/`. Keep unupgraded nodes out of public traffic.
+2. Keep image 1.0.6 running. Run `skate upgrade node <name>` one node at a time.
+   Review the reported source ranges. Verify allowed and denied clients on
+   ports 80 and 443, redirects, certificates and WebSockets before restoring
+   traffic. If an upgrade fails, keep the node isolated, fix the error and retry.
+3. After you upgrade all nodes, including cordoned nodes, run
+   `skate create cluster-resources`. The CLI lists any nodes that block the
+   upgrade. This command installs ingress 1.1.1 and reapplies CoreDNS on all
+   nodes. Connections may drop. `skate create node` also applies these resources.
+4. Verify each node with OpenSSL 3.5 or newer. Replace the IP and hostname below.
+
+```sh
+openssl s_client -connect 192.0.2.1:443 -servername site.example.org \
+  -verify_hostname site.example.org -verify_return_error -tls1_3 \
+  -groups X25519MLKEM768 -brief </dev/null
+```
+
+Look for `Negotiated TLS1.3 group: X25519MLKEM768`. Repeat with `-groups X25519`
+and look for `Peer Temp Key: X25519` to confirm conventional fallback.
+
+### Recovery and rollback
+
+- **Unreachable node** — Reconnect the node and retry. If the node is
+  permanently lost, isolate it and run `skate delete node <name>` before
+  adding a replacement. This removes the node from your local configuration.
+  It does not stop workloads on the old machine.
+- **Missing routes after 1.1.0** — Image 1.1.1 repairs stock legacy templates
+  and preserves local edits. Run `skate upgrade node <name>` to rebuild routes
+  from stored manifests. Verify every host before restoring traffic.
+- **Image rollback** — Reapply the ingress DaemonSet with 1.0.6. Keep the
+  current skatelet to retain access controls with conventional TLS.
+- **Older skatelet rollback** — Versions predating private ingress can expose
+  routes publicly. Isolate the node first, restore image 1.0.6 and recover
+  the removed per-site files from backup. Verify access before restoring traffic.
 
 ### Pending ingress changes
 
-If the ingress container is stopped or being replaced, deletion removes the route
-from Skate's database and reports pending activation. Reconfiguring peers on an
-existing node can also finish with a warning. A node upgrade still fails until
-Skate verifies the running configuration.
-
-The previous routes may remain reachable until activation succeeds. Keep the node
-out of public traffic, restore the ingress container or correct the invalid manifest,
-and verify access before restoring traffic. The routes timer retries pending changes
-each minute. An upgrade that reported failure must still be rerun.
+If ingress is unavailable, deletion updates the database but old routes may
+remain live. Peer reconfiguration can also report pending activation. Isolate
+the node, restore the container or fix the manifest, then verify access.
+The routes timer retries every minute. Rerun any failed node upgrade.
 
 ## StatefulSets
 

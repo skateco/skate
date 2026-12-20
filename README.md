@@ -90,6 +90,35 @@ its clients appear private. Preserve source addresses or enforce restrictions at
 that upstream boundary. Direct connections to NodePorts or host ports are outside
 this policy.
 
+### Ingress transport
+
+HTTPS requires TLS 1.2 or 1.3 and a configured DNS name sent using Server Name
+Indication (SNI). OpenResty rejects missing or unknown names during the handshake.
+TLS 1.2 requires ECDHE with AES-GCM or ChaCha20-Poly1305.
+A request for a different host on that connection receives HTTP 421. Clients
+connecting to a specific node should still use the site's DNS name in the URL.
+
+Follow the [upgrade order](UPGRADING.md#ingress-image-106-to-111--enable-hybrid-tls-13) before replacing the ingress image. Upgrade every skatelet first.
+
+With the 1.1.1 ingress image, TLS 1.3 prefers `X25519MLKEM768`. It combines
+X25519 and ML-KEM-768 for key exchange when the client supports both. Clients
+without hybrid support can still negotiate conventional ECDHE. TLS 1.2 and
+conventional TLS 1.3 sessions do not gain post-quantum protection. Certificate
+signatures and the backend connection are unchanged. Where a load balancer
+terminates TLS, its configuration determines the public connection's protection.
+
+Skate treats ingress as the public edge. It discards incoming `Forwarded`,
+`X-Forwarded-*` and `X-Real-IP` headers before proxying. It sets `X-Real-IP` and
+`X-Forwarded-For` to the immediate peer and supplies `X-Forwarded-Proto`,
+`X-Forwarded-Host` and `X-Forwarded-Port` from the connection scheme, normalized
+host and listener port. A proxy in front of Skate becomes the visible client.
+
+Clients have 10 seconds to send request headers. Body reads, client writes,
+idle keepalive and writes to the backend have 30-second timeouts. Upstream
+connections have 5 seconds to connect and 120 seconds between reads, including
+WebSocket traffic. The read and write limits apply between operations, so an
+active transfer can run longer. OpenResty omits its version from responses.
+
 ## Getting Started
 
 See the [quickstart](https://skateco.github.io/docs/getting-started/) for a guide on how to get started.
