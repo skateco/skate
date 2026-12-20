@@ -4,8 +4,7 @@ use crate::storage::PinnedRegion;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
-use std::fs::{File, create_dir};
+use std::fs::{self, File};
 use std::hash::Hash;
 use std::path::Path;
 
@@ -148,41 +147,65 @@ pub fn cache_dir() -> String {
 }
 
 pub fn ensure_config() -> Result<(), SkateError> {
-    let dir = config_dir();
-    let path = Path::new(&dir);
-    if !path.exists() {
-        create_dir(path).expect("couldn't create skate config path")
+    ensure_config_in(Path::new(&config_dir()))
+}
+
+fn ensure_config_in(dir: &Path) -> Result<(), SkateError> {
+    fs::create_dir_all(dir.join("cache"))?;
+    let path = dir.join("config.yaml");
+    if path.try_exists()? {
+        return Ok(());
     }
 
-    let dir = cache_dir();
-    let cache_path = Path::new(&dir);
-    if !cache_path.exists() {
-        create_dir(cache_path).expect("couldn't create skate cache path")
-    }
-
-    let path = path.join("config.yaml");
-
-    let default_config = Config {
+    // Publish a complete file in one step. A concurrent first run must never
+    // read a partial config or overwrite one that another process created.
+    let config = Config {
         current_context: None,
         clusters: vec![],
     };
-
-    if !path.exists() {
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|e| anyhow!(e).context("couldn't open config file"))?;
-        serde_yaml::to_writer(f, &default_config)?;
+    let yaml = serde_yaml::to_string(&config)?;
+    let tmp = dir.join(format!(".config-{}", uuid::Uuid::new_v4()));
+    let mut file = File::create_new(&tmp)?;
+    let result = std::io::Write::write_all(&mut file, yaml.as_bytes())
+        .and_then(|_| fs::hard_link(&tmp, &path));
+    fs::remove_file(tmp)?;
+    if let Err(err) = result
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
     }
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_runs_share_a_complete_config() {
+        let home = crate::test_helpers::tempdir::TempDir::new();
+        let dir = home.path().join(".skate");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure_config_in(&dir).unwrap();
+                    let file = File::open(dir.join("config.yaml")).unwrap();
+                    let config: Config = serde_yaml::from_reader(file).unwrap();
+                    assert!(config.clusters.is_empty());
+                });
+            }
+        });
+        assert!(dir.join("cache").is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let existing = "current-context: home\nclusters: []\n";
+        let path = dir.join("config.yaml");
+        fs::write(&path, existing).unwrap();
+        ensure_config_in(&dir).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), existing);
+    }
 
     #[test]
     fn an_explicit_context_wins_over_the_current_one() {

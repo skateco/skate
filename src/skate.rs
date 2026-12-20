@@ -158,7 +158,7 @@ pub trait AllDeps:
 impl AllDeps for SkateDeps {}
 
 async fn skate_with_args<D: AllDeps>(deps: D, args: Cli) -> Result<(), SkateError> {
-    config::ensure_config();
+    config::ensure_config()?;
 
     if args.sudo_password_stdin {
         crate::admin_session::read_stdin_password()?;
