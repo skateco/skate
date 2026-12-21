@@ -19,7 +19,7 @@ node upgrades before you change other cluster settings or add nodes.
   need the original client IP and scheme. Skate discards incoming forwarding
   headers. Check redirects and [timeouts](README.md#ingress-transport).
 - **Certificates** — Request a new ACME certificate on a staging node with
-  image 1.1.1. Check the issuer and hostname on the certificate it serves.
+  image 1.2.0. Check the issuer and hostname on the certificate it serves.
 - **Access logs** — Use `remote_addr` for the direct peer. The log no longer
   includes the client-supplied `http_x_forwarded_for` field.
 
@@ -39,17 +39,25 @@ ingress:
   defaultAllowSourceRanges: ["0.0.0.0/0", "::/0"]
 ```
 
-### Ingress image 1.0.6 to 1.1.1 — enable hybrid TLS 1.3
+### Ingress image 1.2.0 and optional Prometheus metrics
+
+Leave metrics disabled while upgrading from 1.0.6 or 1.1.1. Follow the
+steps below with your current image running. Once all nodes run 1.2.0,
+follow the [metrics setup](README.md#ingress-metrics) to enable scraping.
+Before any image or skatelet rollback, disable metrics on every node and
+verify the listener is closed. Earlier images lack the required Lua modules.
+
+### Upgrade ingress and verify hybrid TLS 1.3
 
 1. Install the matching CLI. Back up Ingress manifests and each node's
    `/var/lib/skate/ingress/`. Keep unupgraded nodes out of public traffic.
-2. Keep image 1.0.6 running. Run `skate upgrade node <name>` one node at a time.
+2. Keep the current image running. Run `skate upgrade node <name>` one node at a time.
    Review the reported source ranges. Verify allowed and denied clients on
    ports 80 and 443, redirects, certificates and WebSockets before restoring
    traffic. If an upgrade fails, keep the node isolated, fix the error and retry.
 3. After you upgrade all nodes, including cordoned nodes, run
    `skate create cluster-resources`. The CLI lists any nodes that block the
-   upgrade. This command installs ingress 1.1.1 and reapplies CoreDNS on all
+   upgrade. This command installs ingress 1.2.0 and reapplies CoreDNS on all
    nodes. Connections may drop. `skate create node` also applies these resources.
 4. Verify each node with OpenSSL 3.5 or newer. Replace the IP and hostname below.
 

@@ -25,8 +25,8 @@ spec:
           path: /var/lib/skate/ingress/letsencrypt_storage
       containers:
       - name: nginx
-        # nginx-ingress 1.1.1 (linux/amd64 and linux/arm64)
-        image: ghcr.io/skateco/nginx-ingress@sha256:babf339f90f1ed390b020c7db4fd09f05cbcd150d5d32d25cf702e82337d3974
+        # nginx-ingress 1.2.0 (linux/amd64 and linux/arm64)
+        image: ghcr.io/skateco/nginx-ingress@sha256:bb2205936696bb9d933bb0939b1a62db1484be5d387af1669785ab824b02362c
         volumeMounts:
         - mountPath: /var/lib/skate/ingress
           name: ingress

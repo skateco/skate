@@ -15,6 +15,46 @@ pub struct IngressAccess {
         deserialize_with = "deserialize_ranges"
     )]
     pub ranges: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "metrics",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metrics: Option<IngressMetrics>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressMetrics {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "metrics_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub allow_source_ranges: Vec<String>,
+}
+
+fn metrics_port() -> u16 {
+    9145
+}
+
+fn metrics<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<IngressMetrics>, D::Error> {
+    use serde::de::Error;
+    let mut value = IngressMetrics::deserialize(d)?;
+    if !value.enabled {
+        return Ok(Some(value));
+    }
+    if matches!(value.port, 0 | 80 | 443 | 8999) {
+        return Err(D::Error::custom(
+            "ingress.metrics.port must be nonzero and distinct from 80, 443 and 8999",
+        ));
+    }
+    value.allow_source_ranges = parse(
+        value.allow_source_ranges.iter().map(String::as_str),
+        "ingress.metrics.allowSourceRanges",
+    )
+    .map_err(D::Error::custom)?;
+    Ok(Some(value))
 }
 
 fn private_ranges() -> Vec<String> {
@@ -34,6 +74,7 @@ impl Default for IngressAccess {
     fn default() -> Self {
         Self {
             ranges: private_ranges(),
+            metrics: None,
         }
     }
 }
@@ -92,6 +133,53 @@ impl IngressAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metrics_example_and_node_settings() {
+        let config = crate::config::Config::load(Some(format!(
+            "{}/examples/prometheus/ingress-metrics.yaml",
+            env!("CARGO_MANIFEST_DIR")
+        )))
+        .unwrap();
+        let access = &config.clusters[0].ingress;
+        assert_eq!(
+            access.metrics.as_ref().unwrap().allow_source_ranges,
+            ["192.168.1.42/32"]
+        );
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let path = dir.path().join("ingress.json");
+        std::fs::write(&path, serde_json::to_vec(access).unwrap()).unwrap();
+        assert_eq!(&IngressAccess::load(&path).unwrap(), access);
+        assert_eq!(
+            serde_json::to_value(IngressAccess::default()).unwrap(),
+            serde_json::json!({"defaultAllowSourceRanges": private_ranges()})
+        );
+    }
+
+    #[test]
+    fn metrics_require_explicit_access() {
+        let read = |s: &str| serde_yaml::from_str::<IngressAccess>(&format!("metrics: {{ {s} }}"));
+        let disabled = read("enabled: false, port: 9146").unwrap();
+        assert_eq!(disabled.metrics.unwrap().port, 9146);
+        let ranges = "allowSourceRanges: ['10.0.0.5/24', '10.0.0.0/24', '::1/128']";
+        let m = read(&format!("enabled: true, {ranges}"))
+            .unwrap()
+            .metrics
+            .unwrap();
+        assert_eq!(m.port, 9145);
+        assert_eq!(m.allow_source_ranges, ["10.0.0.0/24", "::1/128"]);
+        for suffix in ["", ", allowSourceRanges: []", ", allowSourceRanges: [bad]"] {
+            assert!(
+                read(&format!("enabled: true{suffix}"))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ingress.metrics.allowSourceRanges")
+            );
+        }
+        for port in [0, 80, 443, 8999, 65536] {
+            assert!(read(&format!("enabled: true, port: {port}, {ranges}")).is_err());
+        }
+    }
+
     #[test]
     fn ingress_defaults_and_overrides() {
         let mut route = Ingress::default();

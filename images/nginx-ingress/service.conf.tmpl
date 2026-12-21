@@ -67,6 +67,9 @@ server {
 
     # create the server based on the service
     server_name {{this.host}};
+    {{#if ../site}}
+    log_by_lua_block { require("skate_metrics").record("{{{../site}}}", "{{this.host}}") }
+    {{/if}}
     listen {{../port}}{{#if (eq ../port 443)}} ssl{{/if}};
     access_log "/usr/local/openresty/nginx/logs/access.log" vhost;
 
@@ -75,6 +78,9 @@ server {
     {{else}}
     location /.well-known/acme-challenge/ {
         content_by_lua_block {
+            {{#if ../site}}
+            ngx.ctx.skate_challenge = true
+            {{/if}}
             auto_ssl:challenge_server()
         }
     }

@@ -243,6 +243,7 @@ fn render(
     let mut templates = crate::template::new();
     templates.register_template_string("main", MAIN)?;
     templates.register_template_string("service", SERVICE)?;
+    let metrics = access.metrics.as_ref().filter(|m| m.enabled);
     let mut routes = String::new();
     let mut policies: Vec<Vec<String>> = Vec::new();
     let mut domains = Vec::new();
@@ -292,6 +293,18 @@ fn render(
                 rule["needsFallback"] = json!(!root);
             }
         }
+        if metrics.is_some() {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let labels = &ingress.metadata.labels;
+            let name = get_skate_label_value(labels, &SkateLabels::Name)
+                .or_else(|| ingress.metadata.name.clone())
+                .unwrap_or_default();
+            let namespace = get_skate_label_value(labels, &SkateLabels::Namespace)
+                .or_else(|| ingress.metadata.namespace.clone())
+                .unwrap_or_else(|| "default".into());
+            // Only a constant encoded identifier enters the Lua block.
+            data["site"] = json!(STANDARD.encode(serde_json::to_vec(&[namespace, name])?));
+        }
         data["policy"] = json!(policy);
         for port in [80, 443] {
             data["port"] = json!(port);
@@ -313,7 +326,7 @@ fn render(
         endpoint
     };
     let mut main = json!({
-        "resolver":resolver, "policies":policies, "routes":routes,
+        "metrics": metrics, "resolver":resolver, "policies":policies, "routes":routes,
         "letsEncrypt": {"endpoint":endpoint, "email":email, "allowDomains":le_allow_domains},
     });
     let generation = format!("{:x}", Sha256::digest(templates.render("main", &main)?));
@@ -398,6 +411,28 @@ mod tests {
     }
 
     #[test]
+    fn metrics_change_generation() {
+        let candidate = |port: u16, cidr: &str| {
+            let access = serde_json::from_value(
+                json!({"metrics":{"enabled":true,"port":port,"allowSourceRanges":[cidr]}}),
+            )
+            .unwrap();
+            render(&routes(), &access, None, "127.0.0.1").unwrap()
+        };
+        let off = render(&routes(), &IngressAccess::default(), None, "127.0.0.1").unwrap();
+        assert!(!off.config.contains("skate_metrics"));
+        let enabled = candidate(9145, "127.0.0.1/32");
+        assert!(enabled.config.contains("listen 9145;"));
+        assert!(enabled.config.contains("allow 127.0.0.1/32;"));
+        assert_ne!(enabled.generation, off.generation);
+        assert_ne!(
+            enabled.generation,
+            candidate(9146, "127.0.0.1/32").generation
+        );
+        assert_ne!(enabled.generation, candidate(9145, "::1/128").generation);
+    }
+
+    #[test]
     fn ingress_rebuilds_every_route_with_effective_policy() {
         let render_with = |access| render(&routes(), &access, None, "127.0.0.1").unwrap();
         let private = render_with(IngressAccess::default());
@@ -412,6 +447,7 @@ mod tests {
             render_with(IngressAccess::default()).generation
         );
         let public = render_with(IngressAccess {
+            metrics: None,
             ranges: vec!["0.0.0.0/0".into(), "::/0".into()],
         });
         assert_ne!(private.generation, public.generation);
@@ -686,6 +722,117 @@ mod tests {
                 Some(script),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn ingress_metrics_openresty() {
+        let local = std::env::var("SKATE_TEST_INGRESS_IMAGE").ok();
+        if local.is_none()
+            && std::env::var_os("SKATE_TEST_OPENRESTY").is_none()
+            && !(std::env::var_os("GITHUB_ACTIONS").is_some()
+                && std::env::var("TARGET").as_deref() == Ok("x86_64-unknown-linux-gnu"))
+        {
+            return;
+        }
+        let manifest: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../manifests/ingress.yaml")).unwrap();
+        let image = local.as_deref().unwrap_or(
+            manifest["spec"]["template"]["spec"]["containers"][0]["image"]
+                .as_str()
+                .unwrap(),
+        );
+        let mut sites = routes();
+        let mut partial = route("partial.test", None, false);
+        partial.spec.as_mut().unwrap().rules.as_mut().unwrap()[0]
+            .http
+            .as_mut()
+            .unwrap()
+            .paths[0]
+            .path = Some("/app".into());
+        sites.push(partial);
+        let access = serde_json::from_value(
+            json!({"metrics":{"enabled":true,"allowSourceRanges":["127.0.0.1/32"]}}),
+        )
+        .unwrap();
+        let enabled = render(&sites, &access, None, "127.0.0.1").unwrap();
+        let disabled = render(&sites, &IngressAccess::default(), None, "127.0.0.1").unwrap();
+        let mut script =
+            String::from("set -eu\nmkdir -p /var/lib/skate/ingress\ncd /var/lib/skate/ingress\n");
+        for (file, data) in [
+            ("enabled", enabled.config.as_str()),
+            ("disabled", disabled.config.as_str()),
+            ("anchors", &enabled.domains),
+            ("activate.sh", ACTIVATE),
+            (
+                "backend.conf",
+                include_str!("../../images/nginx-ingress/test/backend.conf"),
+            ),
+            (
+                "metrics.sh",
+                include_str!("../../images/nginx-ingress/test/metrics.sh"),
+            ),
+        ] {
+            let data = data
+                .replace("return allowed[domain]", "return false")
+                .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080")
+                .replace("http {", "http {\n include backend.conf;");
+            script.push_str(&format!("cat > {file} <<'SKATE_EOF'\n{data}\nSKATE_EOF\n"));
+        }
+        script.push_str("bash metrics.sh \"$@\"\n");
+        let docker = crate::exec::RealExec {};
+        for (tag, mode) in [
+            (image, "metrics"),
+            (crate::scheduler::LEGACY_INGRESS_IMAGE, "legacy"),
+        ] {
+            let output = docker
+                .exec(
+                    "docker",
+                    &[
+                        "run",
+                        "--rm",
+                        "-i",
+                        "--network",
+                        "none",
+                        "--entrypoint",
+                        "bash",
+                        tag,
+                        "-s",
+                        "--",
+                        &enabled.generation,
+                        &disabled.generation,
+                        mode,
+                    ],
+                    Some(script.clone()),
+                )
+                .unwrap_or_else(|e| panic!("{tag}: {e}"));
+            if mode == "metrics" {
+                let scrape = output
+                    .lines()
+                    .filter(|l| {
+                        l.starts_with('#')
+                            || l.starts_with("skate_ingress_")
+                            || l.starts_with("nginx_metric_errors_total")
+                    })
+                    .join("\n");
+                assert!(scrape.contains("skate_ingress_requests_total"));
+                docker
+                    .exec(
+                        "docker",
+                        &[
+                            "run",
+                            "--rm",
+                            "-i",
+                            "--entrypoint",
+                            "/bin/promtool",
+                            "quay.io/prometheus/prometheus:v3.17.0",
+                            "check",
+                            "metrics",
+                        ],
+                        Some(format!("{scrape}\n")),
+                    )
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

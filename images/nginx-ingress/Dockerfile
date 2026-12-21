@@ -22,6 +22,14 @@ RUN "$RESTY_ROOT/openssl3/bin/openssl" list -tls-groups | grep -qw X25519MLKEM76
     mkdir -p /etc/dehydrated && \
     echo "OCSP_MUST_STAPLE=\"no\"" > /etc/dehydrated/config
 
+# nginx-lua-prometheus 0.20260912
+RUN curl -fsSL https://codeload.github.com/knyar/nginx-lua-prometheus/tar.gz/8e21d52772c1363716f9c417fd14290d1c274f04 -o /tmp/prometheus.tgz && \
+    echo "cf29aeda9422f4cbddfb7e87d67dbcda608961f6cbd35bf2e473aa46851516ea  /tmp/prometheus.tgz" | sha256sum -c - && \
+    tar -xzf /tmp/prometheus.tgz --strip-components=1 -C "$RESTY_ROOT/lualib" \
+        --wildcards '*/prometheus.lua' '*/prometheus_keys.lua' '*/prometheus_resty_counter.lua' && \
+    rm /tmp/prometheus.tgz && \
+    "$RESTY_ROOT/bin/resty" -e 'assert(require("prometheus").init)'
+
 COPY docker_entrypoint.sh /docker_entrypoint.sh
 
 COPY error.html tls-groups.conf /etc/nginx-ingress/

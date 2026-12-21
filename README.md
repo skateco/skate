@@ -90,6 +90,58 @@ its clients appear private. Preserve source addresses or enforce restrictions at
 that upstream boundary. Direct connections to NodePorts or host ports are outside
 this policy.
 
+### Ingress metrics
+
+Metrics are off by default. [Upgrade every skatelet](UPGRADING.md#ingress-image-120-and-optional-prometheus-metrics)
+with metrics disabled. Then run `skate create cluster-resources` to install
+ingress image 1.2.0. Copy only the `ingress.metrics` block from the
+[cluster example](examples/prometheus/ingress-metrics.yaml) into your existing
+cluster configuration. Run `skate upgrade node <name>` again for each node
+to install the settings.
+
+Allow only trusted Prometheus source CIDRs in `allowSourceRanges`. Verify the
+direct peer seen on the node first. NAT may make many clients share a gateway
+address. Restrict access upstream in that case. Forwarded headers and application
+allowlists do not grant access. The endpoint is plaintext HTTP on each node at
+`/metrics` on port 9145 by default. Choose a free port other than 80, 443 or 8999.
+
+After rollout, check `curl -fsS http://NODE:9145/metrics` from the monitoring
+network and confirm a disallowed peer gets HTTP 403. Uncomment the
+`skate-ingress` job in the [Prometheus example](examples/prometheus/prometheus.yaml),
+replace the addresses and node labels, and reload Prometheus. Scrape every node
+directly so that each target has its own counters. Check that
+`up{job="skate-ingress"}` is 1 for every node.
+
+In Grafana, import [the dashboard](examples/prometheus/ingress-dashboard.json)
+under Dashboards → New → Import and select the Prometheus data source. Set its
+scrape interval to match Prometheus (30s in the example). Use the node, namespace,
+ingress and host filters to narrow traffic. Scrape health follows only the node
+filter. The dashboard aggregates rates before calculating latency percentiles.
+
+| Metric | Measurement |
+| --- | --- |
+| `skate_ingress_requests_total` | Completed main requests by final HTTP `status`, including redirects and denials |
+| `skate_ingress_request_bytes_total` | HTTP bytes received, including headers |
+| `skate_ingress_response_bytes_total` | HTTP bytes sent, including headers |
+| `skate_ingress_request_duration_seconds` | Histogram of elapsed seconds per completed request |
+| `skate_ingress_upstream_duration_seconds` | Histogram of the sum of numeric upstream attempt times per request, in seconds |
+
+All five carry `namespace`, `ingress` and configured `host`. Only the request
+counter includes `status`. Requests without an upstream time contribute no
+upstream sample. Scrapes, certificate challenges, internal probes and unmatched
+default-server traffic are excluded. Workers synchronize counters about once
+per second. Restarts reset counters. Prometheus retains the history.
+
+Each enabled node reserves a 16 MiB shared dictionary. In a local test with
+100 sites and one local response status per site, the dictionary used 336 KiB
+including overhead. Proxied traffic creates additional histogram series. Watch
+`nginx_metric_errors_total` for collection failures. Removed sites can retain
+series until restart.
+
+To roll back, remove the scrape job, disable metrics and run
+`skate upgrade node <name>` on every node. Confirm the metrics port has closed
+before reverting to older skatelets or ingress images.
+
 ### Ingress transport
 
 HTTPS requires TLS 1.2 or 1.3 and a configured DNS name sent using Server Name
@@ -98,9 +150,9 @@ TLS 1.2 requires ECDHE with AES-GCM or ChaCha20-Poly1305.
 A request for a different host on that connection receives HTTP 421. Clients
 connecting to a specific node should still use the site's DNS name in the URL.
 
-Follow the [upgrade order](UPGRADING.md#ingress-image-106-to-111--enable-hybrid-tls-13) before replacing the ingress image. Upgrade every skatelet first.
+Follow the [upgrade order](UPGRADING.md#upgrade-ingress-and-verify-hybrid-tls-13) before replacing the ingress image. Upgrade every skatelet first.
 
-With the 1.1.1 ingress image, TLS 1.3 prefers `X25519MLKEM768`. It combines
+With ingress image 1.1.1 or later, TLS 1.3 prefers `X25519MLKEM768`. It combines
 X25519 and ML-KEM-768 for key exchange when the client supports both. Clients
 without hybrid support can still negotiate conventional ECDHE. TLS 1.2 and
 conventional TLS 1.3 sessions do not gain post-quantum protection. Certificate
