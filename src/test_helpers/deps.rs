@@ -52,10 +52,15 @@ impl WithDB for TestDeps {
     }
 }
 
+#[async_trait::async_trait]
 impl WithPolicy for TestDeps {
-    fn get_policy(&self) -> Result<Policy, anyhow::Error> {
+    async fn get_policy(
+        &self,
+        _namespace: &str,
+    ) -> anyhow::Result<crate::skatelet::namespaces::PolicyLease> {
         self.policy
             .clone()
+            .map(Into::into)
             .ok_or_else(|| anyhow!("failed to load policy"))
     }
 }

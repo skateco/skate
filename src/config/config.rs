@@ -1,9 +1,7 @@
-use crate::admission::policy::Grants;
 use crate::errors::SkateError;
 use crate::storage::PinnedRegion;
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::hash::Hash;
 use std::path::Path;
@@ -34,9 +32,6 @@ pub struct Cluster {
     pub default_key: Option<String>,
     #[serde(rename = "deploy_keys", default, skip_serializing_if = "Vec::is_empty")]
     pub deploy_keys: Vec<DeployKeyConfig>,
-    /// Additional admission grants, keyed by namespace. `skate` and `defaults` are reserved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy: Option<BTreeMap<String, Grants>>,
     /// The subuid/subgid region PVC UID bases are allocated from, the same on every
     /// node. Chosen by `skate create node` or `skate upgrade node` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,7 +248,6 @@ mod tests {
         let cluster = &config.clusters[0];
         assert_eq!(cluster.admin_user, None);
         assert_eq!(cluster.admin_key, None);
-        assert_eq!(cluster.policy, None);
         assert!(cluster.deploy_keys.is_empty());
         assert_eq!(cluster.nodes[0].admin_user, None);
         assert_eq!(cluster.nodes[0].admin_key, None);
@@ -292,11 +286,27 @@ mod tests {
     }
 
     #[test]
-    fn cluster_policy_rejects_unknown_grant_fields() {
-        let err = serde_yaml::from_str::<Config>(
-            "clusters:\n- name: c\n  policy:\n    monitoring:\n      hostPath: []\n      allowEverything: true\n  nodes: []\n",
-        ).err().unwrap();
-        assert!(err.to_string().contains("allowEverything"), "{err}");
+    fn legacy_policy_requires_migration_even_on_another_context() {
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let path = dir.path().join("config.yaml");
+        for policy in ["{}", "{skate: {}}", "{defaults: {}}", "null"] {
+            fs::write(&path, format!(
+                "current-context: a\nclusters: [{{name: a, nodes: []}}, {{name: b, policy: {policy}, nodes: []}}]"
+            )).unwrap();
+            let error = Config::load(Some(path.to_string_lossy().into()))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("cluster b") && error.contains("migrate-access-policy.py"),
+                "{error}"
+            );
+            if policy.contains("skate") {
+                assert!(error.contains("reserved policy entry skate"), "{error}");
+            } else if policy.contains("defaults") {
+                assert!(error.contains("reserved policy entry defaults"), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -337,7 +347,31 @@ impl Config {
         let path = Path::new(&path);
         let f =
             fs::File::open(path).map_err(|e| anyhow!(e).context("failed to open config file"))?;
-        let mut data: Config = serde_yaml::from_reader(f).map_err(|e| {
+        let yaml: serde_yaml::Value = serde_yaml::from_reader(f)
+            .map_err(|e| anyhow!(e).context("failed to read config file"))?;
+        if let Some(clusters) = yaml
+            .get("clusters")
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for cluster in clusters {
+                if let Some(policy) = cluster.get("policy") {
+                    let name = cluster
+                        .get("name")
+                        .and_then(serde_yaml::Value::as_str)
+                        .unwrap_or("<unnamed>");
+                    let reserved = ["skate", "defaults"]
+                        .into_iter()
+                        .filter(|entry| policy.get(*entry).is_some())
+                        .map(|entry| format!(" (reserved policy entry {entry})"))
+                        .collect::<String>();
+                    return Err(anyhow!(
+                        "Legacy policy in cluster {name}{reserved}. Export proposals with hack/migrate-access-policy.py, then remove the policy key from {} and follow UPGRADING.md",
+                        path.display()
+                    ).into());
+                }
+            }
+        }
+        let mut data: Config = serde_yaml::from_value(yaml).map_err(|e| {
             if e.to_string().contains("defaultAllowSourceRanges") {
                 anyhow!(
                     "Remove ingress.defaultAllowSourceRanges from {} and use IngressClass resources",

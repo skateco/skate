@@ -1,0 +1,36 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: default
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: empty
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: implicit-only
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  annotations:
+    admission.skate.io/grants: |
+      hostPath:
+      - prefix: /proc
+        readOnly: true
+      hostPID: true
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: runtime-only
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web

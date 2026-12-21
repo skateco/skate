@@ -262,14 +262,22 @@ pub(crate) async fn info_json(
     };
 
     let resources: Vec<ObjectListItem> = list_resources(&db).await?.try_vec_into()?;
-    let resources = resources
-        .into_iter()
-        .filter(|r| r.resource_type != ResourceType::Secret && scope.includes(&r.resource_type));
+    let resources = resources.into_iter().filter(|r| {
+        !matches!(
+            r.resource_type,
+            ResourceType::Secret | ResourceType::Namespace
+        ) && scope.includes(&r.resource_type)
+    });
     let secret_info = match scope.includes(&ResourceType::Secret) {
         true => list_secrets(execer.as_ref(), include_secret_values)?,
         false => vec![],
     };
-    let resources: Vec<_> = resources.chain(secret_info).collect();
+    let namespaces = if scope.includes(&ResourceType::Namespace) {
+        crate::skatelet::namespaces::inventory(&db, false).await?
+    } else {
+        Vec::new()
+    };
+    let resources: Vec<_> = resources.chain(secret_info).chain(namespaces).collect();
     let tombstones = crate::skatelet::database::tombstone::list_tombstones(&db)
         .await?
         .into_iter()
@@ -574,5 +582,68 @@ mod tests {
         let included = redact_secret_values(secret, true);
         assert_eq!(included.data.unwrap()["binary"].0, b"secret".to_vec());
         assert_eq!(included.string_data.unwrap()["text"], "secret-value");
+    }
+
+    /// Task 2.3: the deploy `system info` report never passes a stored Namespace row
+    /// through, so its grants and other annotations cannot reach a deploy response.
+    /// Namespaces only come from the redacted inventory.
+    #[tokio::test]
+    async fn deploy_system_info_never_carries_stored_namespace_rows() {
+        use super::*;
+        use crate::skatelet::database::resource::{Resource, upsert_resource};
+        let db = crate::test_helpers::deps::test_db().await;
+        upsert_resource(
+            &db,
+            &Resource {
+                name: "monitoring".into(),
+                resource_type: ResourceType::Namespace,
+                manifest: serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": "monitoring",
+                        "annotations": {
+                            crate::namespaces::GRANTS: "hostNetwork: true",
+                            "owner": "ops-secret-team",
+                        },
+                    },
+                }),
+                hash: "h".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // a row of another kind passes, so the report does list stored rows
+        upsert_resource(
+            &db,
+            &Resource {
+                name: "api".into(),
+                namespace: "monitoring".into(),
+                resource_type: ResourceType::Deployment,
+                manifest: serde_json::json!({"kind": "Deployment", "metadata": {"name": "api-marker"}}),
+                hash: "d".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        for scope in [
+            InfoScope::of(&[ResourceType::Namespace]),
+            InfoScope::of(&[ResourceType::Namespace, ResourceType::Deployment]),
+        ] {
+            let exec = crate::test_helpers::exec::RecordingExec::default();
+            let json = info_json(db.clone(), Box::new(exec), false, &scope)
+                .await
+                .unwrap();
+            assert!(!json.contains("hostNetwork"), "{json}");
+            assert!(!json.contains(crate::namespaces::GRANTS), "{json}");
+            assert!(!json.contains("ops-secret-team"), "{json}");
+            assert_eq!(
+                json.contains("api-marker"),
+                scope.includes(&ResourceType::Deployment),
+                "{json}"
+            );
+        }
     }
 }

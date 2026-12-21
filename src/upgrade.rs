@@ -281,7 +281,6 @@ mod tests {
         Cluster {
             name: "c".into(),
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![
                 Node {

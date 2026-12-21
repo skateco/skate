@@ -1,27 +1,94 @@
 # Upgrading
 
-## Skate after v1.2.0-rc14 (unreleased) — breaking ingress changes
+## Persistent Namespace grants
 
-**Upgrade every skatelet before replacing the ingress image.** Skip 1.1.0.
-Its templates can cause older skatelets to drop all routes.
+Pause cluster writes and node joins during the upgrade. Use the same release of
+the CLI and skatelet. Back up the old config, each node's SQLite database, and
+its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
 
-Use the CLI and skatelet from the same build. Older skatelets can reject the
-new settings. New skatelets reject setup requests from older CLIs. Finish all
-node upgrades before you change other cluster settings or add nodes.
+1. With the old CLI on `PATH`, export a proposed Namespace inventory. The converter
+   requires [ruamel.yaml](https://pypi.org/project/ruamel.yaml/) in its Python environment.
+   Use `--skateconfig` for a non-default configuration file and repeat `--namespace`
+   for each empty namespace known to your team.
 
-### Ingress transport compatibility
+   ```shell
+   umask 077
+   hack/migrate-access-policy.py --context production --discover --namespace empty > namespaces.yaml
+   ```
 
-- **Clients and probes** must use TLS 1.2 or 1.3. TLS 1.2 requires ECDHE with
-  AES-GCM or ChaCha20-Poly1305. Use the configured hostname in the URL so
-  SNI matches the request host. Unknown SNI fails the handshake. A mismatched
-  host returns HTTP 421.
-- **Proxies** must preserve the source IP and pass TLS through if applications
-  need the original client IP and scheme. Skate discards incoming forwarding
-  headers. Check redirects and [timeouts](README.md#ingress-transport).
-- **Certificates** — Request a new ACME certificate on a staging node with
-  image 1.2.0. Check the issuer and hostname on the certificate it serves.
-- **Access logs** — Use `remote_addr` for the direct peer. The log no longer
-  includes the client-supplied `http_x_forwarded_for` field.
+   Review the result alongside the installed policy on **each** node. Discovery
+   reads resources, Pods and implicit PVCs. The installed files may contain grants
+   absent from the local config, and there may be different grants for the same
+   name on different nodes.
+2. Remove the legacy `policy` key from the active cluster configuration. Upgrade
+   every node with the new CLI, for example `skate upgrade --context production node node-1`.
+   The first successful setup adopts existing resource namespaces and valid local
+   custom grants. It prints the adoption, for example
+   `changed   namespaces: recorded 7 namespaces, 2 with grants, adopted from the legacy node state`.
+   Check that every node prints this line. It records the migration so later setup
+   runs preserve changes and revocations. If setup rejects an invalid or unrepresentable policy, resolve
+   the reported issue as an administrator using the backed-up originals for review,
+   then retry the upgrade. The old policy file is preserved on validation failure.
+3. Review each node's migrated inventory with the password-authenticated admin
+   connection. To inspect an individual node, log in with the admin account and run
+   `sudo skatelet admin namespace-inventory-v1`. Resolve differences by deciding which
+   grants to keep, if any, and putting that complete definition in the proposed
+   manifest. Applying a plain manifest to a protected namespace revokes its grants.
+   Add approved node-only grants to the proposed inventory before applying it.
+
+   Grants that only some nodes had stay on those nodes after the upgrade.
+   `skate get namespace` and the dry run do not show them. To find them, run
+   the full admin export:
+
+   ```shell
+   skate get all --context production -A -o yaml --show-values > /dev/null
+   ```
+
+   It stops at the first namespace that is not the same on all nodes, with
+   `Namespace NAME is present only on [NODES]` or `Namespace NAME differs on [NODES] and NODE`.
+   Put one complete Namespace for that name in `namespaces.yaml`. Include the
+   grants to keep them on all nodes. Omit the annotation to revoke them. The dry
+   run then shows `Would update` or `Would repair` for that Namespace. A repair
+   also shows the state on each node. Apply, then run the export again until it succeeds.
+
+   ```shell
+   skate apply --context production --dry-run -f namespaces.yaml
+   skate apply --context production -f namespaces.yaml
+   skate get all --context production -A -o yaml --neat --show-values > verified.yaml
+   ```
+
+   Verify the full export and the per-node inventories agree, then check admission
+   for representative workloads with and without grants. Resume writes after all
+   nodes confirm activation. Existing workloads continue running through adoption.
+4. Rollback. Use the new CLI until you restore the legacy configuration.
+   1. Pause writes on each node:
+      `sudo systemctl stop skate-gateway.socket skate-routes.timer skate-dns.timer skate-ipvsmon.timer`
+   2. Export the effective grants:
+      `skate get all --context production -A -o yaml --neat --show-values > rollback-export.yaml`
+   3. Decide which grants to keep. Compare the export with each node's backed-up
+      `/etc/skate/policy.yaml`. Do not restore the backed-up policy file. The new
+      release keeps `/etc/skate/policy.yaml` in the legacy format with the effective
+      grants, and the old skatelet reads it. A restored file brings back revoked grants.
+   4. Put the kept grants in the `policy` key of the legacy configuration. Do not
+      restore the backed-up configuration unchanged. The old `skate upgrade node` and
+      `skate create node` write this key to every node and bring back revoked grants.
+      The legacy configuration cannot keep grants on only some nodes.
+   5. On each node, install the old skatelet and the backed-up database together:
+      `sudo install -m 0755 skatelet /usr/local/bin/skatelet` and
+      `sudo install -m 0644 db-NODE.sqlite /var/lib/skate/db.sqlite`.
+      The old skatelet cannot open the new database. The restored database loses
+      changes made since the backup: deleted resources return and new resources are
+      missing. Running containers continue. Check `skate get all -A` and correct the differences.
+   6. A node that joined after the backup has no old database. Move
+      `/var/lib/skate/db.sqlite` aside, install the old skatelet, and run the old
+      `skate create node` again. Do not pass `--user` or `--key`. Alternatively, delete the node first.
+   7. Verify `sudo cat /etc/skate/policy.yaml` on each node against the kept grants.
+      Test one admitted and one refused workload for each revoked grant. Then start
+      the units again:
+      `sudo systemctl start skate-gateway.socket skate-routes.timer skate-dns.timer skate-ipvsmon.timer`
+
+   To upgrade again, follow steps 1 to 3. The admin export can stop at a namespace
+   that differs between nodes. Apply the converter output to repair it.
 
 ### Ingress classes
 
@@ -427,8 +494,8 @@ they use any of:
 - `io.podman.annotations.*` and similar Podman annotations (always rejected)
 
 Pod fields the admission gate doesn't recognise are rejected too. Grant what each
-namespace needs in the cluster's `policy` map before applying (see
-[The policy](./README.md#the-policy)).
+namespace needs in the cluster's `policy` map before applying on v1.0.0. Current
+releases use [Namespace grants](./README.md#the-policy).
 
 #### Resource names must be DNS-1123
 

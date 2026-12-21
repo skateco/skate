@@ -98,6 +98,9 @@ fn resource_metadata(resource: &SupportedResources) -> &ObjectMeta {
 /// Validates the names of a resource that has been through `SupportedResources::fixup`.
 /// Used by the node on every incoming resource, and by the client before connecting.
 pub fn validate_resource_names(resource: &SupportedResources) -> Result<(), anyhow::Error> {
+    if let SupportedResources::Namespace(ns) = resource {
+        return crate::namespaces::validate(ns);
+    }
     let meta = resource_metadata(resource);
 
     if let Some(ns) = &meta.namespace {

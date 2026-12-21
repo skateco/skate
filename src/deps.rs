@@ -15,10 +15,13 @@ pub trait WithDB {
     fn get_db(&self) -> SqlitePool;
 }
 
-/// The node admission policy. Loaded per call so a changed policy file takes effect
-/// without restarting anything.
+/// Load the verified node policy and hold its read lock through admission.
+#[async_trait]
 pub trait WithPolicy {
-    fn get_policy(&self) -> Result<crate::admission::Policy, anyhow::Error>;
+    async fn get_policy(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<crate::skatelet::namespaces::PolicyLease>;
 }
 
 pub trait WithRef<'a, T: ?Sized> {

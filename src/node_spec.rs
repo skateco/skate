@@ -10,8 +10,8 @@
 //! outside the files setup manages. [`NodeSpec::validate`] checks every name and value
 //! that setup passes to a command or uses in a path.
 
-use crate::admission::policy::Policy;
 use crate::config::{Cluster, Node};
+use crate::object_list_item::ObjectListItem;
 use crate::oci;
 use crate::skate::{Distribution, Platform};
 use crate::storage::PinnedRegion;
@@ -25,7 +25,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
-pub const NODE_SPEC_VERSION: u32 = 1;
+pub const NODE_SPEC_VERSION: u32 = 2;
 
 /// The floor tested for userns=auto (design.md D1): Ubuntu 24.04 ships podman 4.9.3 on
 /// kernel 6.8. Older versions are unsupported rather than known broken.
@@ -53,7 +53,6 @@ const SKATE_IPVSMON_TIMER: &str = include_str!("resources/skate-ipvsmon.timer");
 const SKATE_DNS_SERVICE: &str = include_str!("resources/skate-dns.service");
 const SKATE_DNS_TIMER: &str = include_str!("resources/skate-dns.timer");
 const SKATE_GATEWAY_SERVICE: &str = include_str!("resources/skate-gateway@.service");
-const DEFAULT_POLICY: &str = include_str!("resources/default-policy.yaml");
 
 const SSH_KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
@@ -74,31 +73,6 @@ const RESOLVED_DROPIN: &str = "[Resolve]\nDNS=127.0.0.1:5053#cluster.skate\n";
 // no-resolv makes dnsmasq respect our localhost upstream; otherwise it sees localhost in
 // /etc/resolv.conf and ignores ours
 const DNSMASQ_DROPIN: &str = "server=/cluster.skate/127.0.0.1#5053\nno-resolv\ncache-size=0\nbind-dynamic\nexcept-interface=skate-dns\n";
-
-fn policy_for_cluster(cluster: &Cluster) -> anyhow::Result<String> {
-    if cluster
-        .policy
-        .as_ref()
-        .is_none_or(|grants| grants.is_empty())
-    {
-        return Ok(DEFAULT_POLICY.to_string());
-    }
-    let mut policy = Policy::embedded_default("shipped default policy");
-    if let Some(grants) = &cluster.policy {
-        if grants.contains_key("skate") {
-            bail!("cluster policy cannot override the reserved skate namespace grants");
-        }
-        if grants.contains_key("defaults") {
-            bail!(
-                "cluster policy cannot set defaults; unlisted namespaces must remain default-deny"
-            );
-        }
-        policy.namespaces.extend(grants.clone());
-    }
-    let yaml = serde_yaml::to_string(&policy).context("failed to serialize node policy")?;
-    Policy::parse(&yaml, "generated node policy")?;
-    Ok(yaml)
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,8 +109,9 @@ pub struct NodeSpec {
     pub units: Vec<Unit>,
     /// Units to stop and disable if present (apparmor, firewalld).
     pub disable_units: Vec<String>,
-    /// Content of `/etc/skate/policy.yaml`.
-    pub policy: String,
+    /// Verified cluster state for a join. Ordinary setup preserves local Namespace records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_inventory: Option<Vec<ObjectListItem>>,
     // An older CLI must not reset an explicitly configured source policy.
     pub ingress: crate::ingress_access::IngressAccess,
     /// The other nodes in the cluster.
@@ -454,7 +429,7 @@ impl NodeSpec {
                 },
             ],
             disable_units: disable_units.into_iter().map(String::from).collect(),
-            policy: policy_for_cluster(cluster)?,
+            namespace_inventory: None,
             // Preserve disabled preferences in the local config, but keep the
             // node payload readable by releases predating ingress metrics.
             ingress: crate::ingress_access::IngressAccess {
@@ -584,8 +559,6 @@ impl NodeSpec {
                 bail!("unit {:?} is both enabled and disabled", u);
             }
         }
-
-        crate::admission::Policy::parse(&self.policy, "node spec policy")?;
 
         for p in &self.peers {
             host_segment("peer node_name", &p.node_name)?;
@@ -945,7 +918,6 @@ mod tests {
             default_key: None,
             deploy_keys: vec![],
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: Some(PinnedRegion {
                 base: 102_400_000,
                 size: 1_048_576,
@@ -1046,50 +1018,22 @@ mod tests {
     }
 
     #[test]
-    fn node_spec_merges_namespace_host_path_grants() {
-        let (mut cluster, node) = cluster();
-        cluster.policy = Some(serde_yaml::from_str(
-            "monitoring:\n  hostPath:\n  - prefix: /proc\n    readOnly: true\nhp-test:\n  hostPath:\n  - prefix: /var/lib/skate-test\n",
-        ).unwrap());
-        let spec = NodeSpec::generate(
-            &cluster,
-            &node,
-            &Platform {
-                arch: "aarch64".into(),
-                distribution: Distribution::Ubuntu,
-            },
-        )
-        .unwrap();
-        let policy = Policy::parse(&spec.policy, "generated").unwrap();
-        assert_eq!(policy.namespaces["monitoring"].host_path[0].prefix, "/proc");
-        assert!(policy.namespaces["monitoring"].host_path[0].read_only);
-        assert_eq!(
-            policy.namespaces["hp-test"].host_path[0].prefix,
-            "/var/lib/skate-test"
+    fn older_setup_specs_cannot_supply_a_policy() {
+        let mut legacy = serde_json::to_value(spec_for(Distribution::Ubuntu)).unwrap();
+        legacy["version"] = 1.into();
+        assert!(
+            serde_json::from_value::<NodeSpec>(legacy.clone())
+                .unwrap()
+                .validate()
+                .is_err()
         );
-        assert!(policy.namespaces.contains_key("skate"));
-        assert!(!policy.defaults.host_network);
-    }
-
-    #[test]
-    fn node_spec_rejects_reserved_policy_entries() {
-        for (entry, expected) in [
-            ("skate: {}", "cannot override the reserved skate"),
-            ("defaults: {}", "cannot set defaults"),
-        ] {
-            let (mut cluster, node) = cluster();
-            cluster.policy = Some(serde_yaml::from_str(entry).unwrap());
-            let err = NodeSpec::generate(
-                &cluster,
-                &node,
-                &Platform {
-                    arch: "aarch64".into(),
-                    distribution: Distribution::Ubuntu,
-                },
-            )
-            .unwrap_err();
-            assert!(err.to_string().contains(expected), "{err}");
-        }
+        legacy["policy"] = "version: 1".into();
+        assert!(
+            serde_json::from_value::<NodeSpec>(legacy)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `policy`")
+        );
     }
 
     #[test]
@@ -1185,12 +1129,11 @@ mod tests {
                 "backend",
                 Box::new(|s| s.containers.network_backend = "cni".into()),
             ),
-            ("version", Box::new(|s| s.version = 2)),
+            ("version", Box::new(|s| s.version = NODE_SPEC_VERSION + 1)),
             (
                 "manager",
                 Box::new(|s| s.packages.manager = PackageManager::Apt),
             ),
-            ("policy", Box::new(|s| s.policy = "version: 9\n".into())),
             (
                 "deploy id",
                 Box::new(|s| {

@@ -23,6 +23,8 @@ struct State {
     active: BTreeSet<String>,
     images: BTreeSet<String>,
     backend: String,
+    pod_namespaces: Vec<String>,
+    secret_names: Vec<String>,
     selinux: String,
     /// Each unit that `systemctl start` or `restart` ran, in order.
     runs: Vec<String>,
@@ -90,6 +92,18 @@ impl FakeNode {
             ("podman", _) if !has(&s.packages, "podman") => Err("podman: not found".into()),
             ("podman", ["--version"]) => Ok("podman version 5.2.1".into()),
             ("podman", ["info", ..]) => Ok(s.backend.clone()),
+            ("podman", ["pod", "ps", ..]) => Ok(serde_json::to_string(
+                &s.pod_namespaces
+                    .iter()
+                    .map(|name| {
+                        serde_json::json!({
+                            "Labels": {"skate.io/namespace": name}
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()),
+            ("podman", ["secret", "ls", ..]) => Ok(s.secret_names.join("\n")),
             ("podman", ["system", "reset", "-f"]) => {
                 s.backend = "netavark".into();
                 Ok("".into())
@@ -244,7 +258,6 @@ fn spec(distribution: Distribution) -> NodeSpec {
         default_key: None,
         deploy_keys: vec![],
         ingress: Default::default(),
-        policy: None,
         pinned_id_region: None,
         nodes: vec![
             node.clone(),
@@ -310,6 +323,8 @@ fn read_only(call: &str) -> bool {
         "systemctl is-active ",
         "podman --version",
         "podman info ",
+        "podman pod ps ",
+        "podman secret ls ",
         "podman image exists ",
         "getenforce",
     ]
@@ -590,7 +605,7 @@ async fn setup_dry_run_on_fresh_node_plans_and_touches_nothing() {
             "packages: install podman keepalived zstd nftables",
             "node name: write /var/lib/skate/node_name (missing)",
             "peers: set peers: node-2",
-            "policy: write /etc/skate/policy.yaml (missing)",
+            "namespaces: verify and activate the Namespace inventory",
             "units: enable skate-routes.service",
         ] {
             assert!(
@@ -721,28 +736,125 @@ async fn setup_removes_old_ingress_ranges() {
 }
 
 #[tokio::test]
-async fn setup_policy_change_is_written_and_reported_changed() {
-    let (root, node) = converge_twice(Distribution::Ubuntu).await;
-    node.clear_calls();
-    let mut wanted = spec(Distribution::Ubuntu);
-    wanted
-        .policy
-        .push_str("  hp-test:\n    hostPath:\n      - prefix: /var/lib/skate-test\n");
-    // The appended mapping belongs at the end of namespaces, after the shipped skate entry.
-    wanted.validate().unwrap();
+async fn setup_adopts_installed_custom_grants_and_preserves_them_on_peer_update() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let mut existing = fresh_state(&Distribution::Ubuntu);
+    existing.packages.insert("podman".into());
+    existing.backend = "netavark".into();
+    existing.pod_namespaces = vec!["runtime-only".into()];
+    existing.secret_names = vec!["account.secret-only".into(), "unqualified".into()];
+    let node = FakeNode::new(root.path(), existing);
+    let path = root.path().join("etc/skate/policy.yaml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut legacy = include_str!("../../resources/default-policy.yaml").to_string();
+    legacy.push_str("  hp-test:\n    hostPath:\n      - prefix: /var/lib/skate-test\n");
+    fs::write(&path, legacy).unwrap();
 
-    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    let mut spec = spec(Distribution::Ubuntu);
+    run(root.path(), &node, &spec, false).await.unwrap();
+    let db = super::setup::open_db(&root.path().join("var/lib/skate/db.sqlite"))
+        .await
+        .unwrap();
+    for name in ["default", "skate", "runtime-only", "secret-only"] {
+        assert!(
+            crate::skatelet::database::resource::get_resource(
+                &db,
+                &crate::skatelet::database::resource::ResourceType::Namespace,
+                name,
+                ""
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "{name}"
+        );
+    }
+    db.close().await;
+    node.clear_calls();
+    spec.peers.clear();
+    run(root.path(), &node, &spec, false).await.unwrap();
+
     assert!(
-        with(&results, Outcome::Changed)
+        !node
+            .calls()
             .iter()
-            .any(|r| r.detail.contains("/etc/skate/policy.yaml")),
-        "{results:?}"
+            .any(|call| call.starts_with("podman pod ps") || call.starts_with("podman secret ls"))
     );
-    let installed = fs::read_to_string(root.path().join("etc/skate/policy.yaml")).unwrap();
+    let installed = fs::read_to_string(path).unwrap();
     let parsed = crate::admission::Policy::parse(&installed, "test").unwrap();
     assert_eq!(
         parsed.namespaces["hp-test"].host_path[0].prefix,
         "/var/lib/skate-test"
+    );
+}
+
+/// A verified cluster inventory as `skate create node` sends it to a joining node.
+fn join_inventory() -> Vec<crate::object_list_item::ObjectListItem> {
+    [
+        ("skate", None),
+        ("default", None),
+        ("empty", None),
+        ("monitoring", Some("hostPID: true")),
+    ]
+    .into_iter()
+    .map(|(name, grants)| {
+        let mut ns = k8s_openapi::api::core::v1::Namespace::default();
+        ns.metadata.name = Some(name.into());
+        ns.metadata.generation = Some(2);
+        if let Some(grants) = grants {
+            ns.metadata.annotations =
+                Some([(crate::namespaces::GRANTS.into(), grants.into())].into());
+        }
+        crate::object_list_item::ObjectListItem {
+            resource_type: crate::skatelet::database::resource::ResourceType::Namespace,
+            name: crate::util::NamespacedName::new(name, ""),
+            generation: 2,
+            manifest_hash: crate::namespaces::revision(&ns),
+            manifest: Some(serde_yaml::to_value(ns).unwrap()),
+            ..Default::default()
+        }
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn setup_join_installs_full_namespace_inventory_and_rejects_replacement() {
+    use crate::skatelet::database::resource::{ResourceType, list_resources_by_type};
+
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut wanted = spec(Distribution::Ubuntu);
+    wanted.namespace_inventory = Some(join_inventory());
+
+    run(root.path(), &node, &wanted, false).await.unwrap();
+    let policy = root.path().join("etc/skate/policy.yaml");
+    let installed = crate::admission::load_node_policy(&policy).unwrap();
+    assert!(installed.namespaces["monitoring"].host_pid);
+    let db = super::setup::open_db(&root.path().join("var/lib/skate/db.sqlite"))
+        .await
+        .unwrap();
+    let resources = list_resources_by_type(&db, &ResourceType::Namespace)
+        .await
+        .unwrap();
+    assert!(resources.iter().any(|r| r.name == "empty"));
+    db.close().await;
+
+    wanted
+        .namespace_inventory
+        .as_mut()
+        .unwrap()
+        .retain(|record| record.name.name != "monitoring");
+    let error = run(root.path(), &node, &wanted, false).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("local namespace inventory differs")
+    );
+    assert!(
+        crate::admission::load_node_policy(&policy)
+            .unwrap()
+            .namespaces["monitoring"]
+            .host_pid
     );
 }
 
@@ -765,7 +877,7 @@ async fn setup_repairs_drifted_file_mode() {
         .collect();
     assert_eq!(
         changed,
-        vec!["write /etc/skate/policy.yaml (mode)".to_string()]
+        vec!["activated effective admission policy".to_string()]
     );
 }
 
@@ -1128,4 +1240,121 @@ async fn ingress_upgrade_requires_activation_but_peer_changes_can_defer_it() {
         .await
         .unwrap();
     assert!(pending.exists());
+}
+
+async fn namespace_records(root: &Path) -> Vec<crate::skatelet::database::resource::Resource> {
+    use crate::skatelet::database::resource::{ResourceType, list_resources_by_type};
+    let db = super::setup::open_db(&root.join("var/lib/skate/db.sqlite"))
+        .await
+        .unwrap();
+    let records = list_resources_by_type(&db, &ResourceType::Namespace)
+        .await
+        .unwrap();
+    db.close().await;
+    records
+}
+
+// 4.1: the joining node activates the verified inventory before setup gives the
+// deploy account access or starts the gateway. A later reconfigure without an
+// inventory keeps the records and grants.
+#[tokio::test]
+async fn setup_join_activates_namespaces_before_deploy_access_and_reconfigure_keeps_them() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut wanted = spec(Distribution::Ubuntu);
+    wanted.namespace_inventory = Some(join_inventory());
+
+    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    let position = |step: &str| results.iter().position(|r| r.step == step);
+    let activated = results
+        .iter()
+        .position(|r| {
+            r.step == "namespaces"
+                && r.outcome == Outcome::Changed
+                && r.detail == "activated effective admission policy"
+        })
+        .expect("join activates the policy");
+    let recorded = results
+        .iter()
+        .position(|r| r.step == "namespaces" && r.detail.contains("copied from the cluster"))
+        .expect("join records the inventory");
+    assert!(recorded < activated);
+    for later in ["deploy", "units"] {
+        let index = position(later).unwrap_or_else(|| panic!("no {later} step"));
+        assert!(
+            activated < index,
+            "{later} ran before the namespaces were active"
+        );
+    }
+    let records = namespace_records(root.path()).await;
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["default", "empty", "monitoring", "skate"])
+    );
+    let policy = root.path().join("etc/skate/policy.yaml");
+    let installed = fs::read(&policy).unwrap();
+
+    wanted.namespace_inventory = None;
+    wanted.peers.clear();
+    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .filter(|r| r.step == "namespaces")
+            .all(|r| r.outcome == Outcome::Unchanged),
+        "{results:?}"
+    );
+    assert_eq!(namespace_records(root.path()).await, records);
+    assert_eq!(fs::read(&policy).unwrap(), installed);
+    assert!(
+        crate::admission::load_node_policy(&policy)
+            .unwrap()
+            .namespaces["monitoring"]
+            .host_pid
+    );
+}
+
+// 4.1: a join inventory that fails verification stops setup before the node gets any
+// deploy access, so it cannot accept writes.
+#[tokio::test]
+async fn setup_join_with_unverified_inventory_gives_no_deploy_access() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut wanted = spec(Distribution::Ubuntu);
+    let mut inventory = join_inventory();
+    inventory.retain(|item| item.name.name != "skate");
+    wanted.namespace_inventory = Some(inventory);
+
+    let error = run(root.path(), &node, &wanted, false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing the system namespace"),
+        "{error:#}"
+    );
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert!(mutating.is_empty(), "{mutating:?}");
+    assert!(!root.path().join("etc/skate/policy.yaml").exists());
+    assert!(namespace_records(root.path()).await.is_empty());
+}
+
+// 4.2: an older client's spec version is refused before setup touches the installed
+// namespaces or policy.
+#[tokio::test]
+async fn setup_refuses_an_older_spec_version_before_changing_the_policy() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let before = tree(root.path());
+    let mut old = spec(Distribution::Ubuntu);
+    old.version = crate::node_spec::NODE_SPEC_VERSION - 1;
+
+    let error = run(root.path(), &node, &old, false).await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("unsupported node spec version"),
+        "{error:#}"
+    );
+    assert!(node.calls().is_empty());
+    assert_eq!(tree(root.path()), before);
 }

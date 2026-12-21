@@ -142,6 +142,131 @@ fn class_delete_manifest(
     Ok(serde_yaml::to_string(&class)?)
 }
 
+/// Every phase is a cluster-wide barrier. A failed cleanup leaves the records
+/// marked, and peers that completed finalization are skipped on retry.
+async fn delete_namespace_copies(
+    conns: &NodeClients,
+    name: &str,
+    admin: crate::admin_session::ClusterAdmin<'_>,
+    lease: &crate::write_lease::LeaseWatch,
+) -> anyhow::Result<()> {
+    use crate::namespaces::{Action, Mutation, deleting, pending, protected, same_copy};
+    use crate::supported_resources::SupportedResources;
+    use anyhow::ensure;
+    let mut copies = vec![];
+    for conn in &conns.clients {
+        let row = conn
+            .namespace_inventory(None)
+            .await
+            .map_err(|e| anyhow!("{}: {e:#}", conn.node_name()))?
+            .into_iter()
+            .find(|row| row.name.name == name);
+        if let Some(row) = row {
+            copies.push((conn, row));
+        }
+    }
+    if copies.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        copies.len() == conns.clients.len() || copies.iter().all(|(_, r)| deleting(r)),
+        "Namespace {name} has missing replicas. Reconcile it before deleting"
+    );
+    let admin = copies
+        .iter()
+        .any(|(_, row)| protected(row) || pending(row))
+        .then_some(admin);
+    if let Some(admin) = admin {
+        for conn in &conns.clients {
+            let full = conn
+                .namespace_inventory(Some(admin))
+                .await
+                .map_err(|e| anyhow!("{}: {e:#}", conn.node_name()))?;
+            let actual = full.iter().find(|row| row.name.name == name);
+            let observed = copies
+                .iter()
+                .find(|(peer, _)| peer.node_name() == conn.node_name())
+                .map(|(_, r)| r);
+            ensure!(
+                match (observed, actual) {
+                    (Some(a), Some(b)) => same_copy(a, b),
+                    (None, None) => true,
+                    _ => false,
+                },
+                "Namespace {name} changed on {} during preflight",
+                conn.node_name()
+            );
+        }
+    }
+    let mut ns = k8s_openapi::api::core::v1::Namespace::default();
+    ns.metadata.name = Some(name.into());
+    let manifest = serde_yaml::to_string(&SupportedResources::Namespace(ns))?;
+    for phase in ["mark", "cleanup", "finalize"] {
+        let mut errors = vec![];
+        for (conn, row) in &copies {
+            lease.check().map_err(|e| anyhow!(e))?;
+            let result = async {
+                if phase == "cleanup" {
+                    match admin {
+                        Some(admin) => {
+                            conn.remove_resource_by_manifest_admin(admin, &manifest)
+                                .await
+                        }
+                        None => {
+                            conn.remove_resource(ResourceType::Namespace, name, name, None)
+                                .await
+                        }
+                    }
+                    .map_err(|e| anyhow!("{e}"))?;
+                } else {
+                    if phase == "mark" && deleting(row) {
+                        return Ok(());
+                    }
+                    conn.mutate_namespace(
+                        admin,
+                        &Mutation {
+                            name: name.into(),
+                            expected: Some((row.generation, row.manifest_hash.clone())),
+                            action: if phase == "mark" {
+                                Action::MarkDeleting
+                            } else {
+                                Action::Finalize
+                            },
+                        },
+                    )
+                    .await?;
+                    let actual = conn
+                        .namespace_inventory(None)
+                        .await?
+                        .into_iter()
+                        .find(|r| r.name.name == name);
+                    if phase == "mark" {
+                        ensure!(
+                            actual.is_some_and(|r| deleting(&r)
+                                && r.generation == row.generation
+                                && r.manifest_hash == row.manifest_hash),
+                            "deletion marker not confirmed"
+                        );
+                    } else {
+                        ensure!(actual.is_none(), "removal not confirmed");
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(e) = result {
+                errors.push(format!("{}: {e:#}", conn.node_name()));
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "Namespace {name} {phase} incomplete. Retry deletion: {}",
+            errors.join(", ")
+        );
+    }
+    Ok(())
+}
+
 pub trait DeleteDeps: With<dyn SshManager> + RefreshDeps {}
 
 pub struct Delete<D: DeleteDeps> {
@@ -185,18 +310,39 @@ impl<D: DeleteDeps> Delete<D> {
             DeleteCommands::Pvc(args) => self.delete_pvc(args).await?,
             DeleteCommands::StaleCopy(args) => self.delete_stale_copy(args).await?,
             DeleteCommands::Cluster(args) => self.delete_cluster(args).await?,
-            DeleteCommands::Namespace(args) => {
-                self.delete_resource(
-                    ResourceType::Namespace,
-                    DeleteResourceArgs {
-                        name: args.name.clone(),
-                        namespace: args.name,
-                        config: args.config,
-                    },
-                )
-                .await?
+            DeleteCommands::Namespace(args) => self.delete_namespace(args).await?,
+        }
+        Ok(())
+    }
+
+    async fn delete_namespace(&self, args: DeleteNamespaceArgs) -> Result<(), SkateError> {
+        crate::validation::dns1123_label("namespace", &args.name)?;
+        if args.name == "skate" {
+            return Err(anyhow!("cannot delete the system namespace").into());
+        }
+        let config = Config::load(Some(args.config.skateconfig))?;
+        let cluster = config.active_cluster(args.config.context)?;
+        let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
+        if let Some(errors) = errors {
+            return Err(anyhow!("Cannot preflight namespace deletion: {errors}").into());
+        }
+        let conns = conns.ok_or_else(|| anyhow!("no connected nodes"))?;
+        for node in &cluster.nodes {
+            if conns.find(&node.name).is_none() {
+                return Err(anyhow!("Cannot preflight namespace deletion on {}", node.name).into());
             }
         }
+        let lease =
+            crate::write_lease::WriteLease::acquire(&conns, "skate delete namespace").await?;
+        let session = crate::admin_session::AdminSession::for_cli();
+        delete_namespace_copies(
+            &conns,
+            &args.name,
+            session.cluster(&cluster.name),
+            &lease.watch(),
+        )
+        .await?;
+        println!("{} deleted namespace {}", CHECKBOX_EMOJI, args.name);
         Ok(())
     }
 
@@ -720,6 +866,172 @@ mod tests {
                     )
                 ]
             );
+        }
+
+        #[tokio::test]
+        async fn protected_namespace_delete_reports_why_the_admin_read_failed() {
+            let dir = TempDir::new();
+            let granted = k8s_openapi::api::core::v1::Namespace {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some("monitor".into()),
+                    annotations: Some(
+                        [(crate::namespaces::GRANTS.into(), "hostPID: true".into())].into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let row = crate::test_helpers::ssh_mocks::namespace_record(&granted);
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_namespaces(vec![row.clone()]),
+                MockNodeClient::new("n2")
+                    .with_namespaces(vec![row])
+                    .failing_namespace_admin("sudo rejected the password"),
+            ]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            let args = DeleteArgs {
+                config: config_args(&dir, None),
+                command: DeleteCommands::Namespace(DeleteNamespaceArgs {
+                    name: "monitor".into(),
+                    config: config_args(&dir, None),
+                }),
+            };
+            let err = delete.delete(args).await.unwrap_err().to_string();
+            assert!(
+                err.contains("n2") && err.contains("sudo rejected the password"),
+                "{err}"
+            );
+            for node in &nodes.current {
+                assert!(
+                    !node.calls().iter().any(|(op, _)| op == "mutate_namespace"),
+                    "{:?}",
+                    node.calls()
+                );
+            }
+        }
+
+        fn granted(name: &str) -> k8s_openapi::api::core::v1::Namespace {
+            k8s_openapi::api::core::v1::Namespace {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(name.into()),
+                    annotations: Some(
+                        [(crate::namespaces::GRANTS.into(), "hostPID: true".into())].into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn protected_namespace_delete_prompts_for_the_password_once_across_all_nodes() {
+            use crate::admin_session::testing::{ScriptedPrompt, sudo_ok};
+            use crate::node_client::NodeClient;
+            use crate::test_helpers::ssh_mocks::MockTransport;
+            let row = crate::test_helpers::ssh_mocks::namespace_record(&granted("monitor"));
+            let transports: Vec<_> = (0..3)
+                .map(|_| {
+                    let t = MockTransport::default();
+                    for _ in 0..16 {
+                        t.push_events(sudo_ok(""));
+                    }
+                    t
+                })
+                .collect();
+            let mocks: Vec<_> = transports
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    MockNodeClient::new(&format!("n{}", i + 1))
+                        .with_namespaces(vec![row.clone()])
+                        .with_admin_transport(t.clone())
+                })
+                .collect();
+            let conns = NodeClients {
+                clients: mocks
+                    .iter()
+                    .map(|m| Box::new(m.clone()) as Box<dyn NodeClient>)
+                    .collect(),
+            };
+            let lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete namespace")
+                .await
+                .unwrap();
+            let prompt = ScriptedPrompt::new(&["pw"]);
+            let session = prompt.session();
+            delete_namespace_copies(&conns, "monitor", session.cluster("c"), &lease.watch())
+                .await
+                .unwrap();
+            assert_eq!(prompt.prompts().len(), 1, "{:?}", prompt.prompts());
+            for (node, t) in mocks.iter().zip(&transports) {
+                let mutations: Vec<_> = node
+                    .calls()
+                    .into_iter()
+                    .filter(|(op, _)| op == "mutate_namespace")
+                    .map(|(_, arg)| arg)
+                    .collect();
+                // mark and finalize, both through sudo
+                assert_eq!(mutations, ["admin monitor", "admin monitor"]);
+                let commands: Vec<_> = t.calls().into_iter().map(|c| c.command).collect();
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|c| c.contains("skatelet admin mutate-namespace-v1"))
+                        .count(),
+                    2,
+                    "{commands:?}"
+                );
+                assert!(node.namespace_inventory(None).await.unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn namespace_delete_reads_the_inventory_under_the_write_lease() {
+            let dir = TempDir::new();
+            let plain = k8s_openapi::api::core::v1::Namespace {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some("web".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let row = crate::test_helpers::ssh_mocks::namespace_record(&plain);
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_namespaces(vec![row.clone()]),
+                MockNodeClient::new("n2").with_namespaces(vec![row]),
+            ]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            delete
+                .delete(DeleteArgs {
+                    config: config_args(&dir, None),
+                    command: DeleteCommands::Namespace(DeleteNamespaceArgs {
+                        name: "web".into(),
+                        config: config_args(&dir, None),
+                    }),
+                })
+                .await
+                .unwrap();
+            for node in &nodes.current {
+                let ops: Vec<_> = node.calls().into_iter().map(|(op, _)| op).collect();
+                let lease = ops.iter().position(|op| op == "take_write_lease").unwrap();
+                let inventory = ops
+                    .iter()
+                    .position(|op| op == "namespace_inventory")
+                    .unwrap();
+                let mutate = ops.iter().position(|op| op == "mutate_namespace").unwrap();
+                assert!(lease < inventory && inventory < mutate, "{ops:?}");
+                // a plain namespace needs no sudo
+                assert!(
+                    node.calls()
+                        .iter()
+                        .all(|(op, arg)| op != "mutate_namespace" || arg == "deploy web"),
+                    "{:?}",
+                    node.calls()
+                );
+            }
         }
 
         #[tokio::test]

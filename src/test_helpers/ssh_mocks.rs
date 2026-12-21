@@ -31,7 +31,9 @@ pub use mock_transport::*;
 mod mock_transport {
     use crate::admin_session::ClusterAdmin;
     use crate::gateway_session::{ChannelEvent, ExecChannel, ExecTransport};
+    use crate::namespaces::{self, Action, Mutation};
     use crate::node_client::{HostInfo, NodeClient, NodeClientError, SecretValues};
+    use crate::object_list_item::ObjectListItem;
     use crate::skatelet::database::resource::ResourceType;
     use crate::skatelet::protocol::{self, Hello, Request, Response};
     use async_trait::async_trait;
@@ -39,6 +41,17 @@ mod mock_transport {
     use std::error::Error;
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc;
+
+    pub fn namespace_record(namespace: &k8s_openapi::api::core::v1::Namespace) -> ObjectListItem {
+        ObjectListItem {
+            resource_type: ResourceType::Namespace,
+            name: crate::util::NamespacedName::new(namespace.metadata.name.as_deref().unwrap(), ""),
+            manifest_hash: namespaces::revision(namespace),
+            manifest: Some(serde_yaml::to_value(namespace).unwrap()),
+            generation: namespace.metadata.generation.unwrap_or(1),
+            ..Default::default()
+        }
+    }
 
     /// Encodes responses as the gateway would write them.
     pub fn response_bytes(responses: &[Response]) -> Vec<u8> {
@@ -198,6 +211,13 @@ mod mock_transport {
         /// `get_node_system_info` reports this, renamed to the node, instead of an empty
         /// host.
         host_info: Option<HostInfo>,
+        namespaces: Arc<Mutex<Option<Vec<ObjectListItem>>>>,
+        namespace_admin_error: Option<String>,
+        reject_namespace: Option<String>,
+        ignore_namespace_write: Option<String>,
+        /// `namespace_inventory` over the deploy path fails with this error, as a node
+        /// whose skatelet lacks the request would.
+        namespace_inventory_error: Option<String>,
         /// Later `get_node_system_info` calls report these in turn, then the last one.
         later_host_infos: Arc<Mutex<(usize, Vec<HostInfo>)>>,
         /// `remove_resource` fails with this error.
@@ -389,6 +409,60 @@ mod mock_transport {
             self
         }
 
+        pub fn with_namespaces(self, rows: Vec<ObjectListItem>) -> Self {
+            *self.namespaces.lock().unwrap() = Some(rows);
+            self
+        }
+
+        pub fn failing_namespace_admin(mut self, error: &str) -> Self {
+            self.namespace_admin_error = Some(error.to_string());
+            self
+        }
+
+        pub fn rejecting_namespace(mut self, name: &str) -> Self {
+            self.reject_namespace = Some(name.to_string());
+            self
+        }
+
+        pub fn ignoring_namespace_write(mut self, name: &str) -> Self {
+            self.ignore_namespace_write = Some(name.to_string());
+            self
+        }
+
+        pub fn failing_namespace_inventory(mut self, error: &str) -> Self {
+            self.namespace_inventory_error = Some(error.to_string());
+            self
+        }
+
+        /// With an admin transport, runs an admin Namespace command through the real
+        /// sudo session, as the SSH client does.
+        async fn namespace_sudo(
+            &self,
+            admin: Option<ClusterAdmin<'_>>,
+            command: &str,
+            payload: Option<&[u8]>,
+        ) -> anyhow::Result<()> {
+            if let (Some(admin), Some(t)) = (admin, &self.admin_transport) {
+                let out = admin
+                    .run_sudo(t, &self.name, command, payload, false)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                anyhow::ensure!(out.exit_status == Some(0), "{}", out.stderr.trim());
+            }
+            Ok(())
+        }
+
+        fn initial_namespaces(&self) -> Vec<ObjectListItem> {
+            self.host_info
+                .as_ref()
+                .and_then(|host| host.system_info.as_ref())
+                .into_iter()
+                .flat_map(|info| &info.resources)
+                .filter(|row| row.resource_type == ResourceType::Namespace)
+                .cloned()
+                .collect()
+        }
+
         /// Reports `host_info` from the next `get_node_system_info` call on.
         pub fn then_host_info(self, host_info: HostInfo) -> Self {
             self.later_host_infos.lock().unwrap().1.push(host_info);
@@ -456,6 +530,95 @@ mod mock_transport {
 
     #[async_trait]
     impl NodeClient for MockNodeClient {
+        async fn namespace_inventory(
+            &self,
+            admin: Option<ClusterAdmin<'_>>,
+        ) -> anyhow::Result<Vec<ObjectListItem>> {
+            self.record(
+                "namespace_inventory",
+                if admin.is_some() { "admin" } else { "deploy" },
+            );
+            if admin.is_some()
+                && let Some(error) = &self.namespace_admin_error
+            {
+                anyhow::bail!("{error}");
+            }
+            if admin.is_none()
+                && let Some(error) = &self.namespace_inventory_error
+            {
+                anyhow::bail!("{error}");
+            }
+            self.namespace_sudo(admin, "skatelet admin namespace-inventory-v1", None)
+                .await?;
+            let mut rows = self.namespaces.lock().unwrap();
+            let mut result = rows
+                .get_or_insert_with(|| self.initial_namespaces())
+                .clone();
+            if admin.is_none() {
+                for row in &mut result {
+                    if namespaces::protected(row)
+                        && let Some(document) = &mut row.manifest
+                    {
+                        document["metadata"]["annotations"]["skate.io/protected"] =
+                            true.to_string().into();
+                        document["metadata"]["annotations"]
+                            .as_mapping_mut()
+                            .unwrap()
+                            .remove(namespaces::GRANTS);
+                    }
+                }
+            }
+            Ok(result)
+        }
+
+        async fn mutate_namespace(
+            &self,
+            admin: Option<ClusterAdmin<'_>>,
+            request: &Mutation,
+        ) -> anyhow::Result<()> {
+            let mode = if admin.is_some() { "admin" } else { "deploy" };
+            self.record("mutate_namespace", &format!("{mode} {}", request.name));
+            self.namespace_sudo(
+                admin,
+                "skatelet admin mutate-namespace-v1",
+                Some(&serde_json::to_vec(request)?),
+            )
+            .await?;
+            anyhow::ensure!(
+                self.reject_namespace.as_deref() != Some(&request.name),
+                "namespace write rejected"
+            );
+            let mut rows = self.namespaces.lock().unwrap();
+            let rows = rows.get_or_insert_with(|| self.initial_namespaces());
+            let found = rows.iter().position(|row| row.name.name == request.name);
+            let expected = found.map(|i| (rows[i].generation, rows[i].manifest_hash.clone()));
+            anyhow::ensure!(expected == request.expected, "namespace copy changed");
+            if self.ignore_namespace_write.as_deref() == Some(&request.name) {
+                return Ok(());
+            }
+            match &request.action {
+                Action::Apply(namespace) => {
+                    let row = namespace_record(namespace);
+                    if let Some(i) = found {
+                        rows[i] = row;
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                Action::MarkDeleting => {
+                    let i = found.ok_or_else(|| anyhow::anyhow!("namespace missing"))?;
+                    rows[i].manifest.as_mut().unwrap()["metadata"]["annotations"]["skate.io/deleting"] =
+                        true.to_string().into();
+                }
+                Action::Finalize => {
+                    if let Some(i) = found {
+                        rows.remove(i);
+                    }
+                }
+            }
+            Ok(())
+        }
+
         async fn cordon(&self, cordon: bool) -> Result<(), Box<dyn Error>> {
             self.record("cordon", if cordon { "true" } else { "false" });
             Ok(())

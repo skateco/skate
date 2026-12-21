@@ -107,11 +107,18 @@ impl Target {
             (None, None) => return Err(anyhow!("a resource name is needed").into()),
         };
         let kind = parse_kind(kind).ok_or_else(|| anyhow!("unknown resource kind `{}`", kind))?;
-        if matches!(kind, ResourceType::Node | ResourceType::Namespace) {
+        if kind == ResourceType::Namespace && (args.namespace.is_some() || name == "skate") {
+            return Err(anyhow!(
+                "Namespace is cluster-scoped and the system record cannot be edited"
+            )
+            .into());
+        }
+        if kind == ResourceType::Node {
             return Err(anyhow!("`skate edit` does not support {}s", kind).into());
         }
         let namespace = args.namespace.clone().unwrap_or_else(|| {
             match kind {
+                ResourceType::Namespace => "",
                 ResourceType::IngressClass
                 | ResourceType::StorageClass
                 | ResourceType::ClusterIssuer => "skate",
@@ -464,15 +471,20 @@ pub struct Edit<D: ApplyDeps> {
 
 impl<D: ApplyDeps> Edit<D> {
     pub async fn edit(&self, args: EditArgs) -> Result<(), SkateError> {
-        self.edit_with(args, &AdminSession::for_cli()).await
+        self.edit_with(args, Arc::new(AdminSession::for_cli()))
+            .await
     }
 
-    async fn edit_with(&self, args: EditArgs, session: &AdminSession) -> Result<(), SkateError> {
+    async fn edit_with(
+        &self,
+        args: EditArgs,
+        session: Arc<AdminSession>,
+    ) -> Result<(), SkateError> {
         let target = Target::from_args(&args)?;
         let config = Config::load(Some(args.config.skateconfig.clone()))?;
         let context = args.config.context.clone();
         let state = self
-            .state(&config, context.clone(), &target, session)
+            .state(&config, context.clone(), &target, &session)
             .await?;
         if target.kind == ResourceType::Secret {
             check_secret_copies(&state, &target)?;
@@ -484,7 +496,7 @@ impl<D: ApplyDeps> Edit<D> {
         let mut signals = Signals::new()?;
         let mut file = EditFile::create(
             &format!("{HEADER}{}", editable.text()?),
-            target.kind == ResourceType::Secret,
+            matches!(target.kind, ResourceType::Secret | ResourceType::Namespace),
         )?;
         let mut failed: Option<String> = None;
         let mut applied = false;
@@ -526,6 +538,11 @@ impl<D: ApplyDeps> Edit<D> {
             };
             let reached = AtomicBool::new(false);
             let unchanged = |state: &ClusterState| {
+                if target.kind == ResourceType::Namespace
+                    && crate::namespaces::verify_inventory(state, Some(&target.name)).is_err()
+                {
+                    return Err(anyhow!(MODIFIED).into());
+                }
                 if fingerprint(state, &target) != expected {
                     return Err(anyhow!(MODIFIED).into());
                 }
@@ -533,13 +550,14 @@ impl<D: ApplyDeps> Edit<D> {
                 Ok(())
             };
             let result = tokio::select! {
-                r = Apply::<D>::apply_checked(
+                r = Apply::<D>::apply_checked_with_admin(
                     &self.deps,
                     &config,
                     context.clone(),
                     vec![resource],
                     false,
                     Some(&unchanged),
+                    session.clone(),
                 ) => r,
                 s = signals.ending(false) => {
                     return Err(interrupted(s, applied || reached.load(Ordering::SeqCst)));
@@ -576,6 +594,42 @@ impl<D: ApplyDeps> Edit<D> {
         target: &Target,
         session: &AdminSession,
     ) -> Result<ClusterState, SkateError> {
+        if target.kind == ResourceType::Namespace {
+            let cluster = config.active_cluster(context)?;
+            let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
+            if let Some(errors) = errors {
+                return Err(anyhow!("Cannot verify Namespace copies: {errors}").into());
+            }
+            let conns = conns.ok_or_else(|| anyhow!("no connected nodes"))?;
+            let mut state = Refresh::<D>::refreshed_state(
+                &cluster.name,
+                &conns,
+                config,
+                &InfoScope::of(&[ResourceType::Namespace]),
+            )
+            .await?;
+            crate::namespaces::verify_inventory(&state, Some(&target.name))?;
+            if state
+                .nodes
+                .iter()
+                .filter_map(|n| n.system_info())
+                .flat_map(|i| &i.resources)
+                .any(|r| {
+                    r.resource_type == ResourceType::Namespace
+                        && r.name.name == target.name
+                        && crate::namespaces::protected(r)
+                })
+            {
+                crate::get::namespace::full_inventory(
+                    &mut state,
+                    &conns,
+                    session.cluster(&cluster.name),
+                )
+                .await?;
+                crate::namespaces::verify_inventory(&state, Some(&target.name))?;
+            }
+            return Ok(state);
+        }
         if target.kind != ResourceType::Secret {
             let refreshed = crate::api::refreshed_state(
                 &self.deps,
@@ -707,7 +761,7 @@ mod tests {
         let res = edit
             .edit_with(
                 args,
-                &AdminSession::with_password(Some("pw".to_string().into())),
+                Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
             )
             .await;
         (res, [node.calls(), n2.calls()].concat())
@@ -1036,7 +1090,7 @@ mod tests {
         };
         edit.edit_with(
             args(&dir, "secret", Some("db")),
-            &AdminSession::with_password(Some("pw".to_string().into())),
+            Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
         )
         .await
         .unwrap();
@@ -1125,7 +1179,7 @@ mod tests {
         let err = edit
             .edit_with(
                 args(&dir, "secret", Some("db")),
-                &AdminSession::with_password(Some("pw".to_string().into())),
+                Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
             )
             .await
             .unwrap_err()
@@ -1220,7 +1274,7 @@ mod tests {
         let err = edit
             .edit_with(
                 args(&dir, "deployment", Some("api")),
-                &AdminSession::with_password(None),
+                Arc::new(AdminSession::with_password(None)),
             )
             .await
             .unwrap_err()
@@ -1283,7 +1337,7 @@ mod tests {
         let err = edit
             .edit_with(
                 args(&dir, "deployment", Some("api")),
-                &AdminSession::with_password(None),
+                Arc::new(AdminSession::with_password(None)),
             )
             .await
             .unwrap_err()
@@ -1330,7 +1384,7 @@ mod tests {
             }),
         };
         let session = AdminSession::with_password(Some("pw".to_string().into()));
-        let mut fut = Box::pin(edit.edit_with(args(&dir, "secret", Some("db")), &session));
+        let mut fut = Box::pin(edit.edit_with(args(&dir, "secret", Some("db")), Arc::new(session)));
         let path = loop {
             tokio::select! {
                 r = &mut fut => panic!("the edit ended early: {:?}", r.err()),
@@ -1346,5 +1400,70 @@ mod tests {
             "the directory must be removed"
         );
         release.send(()).unwrap();
+    }
+
+    fn namespace_v(generation: i64, team: &str) -> k8s_openapi::api::core::v1::Namespace {
+        serde_yaml::from_str(&format!(
+            "apiVersion: v1\nkind: Namespace\nmetadata: {{name: web, generation: {generation}, labels: {{team: {team}}}}}\n"
+        ))
+        .unwrap()
+    }
+
+    /// Spec "Concurrent edit": a Namespace record that changed on the nodes between
+    /// the read for the editor and the write, by generation or only by content, fails
+    /// the edit and sends no Namespace mutation or apply.
+    #[tokio::test]
+    async fn a_namespace_changed_while_editing_is_not_written() {
+        use crate::test_helpers::ssh_mocks::namespace_record;
+        for later in [namespace_v(2, "b"), namespace_v(1, "b")] {
+            let dir = TempDir::new();
+            let read = namespace_record(&namespace_v(1, "a"));
+            let changed = namespace_record(&later);
+            assert_ne!(
+                (&read.manifest_hash, read.generation),
+                (&changed.manifest_hash, changed.generation)
+            );
+            let node = |name: &str| {
+                let mut host = node_state(name).host_info.unwrap();
+                host.system_info.as_mut().unwrap().resources = vec![read.clone()];
+                MockNodeClient::new(name)
+                    .with_host_info(host)
+                    .with_namespaces(vec![changed.clone()])
+            };
+            let (n1, n2) = (node("n1"), node("n2"));
+            let editor = Scripted::new(vec![
+                Box::new(|t| {
+                    assert!(t.contains("team: a"), "{t}");
+                    t.replace("team: a", "team: c")
+                }),
+                Box::new(|t| {
+                    assert!(t.contains("# the object has been modified"), "{t}");
+                    t.to_string()
+                }),
+            ]);
+            let edit = Edit {
+                deps: Nodes::new(vec![n1.clone(), n2.clone()]),
+                editor: Arc::new(editor.clone()),
+            };
+            let mut input = args(&dir, "namespace/web", None);
+            input.namespace = None;
+            let res = edit
+                .edit_with(
+                    input,
+                    Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
+                )
+                .await;
+            let calls = [n1.calls(), n2.calls()].concat();
+            assert!(res.is_err(), "{calls:?}");
+            assert!(calls_of(&calls, "mutate_namespace").is_empty(), "{calls:?}");
+            assert!(applied(&calls).is_empty(), "{calls:?}");
+            for n in [&n1, &n2] {
+                let rows = crate::node_client::NodeClient::namespace_inventory(n, None)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, vec![changed.clone()], "the newer change is kept");
+            }
+            keep_out(&editor.seen()[0].2);
+        }
     }
 }

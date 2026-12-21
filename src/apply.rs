@@ -1,3 +1,4 @@
+use crate::admin_session::AdminSession;
 use crate::config::Config;
 use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
@@ -17,6 +18,7 @@ use serde::Deserialize;
 use serde_yaml::Value;
 use std::error::Error;
 use std::io::Read;
+use std::sync::Arc;
 use std::{fs, io};
 
 #[derive(Debug, Args)]
@@ -77,6 +79,27 @@ impl<D: ApplyDeps> Apply<D> {
         dry_run: bool,
         precondition: Option<Precondition<'_>>,
     ) -> Result<(), SkateError> {
+        Self::apply_checked_with_admin(
+            deps,
+            config,
+            context,
+            resources,
+            dry_run,
+            precondition,
+            Arc::new(AdminSession::for_cli()),
+        )
+        .await
+    }
+
+    pub(crate) async fn apply_checked_with_admin(
+        deps: &D,
+        config: &Config,
+        context: Option<String>,
+        resources: Vec<SupportedResources>,
+        dry_run: bool,
+        precondition: Option<Precondition<'_>>,
+        admin: Arc<AdminSession>,
+    ) -> Result<(), SkateError> {
         // fix up and validate before connecting, so invalid manifests fail early
         let objects: Vec<Result<_, _>> = resources
             .into_iter()
@@ -101,6 +124,7 @@ impl<D: ApplyDeps> Apply<D> {
 
             return Err(anyhow!("some resources were invalid").into());
         }
+        crate::namespace_plan::validate_explicit(&objects)?;
 
         let cluster = config.active_cluster(context)?;
         let ssh_manager = deps.get();
@@ -128,28 +152,40 @@ impl<D: ApplyDeps> Apply<D> {
         )
         .await?;
 
-        if kinds
-            .iter()
-            .any(|k| matches!(k, ResourceType::Ingress | ResourceType::IngressClass))
-        {
-            crate::scheduler::check_ingress_compatibility(&state)?;
-        }
+        let inventory = crate::namespace_plan::Inventory::read(&conns, &state).await;
+        inventory.populate_state(&mut state);
         if let Some(check) = precondition {
+            if kinds.contains(&ResourceType::Namespace) {
+                inventory.require_complete()?;
+            }
             check(&state)?;
         }
 
+        let keep: Vec<_> = objects
+            .iter()
+            .map(|o| (Into::<ResourceType>::into(o), o.name()))
+            .collect();
+        let watch = lease.as_ref().map(|l| l.watch());
+        let stage = crate::namespace_plan::prepare(
+            &conns,
+            &inventory,
+            objects,
+            admin.cluster(&cluster.name),
+            watch.as_ref(),
+            dry_run,
+        )
+        .await;
         if !dry_run {
-            let keep: Vec<_> = objects
-                .iter()
-                .map(|o| (Into::<ResourceType>::into(o), o.name()))
-                .collect();
             crate::tombstones::report(
-                &crate::tombstones::settle(&conns, &state, &kinds, &keep).await,
+                &crate::tombstones::settle(&conns, &state, &kinds, &keep, &stage.blocked).await,
             );
         }
 
-        let scheduler = DefaultScheduler::new().watching(lease.as_ref().map(|l| l.watch()));
-        schedule_resources(&scheduler, &conns, &mut state, objects, dry_run).await
+        let scheduler = DefaultScheduler::with_admin_session(admin).watching(watch);
+        crate::namespace_plan::finish(
+            stage.errors,
+            schedule_resources(&scheduler, &conns, &mut state, stage.objects, dry_run).await,
+        )
     }
 }
 
@@ -230,7 +266,7 @@ mod tests {
     use super::*;
     use crate::config::{Cluster, Node};
     use crate::test_helpers::objects::node_state;
-    use crate::test_helpers::ssh_mocks::{MockNodeClient, MockSshManager};
+    use crate::test_helpers::ssh_mocks::{MockNodeClient, MockSshManager, namespace_record};
     use k8s_openapi::api::batch::v1::{CronJob, CronJobSpec};
     use k8s_openapi::api::core::v1::Service;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -257,7 +293,6 @@ mod tests {
                 default_key: None,
                 deploy_keys: vec![],
                 ingress: Default::default(),
-                policy: None,
                 pinned_id_region: None,
                 nodes: vec![Node {
                     name: "node-1".to_string(),
@@ -319,7 +354,10 @@ mod tests {
         )
         .unwrap();
         for dry_run in [false, true] {
-            let nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host())]);
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_host_info(host()),
+                MockNodeClient::new("n2").with_host_info(host()),
+            ]);
             Apply::apply(
                 &nodes,
                 ApplyArgs {
@@ -340,7 +378,12 @@ mod tests {
                 false => {
                     assert_eq!(ops[0], "take_write_lease", "{ops:?}");
                     assert_eq!(ops[1], "get_node_system_info", "{ops:?}");
-                    assert!(ops.contains(&"apply_resource".to_string()), "{ops:?}");
+                    // The scheduler may place the pod on either node.
+                    let applied = nodes
+                        .current
+                        .iter()
+                        .filter(|node| node.calls().iter().any(|(op, _)| op == "apply_resource"));
+                    assert_eq!(applied.count(), 1, "{ops:?}");
                 }
                 true => assert!(!ops.contains(&"take_write_lease".to_string()), "{ops:?}"),
             }
@@ -354,7 +397,10 @@ mod tests {
         let dir = TempDir::new();
         let host = || node_state("n").host_info.unwrap();
         let mut nodes = Nodes::new(vec![MockNodeClient::new("n1").with_host_info(host())]);
-        nodes.other = vec![MockNodeClient::new("o1").with_host_info(host())];
+        nodes.other = vec![
+            MockNodeClient::new("o1").with_host_info(host()),
+            MockNodeClient::new("o2").with_host_info(host()),
+        ];
         let manifest = dir.path().join("pod.yaml");
         fs::write(
             &manifest,
@@ -374,6 +420,469 @@ mod tests {
         .unwrap();
         assert_eq!(nodes.connected(), vec![OTHER]);
         assert!(nodes.current[0].calls().is_empty());
+    }
+
+    fn grant_namespace(name: &str) -> k8s_openapi::api::core::v1::Namespace {
+        k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                annotations: Some(
+                    [(crate::namespaces::GRANTS.into(), "hostPID: true".into())].into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn secret(name: &str, namespace: &str) -> SupportedResources {
+        SupportedResources::Secret(k8s_openapi::api::core::v1::Secret {
+            metadata: meta(name, namespace),
+            ..Default::default()
+        })
+    }
+
+    async fn apply_to(
+        nodes: &crate::test_helpers::cli_cluster::Nodes,
+        resources: Vec<SupportedResources>,
+        dry_run: bool,
+    ) -> Result<(), SkateError> {
+        use crate::test_helpers::cli_cluster::config_args;
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let args = config_args(&dir, None);
+        let config = Config::load(Some(args.skateconfig)).unwrap();
+        Apply::apply_checked_with_admin(
+            nodes,
+            &config,
+            None,
+            resources,
+            dry_run,
+            None,
+            Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
+        )
+        .await
+    }
+
+    fn node_client(name: &str) -> MockNodeClient {
+        MockNodeClient::new(name).with_host_info(node_state(name).host_info.unwrap())
+    }
+
+    fn calls(client: &MockNodeClient, op: &str) -> Vec<String> {
+        client
+            .calls()
+            .into_iter()
+            .filter_map(|(kind, name)| (kind == op).then_some(name))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn explicit_namespaces_in_later_files_and_list_items_prepare_before_secrets() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let first = dir.path().join("first.yaml");
+        let second = dir.path().join("second.yaml");
+        fs::write(
+            &first,
+            "apiVersion: v1\nkind: Secret\nmetadata: {name: db, namespace: monitor}\n",
+        )
+        .unwrap();
+        fs::write(
+            &second,
+            r#"apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: Secret
+    metadata: {name: tls, namespace: monitor}
+  - apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: monitor
+      annotations:
+        admission.skate.io/grants: "hostPID: true"
+"#,
+        )
+        .unwrap();
+        let resources = read_manifests(vec![
+            first.to_string_lossy().to_string(),
+            second.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+        let nodes = Nodes::new(vec![node_client("n1"), node_client("n2")]);
+        apply_to(&nodes, resources, false).await.unwrap();
+        for node in &nodes.current {
+            let ops = node.calls();
+            let namespace = ops
+                .iter()
+                .position(|(op, arg)| op == "mutate_namespace" && arg == "admin monitor")
+                .unwrap();
+            let secret = ops
+                .iter()
+                .position(|(op, _)| op == "apply_resource")
+                .unwrap();
+            assert!(namespace < secret, "{ops:?}");
+            assert_eq!(calls(node, "mutate_namespace"), ["admin monitor"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_first_use_is_deploy_only_and_includes_cordoned_nodes() {
+        use crate::node_client::NodeClient;
+        use crate::test_helpers::cli_cluster::Nodes;
+        let mut cordoned = node_state("n2").host_info.unwrap();
+        cordoned.system_info.as_mut().unwrap().cordoned = true;
+        let nodes = Nodes::new(vec![
+            node_client("n1"),
+            MockNodeClient::new("n2").with_host_info(cordoned),
+        ]);
+        let resources = vec![secret("db", "new")];
+        apply_to(&nodes, resources.clone(), true).await.unwrap();
+        assert!(
+            nodes
+                .current
+                .iter()
+                .all(|node| calls(node, "mutate_namespace").is_empty())
+        );
+        apply_to(&nodes, resources, false).await.unwrap();
+        for node in &nodes.current {
+            assert_eq!(calls(node, "mutate_namespace"), ["deploy new"]);
+            let records = node.namespace_inventory(None).await.unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(!crate::namespaces::protected(&records[0]));
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_namespace_activation_skips_its_dependents_and_allows_independent_work() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let resources = vec![
+            SupportedResources::Namespace(grant_namespace("monitor")),
+            secret("skip", "monitor"),
+            secret("keep", "web"),
+        ];
+        let nodes = Nodes::new(vec![
+            node_client("n1"),
+            node_client("n2").ignoring_namespace_write("monitor"),
+        ]);
+        let error = apply_to(&nodes, resources, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("n2: expected active revision"), "{error}");
+        for node in &nodes.current {
+            let applied = calls(node, "apply_resource");
+            assert_eq!(applied.len(), 1, "{applied:?}");
+            assert!(applied[0].contains("name: keep"), "{applied:?}");
+        }
+        let error = apply_to(&nodes, vec![secret("skip", "monitor")], false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("n2: missing"), "{error}");
+        assert!(
+            nodes
+                .current
+                .iter()
+                .all(|node| calls(node, "apply_resource").len() == 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_or_failed_admin_preflight_stops_revocation_before_writes() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let row = namespace_record(&grant_namespace("monitor"));
+        let n1 = node_client("n1").with_namespaces(vec![row.clone()]);
+        let n2 = node_client("n2")
+            .with_namespaces(vec![row])
+            .failing_namespace_admin("sudo rejected the password");
+        let plain = SupportedResources::Namespace(k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some("monitor".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for (clients, missing) in [
+            (vec![n1.clone()], true),
+            (vec![n1.clone(), n2.clone()], false),
+        ] {
+            let nodes = Nodes::new(clients);
+            let error = apply_to(&nodes, vec![plain.clone()], false)
+                .await
+                .unwrap_err()
+                .to_string();
+            let expected = if missing {
+                "no connection"
+            } else {
+                "sudo rejected the password"
+            };
+            assert!(error.contains("n2") && error.contains(expected), "{error}");
+        }
+        assert!(calls(&n1, "mutate_namespace").is_empty());
+        assert!(calls(&n2, "mutate_namespace").is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_node_allows_synchronized_namespaces_but_not_new_ones() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let plain = k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some("web".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let n1 = node_client("n1").with_namespaces(vec![namespace_record(&plain)]);
+        // n2 is configured but has no connection.
+        let nodes = Nodes::new(vec![n1.clone()]);
+        if let Err(error) = apply_to(&nodes, vec![secret("db", "web")], false).await {
+            assert!(!error.to_string().contains("Namespace web"), "{error}");
+        }
+        assert!(calls(&n1, "mutate_namespace").is_empty());
+
+        let error = apply_to(&nodes, vec![secret("db", "fresh")], false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Namespace fresh") && error.contains("no connection"),
+            "{error}"
+        );
+        assert!(calls(&n1, "mutate_namespace").is_empty());
+    }
+
+    #[tokio::test]
+    async fn explicit_admin_repair_converges_above_both_copies_and_is_idempotent() {
+        use crate::node_client::NodeClient;
+        use crate::test_helpers::cli_cluster::Nodes;
+        let desired = grant_namespace("monitor");
+        let mut different = desired.clone();
+        different.metadata.generation = Some(7);
+        different
+            .metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(crate::namespaces::GRANTS.into(), "hostIPC: true".into());
+        let nodes = Nodes::new(vec![
+            node_client("n1").with_namespaces(vec![namespace_record(&desired)]),
+            node_client("n2").with_namespaces(vec![namespace_record(&different)]),
+        ]);
+        assert!(
+            apply_to(&nodes, vec![secret("db", "monitor")], false)
+                .await
+                .is_err()
+        );
+        let resources = vec![
+            secret("db", "monitor"),
+            SupportedResources::Namespace(desired.clone()),
+        ];
+        apply_to(&nodes, resources.clone(), false).await.unwrap();
+        apply_to(&nodes, resources, false).await.unwrap();
+        for node in &nodes.current {
+            assert_eq!(calls(node, "mutate_namespace"), ["admin monitor"]);
+            let copy = node.namespace_inventory(None).await.unwrap().pop().unwrap();
+            assert_eq!(copy.generation, 8);
+            assert_eq!(copy.manifest_hash, crate::namespaces::revision(&desired));
+        }
+    }
+
+    async fn apply_with_session(
+        nodes: &crate::test_helpers::cli_cluster::Nodes,
+        resources: Vec<SupportedResources>,
+        dry_run: bool,
+        session: AdminSession,
+    ) -> Result<(), SkateError> {
+        use crate::test_helpers::cli_cluster::config_args;
+        use crate::test_helpers::tempdir::TempDir;
+        let dir = TempDir::new();
+        let args = config_args(&dir, None);
+        let config = Config::load(Some(args.skateconfig)).unwrap();
+        Apply::apply_checked_with_admin(
+            nodes,
+            &config,
+            None,
+            resources,
+            dry_run,
+            None,
+            Arc::new(session),
+        )
+        .await
+    }
+
+    /// An admin transport that answers every sudo command successfully.
+    fn sudo_transport() -> crate::test_helpers::ssh_mocks::MockTransport {
+        let t = crate::test_helpers::ssh_mocks::MockTransport::default();
+        for _ in 0..16 {
+            t.push_events(crate::admin_session::testing::sudo_ok(""));
+        }
+        t
+    }
+
+    fn ops(client: &MockNodeClient) -> Vec<String> {
+        client.calls().into_iter().map(|(op, _)| op).collect()
+    }
+
+    #[tokio::test]
+    async fn a_grant_change_prompts_for_the_password_once_across_all_nodes() {
+        use crate::admin_session::testing::ScriptedPrompt;
+        use crate::test_helpers::cli_cluster::Nodes;
+        let transports = [sudo_transport(), sudo_transport()];
+        let nodes = Nodes::new(vec![
+            node_client("n1").with_admin_transport(transports[0].clone()),
+            node_client("n2").with_admin_transport(transports[1].clone()),
+        ]);
+        let prompt = ScriptedPrompt::new(&["pw"]);
+        apply_with_session(
+            &nodes,
+            vec![SupportedResources::Namespace(grant_namespace("monitor"))],
+            false,
+            prompt.session(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompt.prompts().len(), 1, "{:?}", prompt.prompts());
+        for (node, t) in nodes.current.iter().zip(&transports) {
+            assert_eq!(calls(node, "mutate_namespace"), ["admin monitor"]);
+            // the admin preflight, the write and the activation check all used sudo
+            let commands: Vec<_> = t.calls().into_iter().map(|c| c.command).collect();
+            assert!(
+                commands
+                    .iter()
+                    .any(|c| c.contains("skatelet admin mutate-namespace-v1")),
+                "{commands:?}"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .filter(|c| c.contains("skatelet admin namespace-inventory-v1"))
+                    .count()
+                    >= 2,
+                "{commands:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_in_a_granted_namespace_keeps_its_grants_without_sudo() {
+        use crate::admin_session::testing::ScriptedPrompt;
+        use crate::node_client::NodeClient;
+        use crate::test_helpers::cli_cluster::Nodes;
+        let row = namespace_record(&grant_namespace("monitor"));
+        let nodes = Nodes::new(vec![
+            node_client("n1").with_namespaces(vec![row.clone()]),
+            node_client("n2").with_namespaces(vec![row.clone()]),
+        ]);
+        // no answers: any password prompt fails the apply
+        let prompt = ScriptedPrompt::new(&[]);
+        apply_with_session(
+            &nodes,
+            vec![secret("db", "monitor")],
+            false,
+            prompt.session(),
+        )
+        .await
+        .unwrap();
+        assert!(prompt.prompts().is_empty(), "{:?}", prompt.prompts());
+        assert!(
+            nodes
+                .current
+                .iter()
+                .any(|node| !calls(node, "apply_resource").is_empty())
+        );
+        for node in &nodes.current {
+            assert!(calls(node, "mutate_namespace").is_empty());
+            assert_eq!(
+                calls(node, "namespace_inventory"),
+                ["deploy"],
+                "{:?}",
+                node.calls()
+            );
+            let copy = node.namespace_inventory(None).await.unwrap().pop().unwrap();
+            assert_eq!(copy.generation, row.generation);
+            assert_eq!(copy.manifest_hash, row.manifest_hash);
+            assert!(crate::namespaces::protected(&copy));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_without_the_namespace_protocol_fails_preflight_before_any_write() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let explicit = k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some("fresh".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for resources in [
+            vec![secret("db", "fresh")],
+            vec![
+                secret("db", "fresh"),
+                SupportedResources::Namespace(explicit),
+            ],
+        ] {
+            let nodes = Nodes::new(vec![
+                node_client("n1"),
+                node_client("n2").failing_namespace_inventory(
+                    "invalid or unsupported request: unknown variant `namespace-inventory-v1`",
+                ),
+            ]);
+            let error = apply_to(&nodes, resources, false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("n2: failed to read Namespace inventory")
+                    && error.contains("unsupported request"),
+                "{error}"
+            );
+            for node in &nodes.current {
+                let ops = ops(node);
+                for write in ["mutate_namespace", "apply_resource", "remove_resource"] {
+                    assert!(!ops.contains(&write.to_string()), "{ops:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_checks_and_writes_run_under_the_write_lease() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let explicit = k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some("web".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resources = vec![secret("db", "web"), SupportedResources::Namespace(explicit)];
+        let nodes = Nodes::new(vec![node_client("n1"), node_client("n2")]);
+        apply_to(&nodes, resources.clone(), true).await.unwrap();
+        for node in &nodes.current {
+            let ops = ops(node);
+            assert!(!ops.contains(&"take_write_lease".to_string()), "{ops:?}");
+            assert!(!ops.contains(&"mutate_namespace".to_string()), "{ops:?}");
+        }
+        let nodes = Nodes::new(vec![node_client("n1"), node_client("n2")]);
+        apply_to(&nodes, resources, false).await.unwrap();
+        for node in &nodes.current {
+            let ops = ops(node);
+            let lease = ops.iter().position(|op| op == "take_write_lease").unwrap();
+            let inventory = ops
+                .iter()
+                .position(|op| op == "namespace_inventory")
+                .unwrap();
+            let mutate = ops.iter().position(|op| op == "mutate_namespace").unwrap();
+            assert!(lease < inventory && inventory < mutate, "{ops:?}");
+            assert_eq!(
+                ops.iter().filter(|op| *op == "take_write_lease").count(),
+                1,
+                "{ops:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -487,7 +996,7 @@ mod tests {
             "/examples/prometheus/prometheus.yaml"
         );
         let resources = read_manifests(vec![path.to_string()]).unwrap();
-        assert_eq!(resources.len(), 12);
+        assert_eq!(resources.len(), 13);
         for r in resources {
             let r = r.fixup().unwrap();
             crate::validation::validate_resource_names(&r).unwrap();

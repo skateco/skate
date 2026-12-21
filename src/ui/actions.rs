@@ -973,4 +973,39 @@ mod tests {
             .is_empty()
         );
     }
+
+    /// Task 2.3: the UI refresh reads Namespaces only over the deploy path, never the
+    /// admin inventory, so its snapshot holds no grants; and the UI has no Namespace
+    /// page that could render a record.
+    #[tokio::test]
+    async fn the_ui_refresh_never_reads_namespace_grants() {
+        use crate::get::namespace::tests::{assert_no_grants, granted, redacted};
+        let mut host = crate::test_helpers::objects::node_state("node-1")
+            .host_info
+            .unwrap();
+        host.system_info.as_mut().unwrap().resources = vec![redacted()];
+        let client = MockNodeClient::new("node-1")
+            .with_host_info(host)
+            .with_namespaces(vec![granted()]);
+        let snapshot = std::sync::Arc::new(crate::ui::Snapshots::new("test"));
+        crate::ui::poll_once(&Recording(client.clone()), &config(), "test", &snapshot).await;
+
+        let snap = snapshot.read().unwrap();
+        let state = snap.state.as_ref().expect("the refresh failed");
+        let json = serde_json::to_string(state.as_ref()).unwrap();
+        assert!(json.contains("monitoring"), "{json}");
+        assert_no_grants(&json);
+        for (op, arg) in client.calls() {
+            match op.as_str() {
+                "get_node_system_info" => assert!(arg.starts_with("Redacted"), "{arg}"),
+                "get_node_details" => {}
+                _ => panic!("the UI refresh called {op} {arg}"),
+            }
+        }
+        assert!(
+            Kind::ALL
+                .iter()
+                .all(|k| k.resource_type() != ResourceType::Namespace)
+        );
+    }
 }

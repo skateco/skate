@@ -164,6 +164,8 @@ enum LogSource {
 }
 
 enum Action {
+    Inventory,
+    Namespace(crate::namespaces::Mutation),
     Apply(Vec<SupportedResources>, Option<protocol::Expected>),
     DeleteManifest(Vec<SupportedResources>),
     DeleteNamed {
@@ -268,18 +270,23 @@ fn meta_namespaces(meta: &ObjectMeta, out: &mut BTreeSet<String>) {
 pub(crate) fn resource_namespaces(r: &SupportedResources) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let meta = resource_metadata(r);
+    if matches!(r, SupportedResources::Namespace(_)) {
+        return meta.name.iter().cloned().collect();
+    }
     meta_namespaces(meta, &mut out);
     if let Some(t) = template_metadata(r) {
         meta_namespaces(t, &mut out);
-    }
-    if let SupportedResources::Namespace(_) = r {
-        out.extend(meta.name.clone());
-        out.extend(get_skate_label_value(&meta.labels, &SkateLabels::Name));
     }
     out
 }
 
 fn describe(r: &SupportedResources) -> String {
+    if let SupportedResources::Namespace(ns) = r {
+        return format!(
+            "namespace/{}",
+            ns.metadata.name.as_deref().unwrap_or_default()
+        );
+    }
     let meta = resource_metadata(r);
     let ns = get_skate_label_value(&meta.labels, &SkateLabels::Namespace).unwrap_or_default();
     let name = get_skate_label_value(&meta.labels, &SkateLabels::Name).unwrap_or_default();
@@ -312,6 +319,15 @@ fn prepare_manifest(manifest: &str) -> Result<ManifestPlan, String> {
 fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
     let no_targets = |e: String| (vec![], e);
     match req {
+        Request::NamespaceInventoryV1 {} => Ok(node_action(Action::Inventory)),
+        Request::MutateNamespaceV1 { mutation } => {
+            dns1123_label("name", &mutation.name).map_err(|e| no_targets(e.to_string()))?;
+            Ok(Prepared {
+                targets: vec![format!("namespace/{}", mutation.name)],
+                namespaces: BTreeSet::from([mutation.name.clone()]),
+                action: Action::Namespace(mutation),
+            })
+        }
         Request::Apply {
             manifest,
             prune: _,
@@ -396,6 +412,9 @@ fn prepare(req: Request) -> Result<Prepared, (Vec<String>, String)> {
                 let target = format!("{}/{}/{}", o.kind, o.namespace, o.name);
                 let kind = ResourceType::from_str(&o.kind)
                     .map_err(|_| (vec![target.clone()], format!("unknown kind {:?}", o.kind)))?;
+                if kind == ResourceType::Namespace {
+                    return Err((vec![target], "Namespaces cannot be tombstoned".into()));
+                }
                 dns1123_label("namespace", &o.namespace)
                     .map_err(|e| (vec![target.clone()], e.to_string()))?;
                 dns1123_subdomain("name", &o.name)
@@ -718,6 +737,16 @@ async fn dispatch<D: GatewayDeps>(
     sink: &FrameSink,
 ) -> Result<(), String> {
     match action {
+        Action::Inventory => {
+            let items = super::namespaces::inventory(&deps.get_db(), false)
+                .await
+                .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string(&items).map_err(|e| e.to_string())?;
+            sink.output(Stream::Stdout, json).map_err(|e| e.to_string())
+        }
+        Action::Namespace(request) => super::namespaces::mutate(&deps.get_db(), &request, false)
+            .await
+            .map_err(|e| e.to_string()),
         Action::Apply(resources, expect) => {
             let _locked = match &expect {
                 Some(expected) => {
@@ -1101,6 +1130,55 @@ async fn serve_request<D: GatewayDeps, R: Read>(
     {
         let error = format!("namespace {:?} is reserved for admin operations", ns);
         return (reject(operation, prepared.targets, error), ends_session);
+    }
+
+    // Never let generic replication, a mixed document, or a tombstone bypass
+    // Namespace authorization. The dedicated write rechecks the old copy under lock.
+    let authorization = async {
+        match &prepared.action {
+            Action::Apply(resources, _) | Action::DeleteManifest(resources)
+                if resources
+                    .iter()
+                    .any(|r| matches!(r, SupportedResources::Namespace(_))) =>
+            {
+                anyhow::bail!("use the versioned Namespace operation")
+            }
+            Action::DeleteNamed {
+                target, tombstone, ..
+            } if target.kind == "namespace" => {
+                anyhow::ensure!(
+                    tombstone.is_none() && target.namespace == target.name,
+                    "invalid namespace cleanup or tombstone"
+                );
+                super::namespaces::check_cleanup(&deps.get_db(), &target.name, false).await?;
+            }
+            Action::Namespace(request) => {
+                if let crate::namespaces::Action::Apply(ns) = &request.action {
+                    crate::namespaces::validate(ns)?;
+                    anyhow::ensure!(
+                        ns.metadata.name.as_ref() == Some(&request.name)
+                            && crate::namespaces::grants(ns)?.is_none(),
+                        "Namespace grants require admin access"
+                    );
+                }
+                let inventory = super::namespaces::inventory(&deps.get_db(), false).await?;
+                anyhow::ensure!(
+                    !inventory
+                        .iter()
+                        .any(|i| i.name.name == request.name && crate::namespaces::protected(i)),
+                    "protected Namespace requires admin access"
+                );
+            }
+            _ => {}
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(e) = authorization {
+        return (
+            reject(operation, prepared.targets, e.to_string()),
+            ends_session,
+        );
     }
 
     match &mut prepared.action {

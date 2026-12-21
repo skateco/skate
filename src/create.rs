@@ -101,7 +101,6 @@ impl<D: CreateDeps> Create<D> {
             deploy_keys: vec![],
             name: args.name.clone(),
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![],
         };

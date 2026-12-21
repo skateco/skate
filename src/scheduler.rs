@@ -1641,7 +1641,9 @@ impl DefaultScheduler {
             SupportedResources::ConfigMap(configmap) => Ok(Self::plan_configmap(state, configmap)),
             SupportedResources::Service(service) => Self::plan_service(state, service),
             SupportedResources::ClusterIssuer(issuer) => Self::plan_cluster_issuer(state, issuer),
-            SupportedResources::Namespace(_ns) => todo!(),
+            SupportedResources::Namespace(_) => {
+                Err(anyhow!("Namespaces require the cluster Namespace preparation stage").into())
+            }
             SupportedResources::PersistentVolumeClaim(pvc) => {
                 Self::plan_pvc(state, pvc, &BTreeSet::new())
             }
