@@ -92,55 +92,71 @@ this policy.
 
 ### Ingress metrics
 
-Metrics are off by default. [Upgrade every skatelet](UPGRADING.md#ingress-image-120-and-optional-prometheus-metrics)
-with metrics disabled. Then run `skate create cluster-resources` to install
-ingress image 1.2.0. Copy only the `ingress.metrics` block from the
-[cluster example](examples/prometheus/ingress-metrics.yaml) into your existing
-cluster configuration. Run `skate upgrade node <name>` again for each node
-to install the settings.
+Track request rates, HTTP errors, bandwidth and latency for each site in
+Grafana. Metrics are off by default.
 
-Allow only trusted Prometheus source CIDRs in `allowSourceRanges`. Verify the
-direct peer seen on the node first. NAT may make many clients share a gateway
-address. Restrict access upstream in that case. Forwarded headers and application
-allowlists do not grant access. The endpoint is plaintext HTTP on each node at
-`/metrics` on port 9145 by default. Choose a free port other than 80, 443 or 8999.
+#### Enable metrics
 
-After rollout, check `curl -fsS http://NODE:9145/metrics` from the monitoring
-network and confirm a disallowed peer gets HTTP 403. Uncomment the
-`skate-ingress` job in the [Prometheus example](examples/prometheus/prometheus.yaml),
-replace the addresses and node labels, and reload Prometheus. Scrape every node
-directly so that each target has its own counters. Check that
-`up{job="skate-ingress"}` is 1 for every node.
+1. Leave metrics off while you [upgrade every skatelet](UPGRADING.md#ingress-image-120-and-optional-prometheus-metrics).
+   Then run `skate create cluster-resources` to install ingress image 1.2.0.
+2. Copy the `ingress.metrics` block from the [example](examples/prometheus/ingress-metrics.yaml)
+   into your cluster configuration. Replace the example address with the source
+   address each node sees when Prometheus connects. Use `/32` for one IPv4
+   address or `/128` for one IPv6 address.
+3. Run `skate upgrade node <name>` on each node.
+4. From the Prometheus host or pod, run `curl -fsS http://NODE:9145/metrics`.
+   Replace `NODE` with each node's address. Check that a client outside
+   `allowSourceRanges` gets HTTP 403 on the same address.
 
-In Grafana, import [the dashboard](examples/prometheus/ingress-dashboard.json)
-under Dashboards → New → Import and select the Prometheus data source. Set its
-scrape interval to match Prometheus (30s in the example). Use the node, namespace,
-ingress and host filters to narrow traffic. Scrape health follows only the node
-filter. The dashboard aggregates rates before calculating latency percentiles.
+The endpoint uses plain HTTP. Keep it on a trusted network. If NAT gives
+several clients the same source address, use a firewall to restrict access
+before NAT. Skate checks the direct source IP against the metrics access list.
+It ignores forwarded headers. The list determines whether Skate listens
+on IPv4, IPv6 or both. To change port 9145, set `ingress.metrics.port`
+to a free port other than 80, 443 or 8999.
 
-| Metric | Measurement |
+#### Connect Prometheus and Grafana
+
+1. Uncomment the `skate-ingress` job in the [Prometheus example](examples/prometheus/prometheus.yaml).
+   Set the address, port and node label for each node. Scrape each node
+   directly because each node keeps its own counters.
+2. Reload Prometheus. Run `up{job="skate-ingress"}` in Prometheus.
+   Each node should return `1`. If a node returns `0`, check its target
+   address and repeat the curl test from Prometheus.
+3. In Grafana, set the Prometheus data source's scrape interval to match
+   Prometheus. The example uses `30s`.
+4. Go to **Dashboards → New → Import** and upload the
+   [dashboard JSON](examples/prometheus/ingress-dashboard.json).
+   Open the dashboard and select your data source in the **Prometheus** menu.
+   Filter by node, namespace, Ingress or host. Only the node filter affects
+   scrape health.
+
+#### Read the metrics
+
+| Metric | What it measures |
 | --- | --- |
-| `skate_ingress_requests_total` | Completed main requests by final HTTP `status`, including redirects and denials |
-| `skate_ingress_request_bytes_total` | HTTP bytes received, including headers |
-| `skate_ingress_response_bytes_total` | HTTP bytes sent, including headers |
-| `skate_ingress_request_duration_seconds` | Histogram of elapsed seconds per completed request |
-| `skate_ingress_upstream_duration_seconds` | Histogram of the sum of numeric upstream attempt times per request, in seconds |
+| `skate_ingress_requests_total` | Completed requests by final HTTP status, including redirects and denials |
+| `skate_ingress_request_bytes_total` | Bytes received, including HTTP headers |
+| `skate_ingress_response_bytes_total` | Bytes sent, including HTTP headers |
+| `skate_ingress_request_duration_seconds` | Total time per request, in seconds |
+| `skate_ingress_upstream_duration_seconds` | Time spent waiting for upstream responses, summed across attempts per request, in seconds |
 
-All five carry `namespace`, `ingress` and configured `host`. Only the request
-counter includes `status`. Requests without an upstream time contribute no
-upstream sample. Scrapes, certificate challenges, internal probes and unmatched
-default-server traffic are excluded. Workers synchronize counters about once
-per second. Restarts reset counters. Prometheus retains the history.
+Each metric includes the namespace, Ingress name and configured host.
+Both duration metrics are histograms. Requests without an upstream time
+have no upstream sample. Skate excludes scrapes, certificate challenges,
+internal probes and requests to unknown hosts.
 
-Each enabled node reserves a 16 MiB shared dictionary. In a local test with
-100 sites and one local response status per site, the dictionary used 336 KiB
-including overhead. Proxied traffic creates additional histogram series. Watch
-`nginx_metric_errors_total` for collection failures. Removed sites can retain
-series until restart.
+Counters update about once a second. Restarting ingress resets the counters
+and clears entries for deleted sites. Prometheus keeps the history.
+Each node reserves 16 MiB for metrics. In a test, 100 sites with one local
+response status each used 336 KiB. Proxied requests use more memory.
+Check `nginx_metric_errors_total` for collection errors.
 
-To roll back, remove the scrape job, disable metrics and run
-`skate upgrade node <name>` on every node. Confirm the metrics port has closed
-before reverting to older skatelets or ingress images.
+#### Disable metrics
+
+Remove the scrape job and set `ingress.metrics.enabled` to `false`.
+Run `skate upgrade node <name>` on each node. Before you install an older
+skatelet or ingress image, check that the metrics port is closed on every node.
 
 ### Ingress transport
 

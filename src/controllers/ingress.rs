@@ -29,6 +29,43 @@ pub struct IngressController {
     access_path: std::path::PathBuf,
 }
 
+fn running_container(exec: &dyn ShellExec) -> Result<String, Box<dyn Error>> {
+    let id = exec.exec(
+        "podman",
+        &[
+            "ps",
+            "--filter",
+            "label=skate.io/namespace=skate",
+            "--filter",
+            "label=skate.io/daemonset=nginx-ingress",
+            "-q",
+        ],
+        None,
+    )?;
+    if id.lines().count() != 1 {
+        return Err(anyhow!("expected one running ingress container").into());
+    }
+    Ok(id)
+}
+
+pub(crate) fn check_metrics_support(exec: &dyn ShellExec) -> Result<(), Box<dyn Error>> {
+    let id = running_container(exec)?;
+    exec.exec(
+        "podman",
+        &[
+            "exec",
+            &id,
+            "/usr/local/openresty/bin/resty",
+            "-I",
+            "/usr/local/openresty/nginx/lua",
+            "-e",
+            "require('skate_metrics')",
+        ],
+        None,
+    )?;
+    Ok(())
+}
+
 impl IngressController {
     pub fn new(db: SqlitePool, execer: Box<dyn ShellExec>) -> Self {
         Self::under_root(db, execer, std::path::Path::new("/"))
@@ -143,7 +180,23 @@ impl IngressController {
     pub async fn reconcile(&self, setup: bool) -> Result<(), Box<dyn Error>> {
         let _lock = self.lock().await?;
         self.mark_pending()?;
-        self.activate(None, setup).await?;
+        if setup
+            && !self.root().join("nginx.conf").try_exists()?
+            && list_resources_by_type(&self.db, &ResourceType::Ingress)
+                .await?
+                .is_empty()
+        {
+            // The routes timer installs metrics once the new node starts ingress.
+            if self.access_path.try_exists()?
+                && IngressAccess::load(&self.access_path)?
+                    .metrics
+                    .is_some_and(|m| m.enabled)
+            {
+                return Ok(());
+            }
+        } else {
+            self.activate(None, setup).await?;
+        }
         self.clear_pending()?;
         Ok(())
     }
@@ -158,10 +211,6 @@ impl IngressController {
         if let Some(new) = proposed {
             ingresses.retain(|r| r.name != new.name || r.namespace != new.namespace);
             ingresses.push(new.clone());
-        }
-        if setup && ingresses.is_empty() && !root.join("nginx.conf").try_exists()? {
-            // New nodes are provisioned before the ingress DaemonSet is installed.
-            return Ok(());
         }
         ingresses.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
         let ingresses = ingresses
@@ -198,21 +247,7 @@ impl IngressController {
                 }
             }
         }
-        let id = self.execer.exec(
-            "podman",
-            &[
-                "ps",
-                "--filter",
-                "label=skate.io/namespace=skate",
-                "--filter",
-                "label=skate.io/daemonset=nginx-ingress",
-                "-q",
-            ],
-            None,
-        )?;
-        if id.lines().count() != 1 {
-            return Err(anyhow!("expected one running ingress container").into());
-        }
+        let id = running_container(self.execer.as_ref())?;
         // Retry the stored state if the process exits between activation and commit.
         if proposed.is_some() {
             self.mark_pending()?;
@@ -244,6 +279,13 @@ fn render(
     templates.register_template_string("main", MAIN)?;
     templates.register_template_string("service", SERVICE)?;
     let metrics = access.metrics.as_ref().filter(|m| m.enabled);
+    let listens_on = |ipv6: bool| {
+        metrics.is_some_and(|m| {
+            m.allow_source_ranges
+                .iter()
+                .any(|cidr| cidr.contains(':') == ipv6)
+        })
+    };
     let mut routes = String::new();
     let mut policies: Vec<Vec<String>> = Vec::new();
     let mut domains = Vec::new();
@@ -326,6 +368,7 @@ fn render(
         endpoint
     };
     let mut main = json!({
+        "metricsIPv4": listens_on(false), "metricsIPv6": listens_on(true),
         "metrics": metrics, "resolver":resolver, "policies":policies, "routes":routes,
         "letsEncrypt": {"endpoint":endpoint, "email":email, "allowDomains":le_allow_domains},
     });
@@ -429,7 +472,11 @@ mod tests {
             enabled.generation,
             candidate(9146, "127.0.0.1/32").generation
         );
-        assert_ne!(enabled.generation, candidate(9145, "::1/128").generation);
+        assert!(!enabled.config.contains("listen [::]:9145;"));
+        let ipv6 = candidate(9145, "::1/128");
+        assert!(ipv6.config.contains("listen [::]:9145;"));
+        assert!(!ipv6.config.contains("listen 9145;"));
+        assert_ne!(enabled.generation, ipv6.generation);
     }
 
     #[test]
@@ -724,6 +771,22 @@ mod tests {
             .unwrap();
     }
 
+    // Use a loopback backend and fallback certificates in the isolated container.
+    fn local_backend(mut config: String) -> String {
+        for (original, replacement) in [
+            ("return allowed[domain]", "return false"),
+            ("foo.svc.cluster.skate:80", "127.0.0.1:18080"),
+            ("http {", "http {\n include backend.conf;"),
+        ] {
+            assert!(
+                config.contains(original),
+                "missing test fixture: {original}"
+            );
+            config = config.replace(original, replacement);
+        }
+        config
+    }
+
     #[test]
     fn ingress_metrics_openresty() {
         let local = std::env::var("SKATE_TEST_INGRESS_IMAGE").ok();
@@ -759,8 +822,8 @@ mod tests {
         let mut script =
             String::from("set -eu\nmkdir -p /var/lib/skate/ingress\ncd /var/lib/skate/ingress\n");
         for (file, data) in [
-            ("enabled", enabled.config.as_str()),
-            ("disabled", disabled.config.as_str()),
+            ("enabled", local_backend(enabled.config).as_str()),
+            ("disabled", local_backend(disabled.config).as_str()),
             ("anchors", &enabled.domains),
             ("activate.sh", ACTIVATE),
             (
@@ -772,10 +835,6 @@ mod tests {
                 include_str!("../../images/nginx-ingress/test/metrics.sh"),
             ),
         ] {
-            let data = data
-                .replace("return allowed[domain]", "return false")
-                .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080")
-                .replace("http {", "http {\n include backend.conf;");
             script.push_str(&format!("cat > {file} <<'SKATE_EOF'\n{data}\nSKATE_EOF\n"));
         }
         script.push_str("bash metrics.sh \"$@\"\n");
@@ -856,17 +915,14 @@ mod tests {
             .path = Some("/app".into());
         sites.push(partial);
         let candidate = render(&sites, &IngressAccess::default(), None, "127.0.0.1").unwrap();
-        let config = candidate.config
+        let config = local_backend(candidate.config)
             // Loopback-only test network. Model a public peer for 127.0.0.2,
             // keeping actual IPv4 and IPv6 peer addresses for all other requests.
             .replace("geo $remote_addr ", "geo $test_peer ")
             .replace("listen 80;", "listen 80; listen [::1]:80;")
             .replace("listen 443 ssl default_server;", "listen 443 ssl default_server; listen [::1]:443 ssl default_server;")
-            // Test real SNI with fallback certificates without contacting an ACME CA.
-            .replace("return allowed[domain]", "return false")
             .replace("listen 443 ssl;", "listen 443 ssl; listen [::1]:443 ssl;")
-            .replace("foo.svc.cluster.skate:80", "127.0.0.1:18080")
-            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }\n include backend.conf;");
+            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }");
         for (name, data) in [
             (
                 "backend.conf",

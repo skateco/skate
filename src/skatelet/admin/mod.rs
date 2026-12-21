@@ -92,6 +92,23 @@ async fn setup_node(
     reconfigure: bool,
     exec: Box<dyn crate::exec::ShellExec>,
 ) -> anyhow::Result<()> {
+    // Check before persisting a policy that would break subsequent route updates.
+    let policy = host.path(crate::ingress_access::PATH);
+    if !host.dry_run()
+        && spec.ingress.metrics.as_ref().is_some_and(|m| m.enabled)
+        && host
+            .path(&format!("{VAR_PATH}/ingress/nginx.conf"))
+            .try_exists()?
+        && !crate::ingress_access::IngressAccess::load(&policy)
+            .is_ok_and(|current| current.metrics == spec.ingress.metrics)
+    {
+        crate::controllers::ingress::check_metrics_support(exec.as_ref())
+            .map_err(|e| anyhow!(
+                "{}: cannot enable ingress metrics: {e}. Upgrade all skatelets with metrics disabled, \
+                 then run skate create cluster-resources to install ingress image 1.2.0.",
+                spec.node_name
+            ))?;
+    }
     setup::setup(host, spec, opts).await?;
     if host.dry_run() {
         return Ok(());

@@ -40,7 +40,9 @@ fn metrics_port() -> u16 {
 
 fn metrics<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<IngressMetrics>, D::Error> {
     use serde::de::Error;
-    let mut value = IngressMetrics::deserialize(d)?;
+    let Some(mut value) = Option::<IngressMetrics>::deserialize(d)? else {
+        return Ok(None);
+    };
     if !value.enabled {
         return Ok(Some(value));
     }
@@ -158,6 +160,12 @@ mod tests {
     #[test]
     fn metrics_require_explicit_access() {
         let read = |s: &str| serde_yaml::from_str::<IngressAccess>(&format!("metrics: {{ {s} }}"));
+        assert_eq!(
+            serde_yaml::from_str::<IngressAccess>("metrics: null")
+                .unwrap()
+                .metrics,
+            None
+        );
         let disabled = read("enabled: false, port: 9146").unwrap();
         assert_eq!(disabled.metrics.unwrap().port, 9146);
         let ranges = "allowSourceRanges: ['10.0.0.5/24', '10.0.0.0/24', '::1/128']";

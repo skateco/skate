@@ -208,6 +208,8 @@ data:
       type: prometheus
       access: proxy
       url: http://prometheus.monitoring.svc.cluster.skate:9090
+      jsonData:
+        timeInterval: 30s
       isDefault: true
       editable: false
 ---
