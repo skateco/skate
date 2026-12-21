@@ -54,6 +54,8 @@ with open(os.environ["TEST_COMMANDS"], "a") as out:
 if os.environ.get("TEST_PARTIAL"):
     # Older CLI versions may print an error while still exiting successfully.
     print("node-2: connection timed out", file=sys.stderr)
+if os.environ.get("TEST_STALE"):
+    print("WARNING: config.web: resource on node-2 has generation 3 when latest is 5", file=sys.stderr)
 if os.environ.get("TEST_MALFORMED"):
     print("{invalid")
     sys.exit(0)
@@ -110,6 +112,15 @@ class MigratePolicyTest(unittest.TestCase):
         for unexpected in ("private", "test-key", "staging-host-key", "should-not-export"):
             self.assertNotIn(unexpected, result.stdout)
         self.assertEqual(self.config.read_text(), CONFIG)
+
+    def test_stale_copies_on_other_nodes_do_not_stop_discovery(self):
+        result = self.convert("--context", "production", "--discover",
+                              "--namespace", "empty", "--namespace", "web",
+                              "--namespace", "empty", "--namespace", "monitoring",
+                              TEST_STALE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, EXPECTED.read_text())
+        self.assertIn("has generation 3 when latest is 5", result.stderr)
 
     def test_current_context_then_first_and_explicit_policy_only_without_network(self):
         result = self.convert()

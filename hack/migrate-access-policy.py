@@ -40,6 +40,9 @@ def select_cluster(config, context):
     return matches[0]
 
 
+STALE_COPY = re.compile(r"WARNING: \S+: resource on \S+ has generation \d+ when latest is \d+")
+
+
 def discover(cluster, path):
     # get all excludes Pods and implicit PVCs. Include the default namespace
     # even on a cluster where nothing has been deployed there yet.
@@ -55,6 +58,10 @@ def discover(cluster, path):
             if not line.strip() or line.startswith("warning: Secret values are redacted;"):
                 continue
             if line.startswith("warning: node ") and " has no pinned SSH host key," in line:
+                print(line, file=sys.stderr)
+                continue
+            # An older copy on one node still lists the resource, so no namespace is lost.
+            if STALE_COPY.fullmatch(line):
                 print(line, file=sys.stderr)
                 continue
             raise ValueError(f"possibly incomplete skate get {kind}: {line}")
