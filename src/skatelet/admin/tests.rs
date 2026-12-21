@@ -1021,6 +1021,55 @@ async fn setup_moves_legacy_ipvsmon_units_to_the_shared_sync() {
 }
 
 #[tokio::test]
+async fn ingress_metrics_wait_for_first_install_and_reject_an_old_image() {
+    use crate::test_helpers::exec::RecordingExec;
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    let mut wanted = spec(Distribution::Ubuntu);
+    wanted.ingress = serde_json::from_str(
+        r#"{"metrics":{"enabled":true,"allowSourceRanges":["127.0.0.1/32"]}}"#,
+    )
+    .unwrap();
+    let opts = SetupOptions {
+        db_path: root.path().join("var/lib/skate/db.sqlite"),
+    };
+    let mut host = Host::new(root.path(), &node, false).quiet();
+    let conf = host.path("/var/lib/skate/ingress/nginx.conf");
+    let policy = host.path(crate::ingress_access::PATH);
+    let previous = std::fs::read(&policy).unwrap();
+    std::fs::write(&conf, "events {}").unwrap();
+    let old = RecordingExec::with_responses(&["old"]).fail_on("podman exec old");
+    let err = super::setup_node(&mut host, &wanted, &opts, false, Box::new(old))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ingress image 1.2.0"));
+    assert_eq!(std::fs::read(&policy).unwrap(), previous);
+
+    std::fs::remove_file(conf).unwrap();
+    super::setup_node(
+        &mut host,
+        &wanted,
+        &opts,
+        false,
+        Box::new(RecordingExec::default()),
+    )
+    .await
+    .unwrap();
+    let pending = host.path("/var/lib/skate/ingress/activation.pending");
+    assert!(pending.exists());
+    let exec = RecordingExec::with_responses(&["new", ""]);
+    let db = super::setup::open_db(&opts.db_path).await.unwrap();
+    let controller =
+        crate::controllers::ingress::IngressController::under_root(db, Box::new(exec), root.path());
+    controller.retry_pending().await.unwrap();
+    assert!(!pending.exists());
+    assert!(
+        std::fs::read_to_string(host.path("/var/lib/skate/ingress/nginx.next"))
+            .unwrap()
+            .contains("listen 9145;")
+    );
+}
+
+#[tokio::test]
 async fn ingress_upgrade_requires_activation_but_peer_changes_can_defer_it() {
     use crate::skatelet::database::resource::{Resource, ResourceType, upsert_resource};
     use crate::test_helpers::exec::RecordingExec;

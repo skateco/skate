@@ -455,7 +455,12 @@ impl NodeSpec {
             ],
             disable_units: disable_units.into_iter().map(String::from).collect(),
             policy: policy_for_cluster(cluster)?,
-            ingress: cluster.ingress.clone(),
+            // Preserve disabled preferences in the local config, but keep the
+            // node payload readable by releases predating ingress metrics.
+            ingress: crate::ingress_access::IngressAccess {
+                ranges: cluster.ingress.ranges.clone(),
+                metrics: cluster.ingress.metrics.clone().filter(|m| m.enabled),
+            },
             peers: cluster
                 .nodes
                 .iter()
@@ -1256,6 +1261,23 @@ mod tests {
             let mut s = base.clone();
             mutate(&mut s);
             assert!(s.validate().is_err(), "{name} should be rejected");
+        }
+    }
+
+    #[test]
+    fn node_spec_only_sends_enabled_metrics() {
+        let (mut cluster, node) = cluster();
+        let platform = Platform {
+            arch: "aarch64".into(),
+            distribution: Distribution::Ubuntu,
+        };
+        for enabled in [false, true] {
+            cluster.ingress = serde_json::from_value(serde_json::json!({
+                "metrics": {"enabled":enabled,"allowSourceRanges":["127.0.0.1/32"]}
+            }))
+            .unwrap();
+            let spec = NodeSpec::generate(&cluster, &node, &platform).unwrap();
+            assert_eq!(spec.ingress.metrics.is_some(), enabled);
         }
     }
 

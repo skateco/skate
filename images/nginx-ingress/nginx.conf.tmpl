@@ -110,7 +110,27 @@ http {
     # Retain the idle interval for WebSockets and streaming responses.
     proxy_read_timeout 120s;
 
+    {{#if metrics}}
+    lua_shared_dict skate_metrics 16m;
+    server {
+        {{#if metricsIPv4}}listen {{metrics.port}};{{/if}}
+        {{#if metricsIPv6}}listen [::]:{{metrics.port}};{{/if}}
+        access_log off;
+        location = /metrics {
+            {{#each metrics.allowSourceRanges}}
+            allow {{this}};
+            {{/each}}
+            deny all;
+            content_by_lua_block { require("skate_metrics").collect() }
+        }
+        location / { return 404; }
+    }
+    {{/if}}
+
     init_by_lua_block {
+        {{#if metrics}}
+        require("skate_metrics")
+        {{/if}}
         auto_ssl = (require "resty.auto-ssl").new()
     {{#if letsEncrypt.endpoint }}
         auto_ssl:set("ca", "{{letsEncrypt.endpoint}}")
@@ -136,6 +156,9 @@ http {
 
     init_worker_by_lua_block {
         auto_ssl:init_worker()
+        {{#if metrics}}
+        require("skate_metrics").init()
+        {{/if}}
     }
 
     server {

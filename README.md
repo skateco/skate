@@ -90,6 +90,74 @@ its clients appear private. Preserve source addresses or enforce restrictions at
 that upstream boundary. Direct connections to NodePorts or host ports are outside
 this policy.
 
+### Ingress metrics
+
+Track request rates, HTTP errors, bandwidth and latency for each site in
+Grafana. Metrics are off by default.
+
+#### Enable metrics
+
+1. Leave metrics off while you [upgrade every skatelet](UPGRADING.md#ingress-image-120-and-optional-prometheus-metrics).
+   Then run `skate create cluster-resources` to install ingress image 1.2.0.
+2. Copy the `ingress.metrics` block from the [example](examples/prometheus/ingress-metrics.yaml)
+   into your cluster configuration. Replace the example address with the source
+   address each node sees when Prometheus connects. Use `/32` for one IPv4
+   address or `/128` for one IPv6 address.
+3. Run `skate upgrade node <name>` on each node.
+4. From the Prometheus host or pod, run `curl -fsS http://NODE:9145/metrics`.
+   Replace `NODE` with each node's address. Check that a client outside
+   `allowSourceRanges` gets HTTP 403 on the same address.
+
+The endpoint uses plain HTTP. Keep it on a trusted network. If NAT gives
+several clients the same source address, use a firewall to restrict access
+before NAT. Skate checks the direct source IP against the metrics access list.
+It ignores forwarded headers. The list determines whether Skate listens
+on IPv4, IPv6 or both. To change port 9145, set `ingress.metrics.port`
+to a free port other than 80, 443 or 8999.
+
+#### Connect Prometheus and Grafana
+
+1. Uncomment the `skate-ingress` job in the [Prometheus example](examples/prometheus/prometheus.yaml).
+   Set the address, port and node label for each node. Scrape each node
+   directly because each node keeps its own counters.
+2. Reload Prometheus. Run `up{job="skate-ingress"}` in Prometheus.
+   Each node should return `1`. If a node returns `0`, check its target
+   address and repeat the curl test from Prometheus.
+3. In Grafana, set the Prometheus data source's scrape interval to match
+   Prometheus. The example uses `30s`.
+4. Go to **Dashboards → New → Import** and upload the
+   [dashboard JSON](examples/prometheus/ingress-dashboard.json).
+   Open the dashboard and select your data source in the **Prometheus** menu.
+   Filter by node, namespace, Ingress or host. Only the node filter affects
+   scrape health.
+
+#### Read the metrics
+
+| Metric | What it measures |
+| --- | --- |
+| `skate_ingress_requests_total` | Completed requests by final HTTP status, including redirects and denials |
+| `skate_ingress_request_bytes_total` | Bytes received, including HTTP headers |
+| `skate_ingress_response_bytes_total` | Bytes sent, including HTTP headers |
+| `skate_ingress_request_duration_seconds` | Total time per request, in seconds |
+| `skate_ingress_upstream_duration_seconds` | Time spent waiting for upstream responses, summed across attempts per request, in seconds |
+
+Each metric includes the namespace, Ingress name and configured host.
+Both duration metrics are histograms. Requests without an upstream time
+have no upstream sample. Skate excludes scrapes, certificate challenges,
+internal probes and requests to unknown hosts.
+
+Counters update about once a second. Restarting ingress resets the counters
+and clears entries for deleted sites. Prometheus keeps the history.
+Each node reserves 16 MiB for metrics. In a test, 100 sites with one local
+response status each used 336 KiB. Proxied requests use more memory.
+Check `nginx_metric_errors_total` for collection errors.
+
+#### Disable metrics
+
+Remove the scrape job and set `ingress.metrics.enabled` to `false`.
+Run `skate upgrade node <name>` on each node. Before you install an older
+skatelet or ingress image, check that the metrics port is closed on every node.
+
 ### Ingress transport
 
 HTTPS requires TLS 1.2 or 1.3 and a configured DNS name sent using Server Name
@@ -98,9 +166,9 @@ TLS 1.2 requires ECDHE with AES-GCM or ChaCha20-Poly1305.
 A request for a different host on that connection receives HTTP 421. Clients
 connecting to a specific node should still use the site's DNS name in the URL.
 
-Follow the [upgrade order](UPGRADING.md#ingress-image-106-to-111--enable-hybrid-tls-13) before replacing the ingress image. Upgrade every skatelet first.
+Follow the [upgrade order](UPGRADING.md#upgrade-ingress-and-verify-hybrid-tls-13) before replacing the ingress image. Upgrade every skatelet first.
 
-With the 1.1.1 ingress image, TLS 1.3 prefers `X25519MLKEM768`. It combines
+With ingress image 1.1.1 or later, TLS 1.3 prefers `X25519MLKEM768`. It combines
 X25519 and ML-KEM-768 for key exchange when the client supports both. Clients
 without hybrid support can still negotiate conventional ECDHE. TLS 1.2 and
 conventional TLS 1.3 sessions do not gain post-quantum protection. Certificate

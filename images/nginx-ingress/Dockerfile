@@ -22,6 +22,9 @@ RUN "$RESTY_ROOT/openssl3/bin/openssl" list -tls-groups | grep -qw X25519MLKEM76
     mkdir -p /etc/dehydrated && \
     echo "OCSP_MUST_STAPLE=\"no\"" > /etc/dehydrated/config
 
+RUN luarocks install nginx-lua-prometheus 0.20260912-1 && \
+    "$RESTY_ROOT/bin/resty" -e 'assert(require("prometheus").init)'
+
 COPY docker_entrypoint.sh /docker_entrypoint.sh
 
 COPY error.html tls-groups.conf /etc/nginx-ingress/

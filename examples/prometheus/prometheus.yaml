@@ -72,6 +72,16 @@ data:
       static_configs:
       - targets: [localhost:9090]
 
+    # After enabling ingress metrics, uncomment and match the node targets below.
+    # - job_name: skate-ingress
+    #   static_configs:
+    #   - targets: [192.168.1.216:9145]
+    #     labels: {node: slop}
+    #   - targets: [192.168.1.119:9145]
+    #     labels: {node: slim}
+    #   - targets: [192.168.1.107:9145]
+    #     labels: {node: flim}
+
     - job_name: node
       static_configs:
       # host address of each node
@@ -198,6 +208,8 @@ data:
       type: prometheus
       access: proxy
       url: http://prometheus.monitoring.svc.cluster.skate:9090
+      jsonData:
+        timeInterval: 30s
       isDefault: true
       editable: false
 ---
