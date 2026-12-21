@@ -1,0 +1,206 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: reports
+  namespace: goaccess
+spec:
+  storageClassName: skate-local
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: analytics
+  namespace: goaccess
+data:
+  vector.yaml: |
+    data_dir: /tmp
+    sources:
+      agents:
+        type: vector
+        address: 0.0.0.0:6000
+    transforms:
+      receipt:
+        type: remap
+        inputs: [agents]
+        source: |
+          .received_day = format_timestamp!(now(), format: "%F", timezone: "UTC")
+    sinks:
+      files:
+        type: file
+        inputs: [receipt]
+        path: /data/incoming/{{ received_day }}.json
+        idle_timeout_secs: 30
+        encoding:
+          codec: json
+          only_fields: [time, host, client, method, path, status, bytes, duration, referer, agent]
+  goaccess.conf: |
+    log-format {"time":"%x","host":"%v","client":"%h","method":"%m","path":"%U","status":"%s","bytes":"%b","duration":"%T","referer":"%R","agent":"%u"}
+    datetime-format %Y-%m-%dT%H:%M:%S%z
+    concat-vhost-req true
+    ignore-panel HOSTS
+    ignore-crawlers true
+    static-file .css
+    static-file .js
+    static-file .png
+    static-file .jpg
+    static-file .jpeg
+    static-file .gif
+    static-file .svg
+    static-file .ico
+    static-file .webp
+    static-file .woff
+    static-file .woff2
+    static-file .avif
+  report.sh: |
+    #!/bin/sh
+    set -eu
+    export TZ=UTC
+    cd /data
+    if [ "${1:-}" != once ]; then
+      trap 'exit 0' TERM INT
+      while :; do
+        start=$(date +%s)
+        sh "$0" once || echo "GoAccess refresh failed. Check input, configuration and free space." >&2
+        delay=$((start + 60 - $(date +%s)))
+        sleep "$((delay > 0 ? delay : 1))" &
+        wait "$!"
+      done
+    fi
+
+    mkdir -p incoming expired
+    # Finish a move interrupted before truncation. Keep the inode reserved.
+    for file in expired/*.json; do
+      if [ -s "$file" ]; then : > "$file"; fi
+    done
+
+    now=$(date +%s)
+    [ "$INPUT_DAYS" -ge 1 ] && [ "$HISTORY_DAYS" -ge 1 ] || exit 1
+    cutoff=$(date -u -d "@$((now - 86400 * INPUT_DAYS))" +%Y%m%d)
+    set --
+    for file in incoming/????-??-??.json; do
+      [ -s "$file" ] || continue
+      # Wait for the writer to finish a split line.
+      [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || continue
+      set -- "$@" "$file"
+    done
+    [ "$#" -gt 0 ] || exit 0
+
+    # Stage a complete database. Recover the previous one if interrupted during swap.
+    if [ ! -d db ] && [ -d previous ]; then mv previous db; fi
+    rm -rf next previous
+    mkdir next
+    if [ -d db ]; then
+      cp -R db/. next/
+      set -- --restore "$@"
+    fi
+    trap 'rm -f invalid.tmp errors.tmp' EXIT
+    : > invalid.tmp
+    # Records are already sanitised, so GoAccess errors are safe to log.
+    if ! goaccess -p /config/goaccess.conf --no-progress --num-tests=0 --keep-last="$HISTORY_DAYS" \
+      --db-path=next --persist --invalid-requests=invalid.tmp -o html "$@" > report.tmp 2> errors.tmp; then
+      head -n 5 errors.tmp >&2
+      exit 1
+    fi
+    # Skip invalid records. Keeping them would block every later refresh.
+    invalid=$(wc -l < invalid.tmp)
+    if [ "$invalid" -gt 0 ]; then echo "GoAccess skipped $invalid invalid records." >&2; fi
+    tail -c 32 report.tmp | grep -q "</html>"
+    if [ -d db ]; then mv db previous; fi
+    mv next db
+    mv report.tmp index.html
+    rm -rf previous
+
+    # Only retire complete inputs from this run. Allow more than the sink's
+    # idle timeout after the last write, even at the UTC day boundary.
+    for file do
+      [ "$file" != --restore ] || continue
+      name=${file#incoming/}
+      day=$(echo "${name%.json}" | tr -d -)
+      [ "$day" -le "$cutoff" ] || continue
+      [ "$(stat -c %Y "$file")" -lt "$((now - 120))" ] || continue
+      mv "$file" "expired/$name"
+      : > "expired/$name"
+    done
+  nginx.conf: |
+    events {}
+    http {
+      access_log off;
+      server {
+        listen 8080;
+        location = / {
+          root /data;
+          try_files /index.html =404;
+          default_type text/html;
+          add_header Cache-Control "private, no-store";
+        }
+        location / { return 404; }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analytics
+  namespace: goaccess
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app.kubernetes.io/name: analytics}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: analytics}
+    spec:
+      securityContext: {runAsUser: 0, runAsGroup: 0}
+      containers:
+      - name: receiver
+        image: docker.io/timberio/vector:0.64.0-debian@sha256:1f0ce3c49f5638c500967fb377750e5cc01b35bfa83a552b2df2e86084c61cb8
+        command: ["/usr/bin/vector", "--config", "/config/vector.yaml"]
+        ports: [{containerPort: 6000}]
+        volumeMounts:
+        - {name: config, mountPath: /config, readOnly: true}
+        - {name: store, mountPath: /data}
+      - name: report
+        image: docker.io/allinurl/goaccess:1.13.1@sha256:b0f7250bfbee86f96a11d16902b4d59c6e5ac5e84f34ac548c8bf5aa6159dfdb
+        command: ["/bin/sh", "/config/report.sh"]
+        env:
+        - {name: HISTORY_DAYS, value: "90"}
+        - {name: INPUT_DAYS, value: "2"}
+        volumeMounts:
+        - {name: config, mountPath: /config, readOnly: true}
+        - {name: store, mountPath: /data}
+      - name: web
+        image: docker.io/library/nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+        command: ["nginx", "-c", "/config/nginx.conf", "-g", "daemon off;"]
+        ports: [{containerPort: 8080}]
+        volumeMounts:
+        - {name: config, mountPath: /config, readOnly: true}
+        - {name: store, mountPath: /data, readOnly: true}
+      volumes:
+      - name: config
+        configMap: {name: analytics}
+      - name: store
+        persistentVolumeClaim: {claimName: reports}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: receiver
+  namespace: goaccess
+spec:
+  selector: {app.kubernetes.io/name: analytics}
+  ports: [{port: 6000, targetPort: 6000, protocol: TCP}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dashboard
+  namespace: goaccess
+spec:
+  selector: {app.kubernetes.io/name: analytics}
+  ports: [{port: 8080, targetPort: 8080, protocol: TCP}]

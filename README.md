@@ -178,6 +178,12 @@ Remove the scrape job and set `ingress.metrics.enabled` to `false`.
 Run `skate upgrade node <name>` on each node. Before you install an older
 skatelet or ingress image, check that the metrics port is closed on every node.
 
+### Website traffic
+
+Use the [GoAccess example](examples/goaccess/README.md) to see popular URLs,
+referring sites and estimated daily visitors across nodes. It reads ingress
+logs from journald. Check the example's access requirements before installing it.
+
 ### Ingress transport
 
 HTTPS requires TLS 1.2 or 1.3 and a configured DNS name sent using Server Name
