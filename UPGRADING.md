@@ -23,21 +23,37 @@ node upgrades before you change other cluster settings or add nodes.
 - **Access logs** — Use `remote_addr` for the direct peer. The log no longer
   includes the client-supplied `http_x_forwarded_for` field.
 
-### Private ingress by default
+### Ingress classes
 
-**Existing routes become private on upgrade** unless explicitly allowed.
-Skatelet rebuilds routes from stored manifests. Previously ignored
-`nginx.ingress.kubernetes.io/whitelist-source-range` annotations now override
-the cluster default. Fix empty lists and invalid CIDRs before upgrading.
+**Drain every node before upgrading.** No access settings are migrated.
+Remove `ingress.defaultAllowSourceRanges` from the cluster configuration
+before using the new CLI. Keep `ingress.metrics` as configured.
+The Ingress annotation `nginx.ingress.kubernetes.io/whitelist-source-range`
+is ignored. Recreate any narrower policy as an [IngressClass](README.md#ingress-source-ranges).
 
-To keep selected sites public, [annotate those Ingresses](README.md#ingress-source-ranges)
-before upgrading. For a public cluster default, update
-the cluster entry in `~/.skate/config.yaml` as shown below.
+Review the stored Ingresses first. Previously ignored `spec.ingressClassName`
+values now take effect. In particular, `external` initially allows everyone.
+An omitted name selects `internal`. Sites without a valid class deny application
+access until the policy exists. Every node must run the matching skatelet
+before applying classes or Ingresses.
 
-```yaml
-ingress:
-  defaultAllowSourceRanges: ["0.0.0.0/0", "::/0"]
-```
+After upgrading all nodes, run `skate create cluster-resources`. On an empty
+class inventory it previews the stored routes and requests confirmation before
+initializing classes. Review the ranges on every node. Unknown names such as
+`nginx` remain denied until corrected or defined. For unattended setup after
+reviewing these effects, pass `--accept-ingress-classes` to `skate create
+cluster-resources` or `skate create node`. This still prints the preview.
+
+Repeated provisioning keeps edited classes. If initialization was interrupted,
+review the [initial class manifests](examples/ingress-classes-defaults.yaml).
+Only if both original policies are intended, run
+`skate apply -f examples/ingress-classes-defaults.yaml`. This makes `external`
+public. For edited policies, reapply your own manifests instead. Retry
+`skate create cluster-resources` once the class copies agree.
+
+Verify `skate get ingressclass`, `skate get ingress` and actual requests from
+allowed and denied clients on each node before restoring traffic. Keep nodes
+isolated during rollback until you have verified the older policy independently.
 
 ### Ingress image 1.2.0 and optional Prometheus metrics
 
@@ -52,14 +68,12 @@ verify the listener is closed. Earlier images lack the required Lua modules.
 1. Install the matching CLI. Back up Ingress manifests and each node's
    `/var/lib/skate/ingress/`. Keep unupgraded nodes out of public traffic.
 2. Keep the current image running. Run `skate upgrade node <name>` one node at a time.
-   Review the reported source ranges. Verify allowed and denied clients on
-   ports 80 and 443, redirects, certificates and WebSockets before restoring
-   traffic. If an upgrade fails, keep the node isolated, fix the error and retry.
+   Expect missing classes to deny application access until initialization. If an upgrade fails, keep the node isolated, fix the error and retry.
 3. After you upgrade all nodes, including cordoned nodes, run
    `skate create cluster-resources`. The CLI lists any nodes that block the
    upgrade. This command installs ingress 1.2.0 and reapplies CoreDNS on all
    nodes. Connections may drop. `skate create node` also applies these resources.
-4. Verify each node with OpenSSL 3.5 or newer. Replace the IP and hostname below.
+4. Apply the intended policies and verify allowed and denied requests on both ports, redirects, WebSockets and certificates. Verify each node with OpenSSL 3.5 or newer. Replace the IP and hostname below.
 
 ```sh
 openssl s_client -connect 192.0.2.1:443 -servername site.example.org \

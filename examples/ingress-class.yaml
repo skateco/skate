@@ -1,0 +1,8 @@
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: vpn
+  annotations:
+    skate.io/allow-source-ranges: "10.13.13.0/24,fd00:13::/64"
+spec:
+  controller: skate.io/ingress

@@ -136,7 +136,7 @@ pub struct GetObjectArgs {
         long,
         short = 'A',
         conflicts_with = "namespace",
-        long_help = "List resources in every namespace except skate's internal `skate` namespace. This is the default without -n; `get all` also lists StorageClasses and ClusterIssuers."
+        long_help = "List resources in every namespace except skate's internal `skate` namespace. This is the default without -n; `get all` also lists StorageClasses, IngressClasses and ClusterIssuers."
     )]
     pub(crate) all_namespaces: bool,
     #[arg(
@@ -175,6 +175,8 @@ pub enum GetCommands {
     Node(GetObjectArgs),
     #[command()]
     Ingress(GetObjectArgs),
+    #[command(alias = "ingressclasses")]
+    Ingressclass(GetObjectArgs),
     #[command(alias("cronjobs"))]
     Cronjob(GetObjectArgs),
     #[command(alias("secrets"))]
@@ -186,7 +188,7 @@ pub enum GetCommands {
     #[command(aliases(["pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]))]
     Pvc(GetObjectArgs),
     /// Every resource kind `skate apply` takes, except Pods: Deployments, StatefulSets, DaemonSets,
-    /// CronJobs, Services, Ingresses, Secrets, ConfigMaps, PVCs, StorageClasses and
+    /// CronJobs, Services, Ingresses, Secrets, ConfigMaps, PVCs, StorageClasses, IngressClasses and
     /// ClusterIssuers.
     /// With `-o yaml --neat`, the output can be applied again.
     #[command()]
@@ -215,6 +217,16 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
             }
             GetCommands::Daemonset(args) => self.get_daemonsets(global_args, args).await,
             GetCommands::Node(args) => self.get_nodes(global_args, args).await,
+            GetCommands::Ingressclass(mut args) => {
+                args.namespace = Some("skate".into());
+                self.get_objects(
+                    ResourceType::IngressClass,
+                    global_args,
+                    args,
+                    &ResourceLister::<ingress::ClassListItem>::new(),
+                )
+                .await
+            }
             GetCommands::Ingress(args) => self.get_ingress(global_args, args).await,
             GetCommands::Cronjob(args) => self.get_cronjobs(global_args, args).await,
             GetCommands::Secret(args) => self.get_secrets(global_args, args).await,

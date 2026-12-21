@@ -202,6 +202,12 @@ pub enum ResourceType {
     StatefulSet,
     #[strum(serialize = "ingress", to_string = "ingress")]
     Ingress,
+    #[strum(
+        serialize = "ingressclasses",
+        serialize = "ingressclass",
+        to_string = "ingressclass"
+    )]
+    IngressClass,
     #[strum(serialize = "cronjobs", serialize = "cronjob", to_string = "cronjob")]
     CronJob,
     #[strum(serialize = "secrets", serialize = "secret", to_string = "secret")]
@@ -279,6 +285,8 @@ mod tests {
                 "persistentvolumeclaims",
                 ResourceType::PersistentVolumeClaim,
             ),
+            ("IngressClass", ResourceType::IngressClass),
+            ("ingressclasses", ResourceType::IngressClass),
             ("StorageClass", ResourceType::StorageClass),
             ("storageclasses", ResourceType::StorageClass),
             ("sc", ResourceType::StorageClass),

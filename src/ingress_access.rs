@@ -1,20 +1,64 @@
 use anyhow::{Context, ensure};
 use ipnet::IpNet;
-use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/etc/skate/ingress.json";
-pub const ANNOTATION: &str = "nginx.ingress.kubernetes.io/whitelist-source-range";
+pub const ANNOTATION: &str = "skate.io/allow-source-ranges";
+pub const FEATURE: &str = "ingress-classes-v1";
+pub const INTERNAL: &str = "internal";
+pub const EXTERNAL: &str = "external";
 
-#[derive(Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
+pub fn selected(ingress: &Ingress) -> &str {
+    ingress
+        .spec
+        .as_ref()
+        .and_then(|s| s.ingress_class_name.as_deref())
+        .unwrap_or(INTERNAL)
+}
+
+pub fn ranges(class: &IngressClass) -> anyhow::Result<Vec<String>> {
+    ensure!(
+        class.spec.as_ref().and_then(|s| s.controller.as_deref()) == Some("skate.io/ingress"),
+        "IngressClass spec.controller must be skate.io/ingress"
+    );
+    let value = class
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(ANNOTATION))
+        .with_context(|| format!("IngressClass requires {ANNOTATION}"))?;
+    parse(value.split(','), ANNOTATION)
+}
+
+pub fn deletable(name: &str) -> anyhow::Result<()> {
+    ensure!(
+        !matches!(name, INTERNAL | EXTERNAL),
+        "IngressClass {name} is protected"
+    );
+    Ok(())
+}
+
+pub fn defaults() -> [IngressClass; 2] {
+    [
+        (INTERNAL, private_ranges().join(",")),
+        (EXTERNAL, "0.0.0.0/0,::/0".into()),
+    ]
+    .map(|(name, value)| {
+        let mut class = IngressClass::default();
+        class.metadata.name = Some(name.into());
+        class.metadata.annotations = Some([(ANNOTATION.into(), value)].into());
+        class.spec = Some(k8s_openapi::api::networking::v1::IngressClassSpec {
+            controller: Some("skate.io/ingress".into()),
+            ..Default::default()
+        });
+        class
+    })
+}
+
+#[derive(Default, Clone, Debug, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngressAccess {
-    #[serde(
-        rename = "defaultAllowSourceRanges",
-        default = "private_ranges",
-        deserialize_with = "deserialize_ranges"
-    )]
-    pub ranges: Vec<String>,
     #[serde(
         default,
         deserialize_with = "metrics",
@@ -72,24 +116,6 @@ fn private_ranges() -> Vec<String> {
     .to_vec()
 }
 
-impl Default for IngressAccess {
-    fn default() -> Self {
-        Self {
-            ranges: private_ranges(),
-            metrics: None,
-        }
-    }
-}
-
-fn deserialize_ranges<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let values = Vec::<String>::deserialize(d)?;
-    parse(
-        values.iter().map(String::as_str),
-        "ingress.defaultAllowSourceRanges",
-    )
-    .map_err(serde::de::Error::custom)
-}
-
 fn parse<'a>(values: impl Iterator<Item = &'a str>, field: &str) -> anyhow::Result<Vec<String>> {
     let mut ranges = Vec::new();
     for value in values {
@@ -106,21 +132,6 @@ fn parse<'a>(values: impl Iterator<Item = &'a str>, field: &str) -> anyhow::Resu
 }
 
 impl IngressAccess {
-    pub fn resolve(&self, ingress: &Ingress) -> anyhow::Result<Vec<String>> {
-        match ingress
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(ANNOTATION))
-        {
-            Some(value) => parse(value.split(','), ANNOTATION),
-            None => parse(
-                self.ranges.iter().map(String::as_str),
-                "ingress.defaultAllowSourceRanges",
-            ),
-        }
-    }
-
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let bytes = std::fs::read(path).with_context(|| {
             format!(
@@ -128,7 +139,12 @@ impl IngressAccess {
                 path.display()
             )
         })?;
-        Ok(serde_json::from_slice(&bytes)?)
+        // An old settings file can outlive the binary until setup replaces it.
+        let mut settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if let Some(obj) = settings.as_object_mut() {
+            obj.remove("defaultAllowSourceRanges");
+        }
+        Ok(serde_json::from_value(settings)?)
     }
 }
 
@@ -153,7 +169,7 @@ mod tests {
         assert_eq!(&IngressAccess::load(&path).unwrap(), access);
         assert_eq!(
             serde_json::to_value(IngressAccess::default()).unwrap(),
-            serde_json::json!({"defaultAllowSourceRanges": private_ranges()})
+            serde_json::json!({})
         );
     }
 
@@ -189,37 +205,40 @@ mod tests {
     }
 
     #[test]
-    fn ingress_defaults_and_overrides() {
-        let mut route = Ingress::default();
-        let private = IngressAccess::default();
-        assert_eq!(private.resolve(&route).unwrap().len(), 6);
-        let public: IngressAccess =
-            serde_yaml::from_str("defaultAllowSourceRanges: ['0.0.0.0/0','::/0']").unwrap();
-        assert_eq!(public.resolve(&route).unwrap(), ["0.0.0.0/0", "::/0"]);
-        for (value, expected) in [
-            (" 10.1.1.2/24,10.1.1.0/24 ", vec!["10.1.1.0/24"]),
-            ("::/0, 0.0.0.0/0", vec!["0.0.0.0/0", "::/0"]),
-        ] {
-            route.metadata.annotations = Some([(ANNOTATION.into(), value.into())].into());
-            assert_eq!(public.resolve(&route).unwrap(), expected);
-            assert_eq!(private.resolve(&route).unwrap(), expected);
+    fn recovery_manifests_match_initial_class_policies() {
+        let classes = serde_yaml::Deserializer::from_str(include_str!(
+            "../examples/ingress-classes-defaults.yaml"
+        ))
+        .map(|doc| IngressClass::deserialize(doc).unwrap())
+        .collect::<Vec<_>>();
+        assert_eq!(classes, defaults());
+    }
+
+    #[test]
+    fn class_policy() {
+        let [mut class, external] = defaults();
+        assert_eq!(ranges(&class).unwrap(), private_ranges());
+        assert_eq!(ranges(&external).unwrap(), ["0.0.0.0/0", "::/0"]);
+        for name in [INTERNAL, EXTERNAL] {
+            assert!(deletable(name).is_err());
         }
-        for bad in [
-            "",
-            " ",
-            "10.0.0.0/8,",
-            "0.0.0.0/0,::/129",
-            "1.2.3.4",
-            "10.0.0.0/8;",
-        ] {
-            route.metadata.annotations = Some([(ANNOTATION.into(), bad.into())].into());
-            assert!(public.resolve(&route).is_err());
+        assert!(deletable("vpn").is_ok());
+        assert_eq!(selected(&Ingress::default()), INTERNAL);
+        for bad in ["", " ", "10.0.0.0/8,", "::/129", "10.0.0.0"] {
+            class.metadata.annotations = Some([(ANNOTATION.into(), bad.into())].into());
+            assert!(ranges(&class).is_err());
         }
-        for bad in ["null", "[]", "['']", "['::/0','10.0.0.0/33']"] {
-            assert!(
-                serde_yaml::from_str::<IngressAccess>(&format!("defaultAllowSourceRanges: {bad}"))
-                    .is_err()
-            );
-        }
+        class.metadata.annotations =
+            Some([(ANNOTATION.into(), " 10.1.1.2/24,10.1.1.0/24,::1/128".into())].into());
+        assert_eq!(ranges(&class).unwrap(), ["10.1.1.0/24", "::1/128"]);
+        class.metadata.annotations = None;
+        assert!(ranges(&class).is_err());
+        class.spec = None;
+        assert!(
+            ranges(&class)
+                .unwrap_err()
+                .to_string()
+                .contains("controller")
+        );
     }
 }

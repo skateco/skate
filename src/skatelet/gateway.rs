@@ -226,6 +226,7 @@ fn resource_metadata(r: &SupportedResources) -> &ObjectMeta {
         SupportedResources::ClusterIssuer(r) => &r.metadata,
         SupportedResources::Namespace(r) => &r.metadata,
         SupportedResources::PersistentVolumeClaim(r) => &r.metadata,
+        SupportedResources::IngressClass(r) => &r.metadata,
         SupportedResources::StorageClass(r) => &r.metadata,
     }
 }

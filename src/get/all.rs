@@ -133,6 +133,7 @@ impl Section {
 /// The rank `skate apply` schedules a kind in (`SupportedResources::apply_rank`).
 fn apply_rank(t: &ResourceType) -> u8 {
     let sample = match t {
+        ResourceType::IngressClass => SupportedResources::IngressClass(Default::default()),
         ResourceType::StorageClass => SupportedResources::StorageClass(Default::default()),
         ResourceType::PersistentVolumeClaim => {
             SupportedResources::PersistentVolumeClaim(Default::default())
@@ -235,6 +236,16 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             namespace: Some(STORAGE_CLASS_NAMESPACE.to_string()),
             ..args.clone()
         };
+        sections.push(Section::new(
+            "ingressclasses",
+            ResourceType::IngressClass,
+            ResourceLister::<crate::get::ingress::ClassListItem>::new().list(
+                ResourceType::IngressClass,
+                &skate_ns,
+                state,
+            ),
+            args.neat,
+        ));
         let classes = ResourceLister::<ClusterObjectListItem>::new()
             .list(ResourceType::StorageClass, &skate_ns, state)
             .into_iter()
@@ -507,6 +518,76 @@ mod tests {
 
     fn titles(sections: &[Section]) -> Vec<&str> {
         sections.iter().map(|s| s.title).collect()
+    }
+
+    #[test]
+    fn ingress_class_exports_preserve_only_policy_and_user_metadata() {
+        let mut state = state();
+        let rows = &mut state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources;
+        rows.extend(crate::test_helpers::objects::class_records());
+        rows.push(stored_record(
+            include_str!("../../examples/ingress-class.yaml"),
+            |m| {
+                m.annotations.as_mut().unwrap().insert(
+                    "ingressclass.kubernetes.io/is-default-class".into(),
+                    "true".into(),
+                );
+            },
+        ));
+        let sections = collect_sections(&state, &args(None));
+        let classes = sections
+            .iter()
+            .find(|s| s.title == "ingressclasses")
+            .unwrap();
+        assert_eq!(classes.manifests.len(), 3);
+        assert!(!titles(&collect_sections(&state, &args(Some("web")))).contains(&"ingressclasses"));
+        assert!(
+            classes
+                .table
+                .lines()
+                .any(|l| l.contains("internal") && l.contains("yes"))
+        );
+        assert!(
+            classes
+                .table
+                .lines()
+                .any(|l| l.contains("vpn") && l.contains("no"))
+        );
+        let yaml = render(&sections, Some(OutputFormat::Yaml), None);
+        assert!(yaml.find("kind: IngressClass").unwrap() < yaml.find("kind: Ingress\n").unwrap());
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&sections, Some(OutputFormat::Json), None)).unwrap();
+        let vpn = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["metadata"]["name"] == "vpn")
+            .unwrap();
+        assert_eq!(
+            vpn["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"],
+            "true"
+        );
+        assert!(vpn["metadata"].get("namespace").is_none());
+        for manifest in &classes.manifests {
+            assert!(manifest["metadata"].get("labels").is_none());
+            let fixed = SupportedResources::try_from(manifest)
+                .unwrap()
+                .fixup()
+                .unwrap();
+            assert!(crate::scheduler::needs_admin_path(&fixed));
+            assert_eq!(fixed.name().namespace, "skate");
+            assert_eq!(
+                crate::api::manifest::to_manifest(&fixed.unfixup()).unwrap(),
+                *manifest
+            );
+        }
     }
 
     #[test]

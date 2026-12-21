@@ -59,6 +59,7 @@ pub(crate) struct IngressSummary {
     pub namespace: String,
     pub name: String,
     /// The host of each rule, empty for a rule without one.
+    pub class: String,
     pub hosts: Vec<String>,
     pub created_at: DateTime<Local>,
     /// The stored manifest.
@@ -73,6 +74,7 @@ impl From<&ObjectListItem> for IngressSummary {
         IngressSummary {
             namespace: item.name.namespace.clone(),
             name: item.name.name.clone(),
+            class: crate::ingress_access::selected(&ingress).into(),
             hosts: ingress
                 .spec
                 .unwrap_or_default()
@@ -150,6 +152,24 @@ mod tests {
         let json = serde_json::to_value(&all[0]).unwrap();
         assert_eq!(json["type"], "NodePort", "{json}");
         assert_eq!(json["node_ports"], serde_json::json!([30432]), "{json}");
+    }
+
+    #[test]
+    fn ingress_class_uses_explicit_manifest_or_fixed_default() {
+        for name in ["", "vpn", "external"] {
+            let spec = if name.is_empty() {
+                "{}".into()
+            } else {
+                format!("{{ingressClassName: {name}}}")
+            };
+            let s = state(&[&format!(
+                "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {{name: api, namespace: web}}\nspec: {spec}"
+            )]);
+            assert_eq!(
+                ingresses(&s, &Filter::default())[0].class,
+                if name.is_empty() { "internal" } else { name }
+            );
+        }
     }
 
     #[test]

@@ -386,6 +386,11 @@ impl<D: DeleteDeps> Deleter<D> {
                     DaemonSetController::new(self.deps.get_db(), self.execer(), pod_controller);
                 ctrl.delete(d, grace_period).await?;
             }
+            SupportedResources::IngressClass(class) => {
+                IngressController::new(self.deps.get_db(), self.execer())
+                    .delete_class(&crate::util::metadata_name(class).name)
+                    .await?;
+            }
             SupportedResources::Ingress(ingress) => {
                 let ctrl = IngressController::new(self.deps.get_db(), self.execer());
                 ctrl.delete(ingress).await?;
@@ -435,10 +440,11 @@ impl<D: DeleteDeps> Deleter<D> {
                     list_resources_by_namespace(&self.deps.get_db(), name.as_str()).await?;
                 // PVCs last: their volumes can't be removed while the namespace's pods
                 // still use them
-                let (pvcs, others): (Vec<_>, Vec<_>) =
-                    resources.into_iter().partition(|r| {
-                        r.resource_type == crate::skatelet::database::resource::ResourceType::PersistentVolumeClaim
-                    });
+                use crate::skatelet::database::resource::ResourceType;
+                let (pvcs, others): (Vec<_>, Vec<_>) = resources
+                    .into_iter()
+                    .filter(|r| r.resource_type != ResourceType::IngressClass)
+                    .partition(|r| r.resource_type == ResourceType::PersistentVolumeClaim);
 
                 // each group several at a time, groups in order; a failure doesn't stop
                 // the rest, the command fails at the end naming each one

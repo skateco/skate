@@ -703,21 +703,21 @@ async fn setup_upgrade_from_remain_after_exit_unit_runs_routes_and_starts_timer(
 }
 
 #[tokio::test]
-async fn setup_replaces_and_removes_ingress_overrides() {
+async fn setup_removes_old_ingress_ranges() {
     let (root, node) = converge_twice(Distribution::Ubuntu).await;
-    let mut wanted = spec(Distribution::Ubuntu);
     let path = root.path().join("etc/skate/ingress.json");
-    for ranges in [
-        vec!["10.1.0.0/16".to_string()],
-        crate::ingress_access::IngressAccess::default().ranges,
-    ] {
-        wanted.ingress.ranges = ranges;
-        run(root.path(), &node, &wanted, false).await.unwrap();
-        assert_eq!(
-            crate::ingress_access::IngressAccess::load(&path).unwrap(),
-            wanted.ingress
-        );
-    }
+    std::fs::write(&path, r#"{"defaultAllowSourceRanges":["0.0.0.0/0"]}"#).unwrap();
+    let wanted = spec(Distribution::Ubuntu);
+    run(root.path(), &node, &wanted, false).await.unwrap();
+    assert_eq!(
+        crate::ingress_access::IngressAccess::load(&path).unwrap(),
+        wanted.ingress
+    );
+    assert!(
+        !std::fs::read_to_string(path)
+            .unwrap()
+            .contains("defaultAllowSourceRanges")
+    );
 }
 
 #[tokio::test]
@@ -1118,13 +1118,12 @@ async fn ingress_upgrade_requires_activation_but_peer_changes_can_defer_it() {
         );
         assert!(!pending.exists());
     }
-    stored.manifest["metadata"]["annotations"][crate::ingress_access::ANNOTATION] =
-        serde_json::json!("invalid");
+    stored.manifest["spec"]["rules"][0]["host"] = serde_json::json!("invalid host");
     upsert_resource(&db, &stored).await.unwrap();
     let err = super::setup_node(&mut host, &wanted, &opts, false, offline())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains(crate::ingress_access::ANNOTATION));
+    assert!(err.to_string().contains("invalid ingress host"));
     super::setup_node(&mut host, &wanted, &opts, true, offline())
         .await
         .unwrap();

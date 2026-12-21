@@ -119,6 +119,20 @@ code=$(curl -ksS --noproxy '*' --resolve public.test:443:127.0.0.1 --max-time 4 
     -H 'Host: PUBLIC.test:443' -o /dev/null -w '%{http_code}' https://public.test/)
 [[ "$code" == 204 ]]
 
+# Stage a shared class edit. Validation must leave the live policy unchanged.
+cp narrowed.conf nginx.next
+cp anchors domains.next
+bash activate.sh "$(cat narrowed.id)" validate
+check 204 private http
+bash activate.sh "$(cat narrowed.id)"
+for scheme in http https; do
+    check 403 private "$scheme"
+    check 403 private "$scheme" / '[::1]'
+    check 403 redirect "$scheme"
+    check 204 public "$scheme"
+done
+check 200 restricted http /.well-known/acme-challenge/known
+
 cp repeat nginx.next
 cp anchors domains.next
 bash activate.sh "$1"

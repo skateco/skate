@@ -302,6 +302,7 @@ pub fn admit_resource(
         | SupportedResources::ClusterIssuer(_)
         | SupportedResources::Namespace(_)
         | SupportedResources::PersistentVolumeClaim(_)
+        | SupportedResources::IngressClass(_)
         | SupportedResources::StorageClass(_) => Ok(None),
     }
 }

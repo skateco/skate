@@ -1066,6 +1066,34 @@ fn assert_reserved(s: &Session, h: &Harness) {
 }
 
 #[tokio::test]
+async fn ingress_classes_cannot_be_written_through_deploy_credentials() {
+    let h = Harness::new().await;
+    let mut class = fixed_up(include_str!("../../../examples/ingress-class.yaml"));
+    let doc = serde_yaml::to_string(&class).unwrap();
+    assert_reserved(&h.run(&apply(doc.clone())).await, &h);
+    assert_reserved(
+        &h.run(&Request::Delete {
+            manifest: Some(doc),
+            kind: None,
+            name: None,
+            namespace: None,
+            tombstone: None,
+        })
+        .await,
+        &h,
+    );
+    let meta = class.metadata_mut();
+    meta.namespace = Some("web".into());
+    meta.labels
+        .as_mut()
+        .unwrap()
+        .insert("skate.io/namespace".into(), "web".into());
+    h.run(&apply(serde_yaml::to_string(&class).unwrap()))
+        .await
+        .assert_rejected("admin namespace");
+}
+
+#[tokio::test]
 async fn apply_with_one_skate_document_is_rejected_and_nothing_applied() {
     let h = Harness::new().await;
     let manifest = format!(

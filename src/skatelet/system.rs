@@ -313,6 +313,7 @@ pub(crate) async fn info_json(
         features: vec![
             crate::scheduler::NODE_PORTS_FEATURE.to_string(),
             crate::scheduler::INGRESS_TRANSPORT_FEATURE.to_string(),
+            crate::ingress_access::FEATURE.to_string(),
         ],
     };
     Ok(serde_json::to_string(&info)?)

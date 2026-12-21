@@ -37,7 +37,7 @@ cleanup_legacy() {
     done
 }
 
-if cmp -s nginx.next nginx.conf && active; then
+if [[ ${2:-} != validate ]] && cmp -s nginx.next nginx.conf && active; then
     rm nginx.next domains.next
     cleanup_legacy
     exit 0
@@ -56,6 +56,7 @@ while read -r _ _ domain; do
 done < domains.next
 
 "$nginx" -t -c "$PWD/nginx.next"
+if [[ ${2:-} == validate ]]; then exit 0; fi
 master=$(cat /usr/local/openresty/nginx/logs/nginx.pid)
 children=$(cat "/proc/$master/task/$master/children")
 old_workers=()

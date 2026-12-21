@@ -318,7 +318,11 @@ pub(crate) fn check_ingress_compatibility(state: &ClusterState) -> anyhow::Resul
     for node in &state.nodes {
         match node.system_info() {
             None => incompatible.push(format!("{}: reconnect the node and retry", node.node_name)),
-            Some(info) if !info.features.iter().any(|f| f == INGRESS_TRANSPORT_FEATURE) => {
+            Some(info)
+                if ![INGRESS_TRANSPORT_FEATURE, crate::ingress_access::FEATURE]
+                    .iter()
+                    .all(|feature| info.features.iter().any(|f| f == feature)) =>
+            {
                 incompatible.push(format!(
                     "{}: outdated skatelet. Run `skate upgrade node {}` with the matching CLI",
                     node.node_name, node.node_name
@@ -1409,7 +1413,39 @@ impl DefaultScheduler {
     }
 
     fn plan_ingress(state: &ClusterState, ingress: &Ingress) -> Result<ApplyPlan, Box<dyn Error>> {
-        // TODO - warn about unsupported settings
+        check_ingress_compatibility(state)?;
+        let class = crate::ingress_access::selected(ingress);
+        let mut expected = None;
+        for node in &state.nodes {
+            let row = node
+                .system_info()
+                .and_then(|info| {
+                    info.resources.iter().find(|r| {
+                        r.resource_type == ResourceType::IngressClass
+                            && r.name.name == class
+                            && r.name.namespace == "skate"
+                            && !class.is_empty()
+                            && !r.manifest_hash.is_empty()
+                    })
+                })
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing or invalid IngressClass {class:?} on {}",
+                        node.node_name
+                    )
+                })?;
+            let version = (row.generation, row.manifest_hash.as_str());
+            if let Some((peer, first)) = expected {
+                if first != version {
+                    return Err(anyhow!(
+                        "IngressClass {class:?} differs on {peer} and {}. Reapply the intended class before deploying this Ingress.",
+                        node.node_name
+                    ).into());
+                }
+            } else {
+                expected = Some((&node.node_name, version));
+            }
+        }
         let mut actions = vec![];
 
         let mut new_ingress = ingress.clone();
@@ -1447,7 +1483,7 @@ impl DefaultScheduler {
                     } else if existing_ingress.object.manifest_hash == new_hash {
                         vec![OpType::Unchanged]
                     } else {
-                        vec![OpType::Delete, OpType::Create]
+                        vec![OpType::Clobber]
                     }
                 }
                 None => {
@@ -1609,6 +1645,31 @@ impl DefaultScheduler {
             SupportedResources::PersistentVolumeClaim(pvc) => {
                 Self::plan_pvc(state, pvc, &BTreeSet::new())
             }
+            SupportedResources::IngressClass(class) => {
+                check_ingress_compatibility(state)?;
+                crate::ingress_access::ranges(class)?;
+                let name = metadata_name(class);
+                let mut class = class.clone();
+                let existing = state.catalogue(
+                    None,
+                    &[ResourceType::IngressClass],
+                    Some("skate"),
+                    Some(&name.name),
+                );
+                let hash = hash_k8s_resource(&mut class);
+                class.metadata.generation = Some(Self::generation_for(
+                    existing.first(),
+                    &hash,
+                    class.metadata.generation,
+                ));
+                Ok(Self::plan_record(
+                    state,
+                    ResourceType::IngressClass,
+                    name,
+                    SupportedResources::IngressClass(class),
+                    &hash,
+                ))
+            }
             SupportedResources::StorageClass(class) => Self::plan_storage_class(state, class),
         }
     }
@@ -1634,7 +1695,13 @@ impl DefaultScheduler {
                     Some(&ns_name.name),
                 );
                 let op = match existing.first() {
-                    Some(e) if e.object.manifest_hash == hash => OpType::Unchanged,
+                    // A stored class hash does not prove activation. Reapply to verify workers.
+                    Some(e)
+                        if resource_type != ResourceType::IngressClass
+                            && e.object.manifest_hash == hash =>
+                    {
+                        OpType::Unchanged
+                    }
                     Some(_) => OpType::Clobber,
                     None => OpType::Create,
                 };
@@ -3059,6 +3126,23 @@ impl DefaultScheduler {
         }
 
         for (_, mut pending) in stages {
+            // Class writes can fail after planning. Never activate a dependent
+            // route against a previous, potentially wider policy.
+            pending.retain(|p| {
+                let SupportedResources::Ingress(site) = &p.op.resource else {
+                    return true;
+                };
+                let class = crate::ingress_access::selected(site);
+                let failed = outcomes.values().flatten().any(|o| {
+                    o.error.is_some() && matches!(&o.resource,
+                        SupportedResources::IngressClass(c) if c.metadata.name.as_deref() == Some(class))
+                });
+                if failed {
+                    let blocked = p.op.clone().error(format!("IngressClass {class} failed to apply"));
+                    outcomes.insert(p.seq, Self::report_unrun(blocked));
+                }
+                !failed
+            });
             if let Err(lost) = self.lease.check() {
                 for p in pending {
                     outcomes.insert(p.seq, Self::report_unrun(p.op.error(lost.clone())));
@@ -3606,6 +3690,193 @@ mod tests {
                     "{kind}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn class_failure_blocks_dependent_ingress_on_every_node() {
+        use crate::test_helpers::{
+            objects::node_state,
+            ssh_mocks::{MockNodeClient, MockTransport},
+        };
+        let mut state = ClusterState {
+            nodes: vec![node_state("one"), node_state("two")],
+            ..Default::default()
+        };
+        let clients = [
+            MockNodeClient::new("one"),
+            MockNodeClient::new("two").with_admin_transport(MockTransport::default()),
+        ];
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let scheduler = DefaultScheduler::with_admin_session(Arc::new(
+            AdminSession::with_password(Some("test".to_string().into())),
+        ));
+        let list = serde_yaml::from_str::<serde_yaml::Value>(
+            "kind: List
+apiVersion: v1
+items:
+- apiVersion: networking.k8s.io/v1
+  kind: Ingress
+  metadata: {name: api, namespace: web}
+  spec: {ingressClassName: vpn}
+- apiVersion: networking.k8s.io/v1
+  kind: IngressClass
+  metadata:
+    name: vpn
+    annotations: {skate.io/allow-source-ranges: 10.1.0.0/16}
+  spec: {controller: skate.io/ingress}",
+        )
+        .unwrap();
+        let objects = crate::apply::resources_from_document(&list)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.fixup().unwrap())
+            .collect();
+        let result = scheduler
+            .schedule(&conns, &mut state, objects, false)
+            .await
+            .unwrap();
+        assert!(result.check().is_err());
+        assert_eq!(
+            result
+                .placements
+                .iter()
+                .filter(
+                    |o| matches!(o.resource, SupportedResources::Ingress(_)) && o.error.is_some()
+                )
+                .count(),
+            2
+        );
+        for c in clients {
+            assert!(!c.calls().iter().any(|(op, _)| op == "apply_resource"));
+        }
+    }
+
+    #[test]
+    fn ingress_requires_matching_versions_of_its_selected_class_on_every_node() {
+        use crate::test_helpers::objects::{class_records, node_state};
+        let mut state = ClusterState {
+            nodes: vec![node_state("one"), node_state("two")],
+            ..Default::default()
+        };
+        for node in &mut state.nodes {
+            node.host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources = class_records();
+        }
+        let mut site = Ingress::default();
+        site.metadata = crate::util::NamespacedName::new("app", "web").into();
+        for change_hash in [false, true] {
+            let info = state.nodes[1]
+                .host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap();
+            info.resources = class_records();
+            if change_hash {
+                info.resources[0].manifest_hash.push_str("-stale");
+            } else {
+                info.resources[0].generation += 1;
+            }
+            let err = DefaultScheduler::plan_ingress(&state, &site)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains("internal") && err.contains("one and two"),
+                "{err}"
+            );
+        }
+        site.spec.get_or_insert_default().ingress_class_name = Some("external".into());
+        DefaultScheduler::plan_ingress(&state, &site).unwrap();
+    }
+
+    #[tokio::test]
+    async fn class_writes_precede_sites_and_identical_reapply_verifies_each_node() {
+        use crate::test_helpers::{objects::node_state, ssh_mocks::MockNodeClient};
+        let mut state = ClusterState {
+            nodes: vec![node_state("one"), node_state("two")],
+            ..Default::default()
+        };
+        let clients = ["one", "two"].map(MockNodeClient::new);
+        let conns = NodeClients {
+            clients: clients
+                .iter()
+                .map(|c| Box::new(c.clone()) as Box<dyn NodeClient>)
+                .collect(),
+        };
+        let scheduler = DefaultScheduler::new();
+        let site = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec: {ingressClassName: vpn}";
+        let class = include_str!("../examples/ingress-class.yaml");
+        for bad in ["missing", "''"] {
+            let result = scheduler
+                .schedule(
+                    &conns,
+                    &mut state,
+                    fixed_up(&site.replace("vpn", bad)),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(result.check().is_err());
+        }
+        let combined = fixed_up(&format!("{site}\n---\n{class}"));
+        scheduler
+            .schedule(&conns, &mut state, combined, false)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        for c in &clients {
+            let calls = c.calls();
+            assert_eq!(calls[0].0, "apply_resource_admin");
+            assert!(calls[0].1.contains("IngressClass"));
+            assert_eq!(calls.last().unwrap().0, "apply_resource");
+        }
+        let edited = class.replace("10.13.13.0/24", "10.2.0.0/16");
+        for yaml in [&edited, &edited] {
+            let result = scheduler
+                .schedule(&conns, &mut state, fixed_up(yaml), false)
+                .await
+                .unwrap();
+            result.check().unwrap();
+            for node in &state.nodes {
+                let rows = &node.system_info().unwrap().resources;
+                assert_eq!(
+                    rows.iter()
+                        .find(|r| r.resource_type == ResourceType::IngressClass)
+                        .unwrap()
+                        .generation,
+                    2
+                );
+                assert_eq!(
+                    rows.iter()
+                        .find(|r| r.resource_type == ResourceType::Ingress)
+                        .unwrap()
+                        .generation,
+                    1
+                );
+            }
+        }
+        for c in clients {
+            assert_eq!(
+                c.calls()
+                    .iter()
+                    .filter(|(op, _)| op == "apply_resource_admin")
+                    .count(),
+                3
+            );
         }
     }
 
