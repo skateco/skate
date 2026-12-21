@@ -4,6 +4,7 @@ use crate::create::CreateDeps;
 use crate::errors::SkateError;
 use crate::node_client::{NodeClient, NodeClients, SecretValues};
 use crate::node_spec::{NodeSpec, PODMAN_VERSION_SEMVER_REQUEST, validate_podman_version_req};
+use crate::object_list_item::ObjectListItem;
 use crate::refresh::{Refresh, RefreshDeps};
 use crate::scheduler::{DefaultScheduler, Scheduler};
 use crate::skate::ConfigFileArgs;
@@ -15,10 +16,11 @@ use crate::supported_resources::SupportedResources;
 use crate::upgrade::{converge_node, skatelet_binary};
 use crate::util::{RE_CIDR, RE_HOST_SEGMENT, RE_IP};
 use crate::validation::validate_resource_names;
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use clap::Args;
 use itertools::Itertools;
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::sync::Arc;
 use validator::Validate;
@@ -151,6 +153,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     let mut config = Config::load(Some(args.config.skateconfig.clone()))?;
 
     let mut cluster = config.active_cluster(args.config.context.clone())?.clone();
+    let previous_cluster = cluster.clone();
 
     let mut nodes_iter = cluster.nodes.clone().into_iter();
 
@@ -236,7 +239,7 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         ensure_pinned_region(&mut cluster, &conns).await?;
         config.replace_cluster(&cluster)?;
     }
-    let spec = NodeSpec::generate(&cluster, &node, &info.platform)?;
+    let mut spec = NodeSpec::generate(&cluster, &node, &info.platform)?;
     // Without a deploy key the node would get an empty authorized_keys and no way to
     // reach the gateway, and later deploy connections fail with confusing auth errors.
     if spec.deploy.keys.is_empty() {
@@ -246,37 +249,76 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         )
         .into());
     }
-    let spec_json = serde_json::to_vec_pretty(&spec)?;
-
-    // Adding a node reapplies the ingress DaemonSet. Check existing peers
-    // before persisting the new node or provisioning it, then recheck under
-    // the write lease before applying any cluster resources.
+    // Adding a node reapplies the ingress DaemonSet. Check peer support before
+    // provisioning, and transfer Namespace records while the existing cluster is leased.
     check_ingress_peers(deps, &config, &cluster, &node.name).await?;
-    config.persist(Some(args.config.skateconfig.clone()))?;
-
     let binary = skatelet_binary(&info.platform, args.skatelet_binary.as_deref()).await?;
     let session = Arc::new(AdminSession::for_cli());
     let admin = session.cluster(&cluster.name);
-    conn.admin_provision(admin, Some(&binary), &spec_json)
-        .await?;
-
-    let (all_conns, errors) = deps.get().cluster_connect_admin(&cluster).await;
-    if let Some(errors) = errors {
-        for e in errors.errors {
-            eprintln!("{} - {}", e.node_name, e.error)
+    let peers = if previous_cluster.nodes.is_empty() {
+        NodeClients { clients: vec![] }
+    } else {
+        let (conns, errors) = deps.get().cluster_connect(&previous_cluster).await;
+        if let Some(errors) = errors {
+            return Err(anyhow!(
+                "Cannot verify Namespace inventory. Reconnect these nodes and retry:\n{errors}"
+            )
+            .into());
         }
-    }
-    let all_conns = &all_conns.unwrap_or(NodeClients { clients: vec![] });
+        let conns = conns
+            .ok_or_else(|| anyhow!("Cannot verify Namespace inventory. No nodes connected."))?;
+        let configured: BTreeSet<_> = previous_cluster
+            .nodes
+            .iter()
+            .map(|n| n.name.clone())
+            .collect();
+        let connected: BTreeSet<_> = conns.clients.iter().map(|c| c.node_name()).collect();
+        if configured != connected {
+            return Err(anyhow!(
+                "Cannot verify Namespace inventory. Reconnect all configured nodes and retry."
+            )
+            .into());
+        }
+        conns
+    };
+    let lease = crate::write_lease::WriteLease::acquire(&peers, "skate create node").await?;
+    let watch = lease.watch();
+    let provision: Result<(), SkateError> = async {
+        if !peers.clients.is_empty() {
+            spec.namespace_inventory = Some(verified_namespace_inventory(&peers, admin).await?);
+        }
+        watch.check()?;
+        let spec_json = serde_json::to_vec_pretty(&spec)?;
+        conn.admin_provision(admin, Some(&binary), &spec_json)
+            .await?;
+        watch.check()?;
 
-    // The new node got its peers from its spec. The existing nodes learn about it by
-    // converging to their regenerated specs, which carry the new peer list.
-    for other in all_conns
-        .clients
-        .iter()
-        .filter(|c| c.node_name() != node.name)
-    {
-        reconfigure_node(other.as_ref(), admin, &cluster).await?;
+        // The new node learned its peers from its spec. Reconverge the existing nodes
+        // using ordinary specs that preserve local Namespace records.
+        let (all_conns, errors) = deps.get().cluster_connect_admin(&cluster).await;
+        if let Some(errors) = errors {
+            return Err(anyhow!(
+                "Cannot update cluster peers. Reconnect these nodes and retry:\n{errors}"
+            )
+            .into());
+        }
+        let all_conns =
+            all_conns.ok_or_else(|| anyhow!("Cannot update cluster peers. No nodes connected."))?;
+        for other in all_conns
+            .clients
+            .iter()
+            .filter(|c| c.node_name() != node.name)
+        {
+            watch.check()?;
+            reconfigure_node(other.as_ref(), admin, &cluster).await?;
+        }
+        watch.check()?;
+        config.persist(Some(args.config.skateconfig.clone()))?;
+        Ok(())
     }
+    .await;
+    lease.release().await;
+    provision?;
 
     let scheduler = DefaultScheduler::with_admin_session(session.clone());
     install_cluster_manifests_with(
@@ -302,6 +344,68 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
         .await;
     }
     Ok(())
+}
+
+async fn verified_namespace_inventory(
+    peers: &NodeClients,
+    admin: ClusterAdmin<'_>,
+) -> anyhow::Result<Vec<ObjectListItem>> {
+    let mut reports = Vec::new();
+    for peer in &peers.clients {
+        let node = peer.node_name();
+        let report = peer.namespace_inventory(Some(admin)).await.map_err(|e| {
+            anyhow!("{node}: could not read namespace inventory: {e:#}. Ensure every configured node runs the matching skatelet and has completed setup")
+        })?;
+        reports.push((node, report));
+    }
+    merge_namespace_inventories(reports)
+}
+
+fn merge_namespace_inventories(
+    reports: Vec<(String, Vec<ObjectListItem>)>,
+) -> anyhow::Result<Vec<ObjectListItem>> {
+    use crate::namespaces::{deleting, pending, protected};
+
+    let mut inventory: BTreeMap<String, (ObjectListItem, usize)> = BTreeMap::new();
+    let nodes = reports.len();
+    for (node, objects) in reports {
+        let mut seen = BTreeSet::new();
+        for object in objects {
+            let name = object.name.name.clone();
+            ensure!(
+                object.resource_type == ResourceType::Namespace
+                    && object.name.namespace.is_empty()
+                    && object.manifest.is_some()
+                    && seen.insert(name.clone()),
+                "{node}: invalid Namespace inventory"
+            );
+            ensure!(
+                !deleting(&object) && !pending(&object),
+                "{node}: Namespace {name} has deletion or policy activation pending. Finish or repair the operation before joining a node."
+            );
+            let (existing, count) = inventory
+                .entry(name.clone())
+                .or_insert_with(|| (object.clone(), 0));
+            ensure!(
+                existing.generation == object.generation
+                    && existing.manifest_hash == object.manifest_hash
+                    && protected(existing) == protected(&object),
+                "{node}: Namespace {name} differs across peers. Use an admin-reviewed manifest to repair the cluster before joining a node."
+            );
+            *count += 1;
+        }
+        ensure!(
+            seen.contains("skate"),
+            "{node}: system Namespace is missing. Complete node setup before joining."
+        );
+    }
+    for (name, (object, count)) in &inventory {
+        ensure!(
+            !protected(object) || *count == nodes,
+            "Namespace {name} is protected and missing on some peers. Repair the cluster before joining a node."
+        );
+    }
+    Ok(inventory.into_values().map(|(object, _)| object).collect())
 }
 
 /// Copies the cluster's Ingresses, Services, Secrets and ConfigMaps to the new `node`. Connects
@@ -782,6 +886,110 @@ mod ingress_tests {
         tempdir::TempDir,
     };
 
+    #[tokio::test]
+    async fn join_inventory_errors_name_the_node_and_the_cause() {
+        let peers = NodeClients {
+            clients: vec![Box::new(
+                MockNodeClient::new("n1").failing_namespace_admin("sudo rejected the password"),
+            )],
+        };
+        let session = crate::admin_session::AdminSession::with_password(None);
+        let err = verified_namespace_inventory(&peers, session.cluster("c"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("n1: could not read namespace inventory")
+                && err.contains("sudo rejected the password"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn joins_refuse_inconsistent_grants_and_verify_empty_namespaces() {
+        let item = |name, annotations| ObjectListItem {
+            resource_type: ResourceType::Namespace,
+            name: crate::util::NamespacedName::new(name, ""),
+            manifest_hash: "revision".into(),
+            generation: 1,
+            manifest: Some(
+                serde_yaml::from_str(&format!(
+                    "metadata: {{name: {name}, annotations: {annotations}}}"
+                ))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let skate = item("skate", "{}");
+        let empty = item("empty", "{}");
+        let granted = item("monitoring", "{admission.skate.io/grants: 'hostPID: true'}");
+        let good = vec![skate.clone(), granted.clone(), empty];
+        let merge =
+            |one, two| merge_namespace_inventories(vec![("one".into(), one), ("two".into(), two)]);
+        let inventory = merge(good.clone(), vec![skate.clone(), granted.clone()]).unwrap();
+        assert_eq!(inventory.len(), 3);
+        assert!(inventory.iter().any(|item| item.name.name == "empty"));
+
+        let missing = merge(good.clone(), vec![skate.clone()]).unwrap_err();
+        assert!(missing.to_string().contains("protected and missing"));
+        let mut changed = granted.clone();
+        changed.generation += 1;
+        let divergent = merge(good.clone(), vec![skate.clone(), changed]).unwrap_err();
+        assert!(divergent.to_string().contains("differs across peers"));
+
+        let pending = item("monitoring", "{skate.io/pending: 'true'}");
+        assert!(
+            merge(good.clone(), vec![skate.clone(), pending])
+                .unwrap_err()
+                .to_string()
+                .contains("activation pending")
+        );
+        let deleting = item("empty", "{skate.io/deleting: 'true'}");
+        assert!(
+            merge(good, vec![skate, granted, deleting])
+                .unwrap_err()
+                .to_string()
+                .contains("deletion")
+        );
+    }
+
+    #[test]
+    fn legacy_converter_fixture_passes_namespace_manifest_parser() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/namespace-migration.yaml"
+        );
+        let documents = crate::apply::read_manifests(vec![path.into()]).unwrap();
+        let mut entries = BTreeMap::new();
+        for doc in documents {
+            let resource = doc.fixup().unwrap();
+            let SupportedResources::Namespace(ns) = resource else {
+                panic!("expected Namespace")
+            };
+            crate::namespaces::validate(&ns).unwrap();
+            entries.insert(
+                ns.metadata.name.clone().unwrap(),
+                crate::namespaces::grants(&ns).unwrap(),
+            );
+        }
+        assert_eq!(
+            entries.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "default",
+                "empty",
+                "implicit-only",
+                "monitoring",
+                "runtime-only",
+                "web",
+            ]
+        );
+        let grants = entries["monitoring"].as_ref().unwrap();
+        assert!(grants.host_pid);
+        assert_eq!(grants.host_path[0].prefix, "/proc");
+        assert!(grants.host_path[0].read_only);
+        assert_eq!(entries.into_values().flatten().count(), 1);
+    }
+
     #[test]
     fn provision_classes_only_on_empty_clusters_and_copy_edited_records() {
         use crate::test_helpers::objects::{class_records, stored_record};
@@ -1261,7 +1469,6 @@ mod tests {
             default_key: None,
             deploy_keys: vec![],
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![
                 Node {
@@ -1478,7 +1685,6 @@ pod.cluster.skate:53 {
             default_key: None,
             deploy_keys: vec![],
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![Node {
                 name: "node-1".to_string(),

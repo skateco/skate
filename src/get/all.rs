@@ -47,7 +47,7 @@ pub struct GetAllArgs {
     pub(crate) object: GetObjectArgs,
     #[arg(
         long,
-        long_help = "Print the Secrets' values instead of `<redacted>`, so an export taken with --neat can be applied. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin)."
+        long_help = "Include full Namespace grants and print the Secrets' values instead of `<redacted>`, so an export taken with --neat can be applied. Reads them over the admin credential, so it asks for the sudo password (or takes it from --sudo-password-stdin)."
     )]
     pub(crate) show_values: bool,
 }
@@ -133,6 +133,7 @@ impl Section {
 /// The rank `skate apply` schedules a kind in (`SupportedResources::apply_rank`).
 fn apply_rank(t: &ResourceType) -> u8 {
     let sample = match t {
+        ResourceType::Namespace => SupportedResources::Namespace(Default::default()),
         ResourceType::IngressClass => SupportedResources::IngressClass(Default::default()),
         ResourceType::StorageClass => SupportedResources::StorageClass(Default::default()),
         ResourceType::PersistentVolumeClaim => {
@@ -230,6 +231,14 @@ pub(crate) fn collect_sections(state: &ClusterState, args: &GetObjectArgs) -> Ve
             args.neat,
         ),
     ];
+    if args.namespace.is_none() {
+        sections.push(Section::new(
+            "namespaces",
+            ResourceType::Namespace,
+            super::namespace::rows(state, args, true),
+            args.neat,
+        ));
+    }
     let ns = args.namespace.as_deref();
     if ns.is_none() || ns == Some(STORAGE_CLASS_NAMESPACE) {
         let skate_ns = GetObjectArgs {
@@ -365,6 +374,9 @@ impl<D: GetDeps + RefreshDeps> Get<D> {
             false => mgr.cluster_connect(cluster).await,
         };
         if let Some(errors) = errors {
+            if args.show_values {
+                return Err(anyhow!("Incomplete backup: {errors}").into());
+            }
             eprintln!("{}", errors)
         }
         let conns = conns.ok_or_else(|| anyhow!("failed to connect to any node"))?;
@@ -372,13 +384,18 @@ impl<D: GetDeps + RefreshDeps> Get<D> {
             true => SecretValues::Include(session.cluster(&cluster.name)),
             false => SecretValues::Redacted(&InfoScope::everything()),
         };
-        let state = Refresh::<D>::refreshed_state_with_secret_values(
+        let mut state = Refresh::<D>::refreshed_state_with_secret_values(
             &cluster.name,
             &conns,
             config,
             secret_values,
         )
         .await?;
+        if args.show_values && args.object.namespace.is_none() {
+            super::namespace::full_inventory(&mut state, &conns, session.cluster(&cluster.name))
+                .await?;
+            crate::namespaces::verify_inventory(&state, None)?;
+        }
         Ok(collect_sections(&state, &args.object))
     }
 }

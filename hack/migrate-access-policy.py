@@ -3,10 +3,13 @@
 
 Install with python3 -m pip install ruamel.yaml in a virtual environment.
 Run hack/migrate-access-policy.py --context production --discover > namespaces.yaml
-Review the output before admin apply. This checkout does not yet support
-Namespace apply. Only --discover contacts nodes, using read-only skate get
-commands. Without it, only local policy entries and named namespaces are exported.
-Skate must provision its own reserved skate namespace.
+Only --discover contacts nodes. It uses read-only skate get commands with the
+legacy CLI on PATH. Without --discover, output covers local policy entries and
+names supplied by --namespace. Skate provisions the system namespace itself.
+
+Compare the proposed manifests with each node's installed grants before removing
+the legacy policy key. Use the upgraded CLI and skatelets to apply the reviewed
+manifests with admin credentials. See UPGRADING.md for the full procedure.
 """
 import argparse
 import io
@@ -110,7 +113,7 @@ def export(cluster, names):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--skateconfig", type=Path, default=Path("~/.skate/config.yaml"))
     parser.add_argument("--context", help="defaults to current-context, then the first cluster")
     parser.add_argument("--discover", action="store_true",

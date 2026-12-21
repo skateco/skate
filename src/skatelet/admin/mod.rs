@@ -25,6 +25,8 @@ pub struct AdminArgs {
 enum AdminCommands {
     #[command(about = "Converge this node to a node spec")]
     Setup(SetupArgs),
+    NamespaceInventoryV1,
+    MutateNamespaceV1,
 }
 
 #[derive(Debug, Args)]
@@ -43,6 +45,24 @@ struct SetupArgs {
 pub async fn admin(args: AdminArgs) -> anyhow::Result<()> {
     match args.command {
         AdminCommands::Setup(args) => admin_setup(args).await,
+        command => {
+            anyhow::ensure!(
+                unsafe { libc::geteuid() } == 0,
+                "admin namespace commands require root"
+            );
+            let path = std::env::var("SKATELET_DB_PATH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(format!("{VAR_PATH}/db.sqlite")));
+            let db = setup::open_db(&path).await?;
+            if matches!(command, AdminCommands::NamespaceInventoryV1) {
+                let items = super::namespaces::inventory(&db, true).await?;
+                println!("{}", serde_json::to_string(&items)?);
+            } else {
+                let request = serde_json::from_reader(std::io::stdin().lock())?;
+                super::namespaces::mutate(&db, &request, true).await?;
+            }
+            Ok(())
+        }
     }
 }
 

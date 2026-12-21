@@ -1,11 +1,15 @@
-# Needs this grant in the cluster's skate config, installed with `skate upgrade node`:
-#   policy:
-#     monitoring:
-#       hostNetwork: true
-#       hostPID: true
-#       hostPath:
-#       - prefix: /
-#         readOnly: true
+# Applying this file requires admin credentials for the monitoring Namespace grant.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  annotations:
+    admission.skate.io/grants: |
+      hostNetwork: true
+      hostPID: true
+      hostPath:
+        - prefix: /
+          readOnly: true
 ---
 apiVersion: apps/v1
 kind: DaemonSet

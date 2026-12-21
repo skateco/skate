@@ -694,6 +694,9 @@ impl ClusterState {
     ) {
         let mut floors: HashMap<String, &Tombstone> = HashMap::new();
         for t in self.tombstones() {
+            if t.resource_type == ResourceType::Namespace {
+                continue;
+            }
             let key = format!(
                 "{}-{}",
                 t.resource_type,
@@ -758,6 +761,21 @@ impl ClusterState {
         warn: bool,
     ) -> Option<CatalogueItem<'o, 'o, 'n, 'n>> {
         let top = copies.iter().map(|(o, _)| o.generation).max()?;
+        let first = copies[0].0;
+        if first.resource_type == ResourceType::Namespace
+            && copies
+                .iter()
+                .any(|(r, _)| !crate::namespaces::same_copy(first, r))
+        {
+            if warn {
+                eprintln!(
+                    "WARNING: Namespace {} differs across {}. Reapply a reviewed manifest with admin access.",
+                    first.name.name,
+                    copies.iter().map(|(_, n)| &n.node_name).join(", ")
+                );
+            }
+            return None;
+        }
         let name = copies[0].0.name.to_string();
 
         let mut groups: Vec<(&'o ObjectListItem, Vec<&'n NodeState>)> = vec![];

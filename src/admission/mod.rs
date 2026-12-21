@@ -17,7 +17,9 @@ mod secrets;
 mod volumes;
 
 pub use classify::Privilege;
-pub use policy::{POLICY_PATH, Policy, load_node_policy};
+#[cfg(test)]
+pub use policy::load_node_policy;
+pub use policy::{POLICY_PATH, Policy};
 
 use crate::supported_resources::SupportedResources;
 use crate::util::{GetSkateLabels, SkateLabels, get_skate_label_value};

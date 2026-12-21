@@ -262,14 +262,22 @@ pub(crate) async fn info_json(
     };
 
     let resources: Vec<ObjectListItem> = list_resources(&db).await?.try_vec_into()?;
-    let resources = resources
-        .into_iter()
-        .filter(|r| r.resource_type != ResourceType::Secret && scope.includes(&r.resource_type));
+    let resources = resources.into_iter().filter(|r| {
+        !matches!(
+            r.resource_type,
+            ResourceType::Secret | ResourceType::Namespace
+        ) && scope.includes(&r.resource_type)
+    });
     let secret_info = match scope.includes(&ResourceType::Secret) {
         true => list_secrets(execer.as_ref(), include_secret_values)?,
         false => vec![],
     };
-    let resources: Vec<_> = resources.chain(secret_info).collect();
+    let namespaces = if scope.includes(&ResourceType::Namespace) {
+        crate::skatelet::namespaces::inventory(&db, false).await?
+    } else {
+        Vec::new()
+    };
+    let resources: Vec<_> = resources.chain(secret_info).chain(namespaces).collect();
     let tombstones = crate::skatelet::database::tombstone::list_tombstones(&db)
         .await?
         .into_iter()

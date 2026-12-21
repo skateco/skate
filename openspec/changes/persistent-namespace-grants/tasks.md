@@ -30,5 +30,5 @@
 
 ## 5. Integration checks
 
-- [ ] 5.1 Run a two-node SSH test from an existing cluster through migration, grant and revocation, subsequent pod admission, node join and namespace deletion. Confirm existing workloads survive adoption and grant changes.
-- [ ] 5.2 Run `cargo fmt --check`, `cargo test --locked` and `openspec validate persistent-namespace-grants --strict`. Record outcomes and any unavailable integration environment.
+- [x] 5.1 Run a two-node SSH test from an existing cluster through migration, grant and revocation, subsequent pod admission, node join and namespace deletion. Confirm existing workloads survive adoption and grant changes.
+- [x] 5.2 Run `cargo fmt --check`, `cargo test --locked` and `openspec validate persistent-namespace-grants --strict`. Record outcomes and any unavailable integration environment.

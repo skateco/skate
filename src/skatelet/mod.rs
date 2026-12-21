@@ -12,6 +12,7 @@ pub(crate) mod gateway;
 mod gateway_client;
 mod gateway_io;
 pub(crate) mod ipvs;
+pub(crate) mod namespaces;
 mod oci;
 pub(crate) mod protocol;
 #[cfg(test)]

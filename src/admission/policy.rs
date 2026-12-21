@@ -17,7 +17,9 @@ use crate::validation::dns1123_label;
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::io::ErrorKind;
+#[cfg(test)]
 use std::path::Path;
 
 pub const POLICY_PATH: &str = "/etc/skate/policy.yaml";
@@ -156,13 +158,8 @@ pub fn normalize_capability(cap: &str) -> String {
     upper.strip_prefix("CAP_").unwrap_or(&upper).to_string()
 }
 
-/// Reads a policy file. Returns `Ok(None)` if the file does not exist, and an error if it
-/// exists but can't be read or parsed (admission then fails closed).
-///
-/// A missing file means "defaults only": no namespace is granted anything. Callers that
-/// want that should use `Policy::defaults_only`. Until node provisioning installs the
-/// file (group 8), the node uses the embedded default instead; see `load_node_policy`.
-pub fn load_policy_file(path: &Path) -> Result<Option<Policy>, anyhow::Error> {
+#[cfg(test)]
+fn load_policy_file(path: &Path) -> Result<Option<Policy>, anyhow::Error> {
     let source = path.display().to_string();
     match std::fs::read_to_string(path) {
         Ok(contents) => Policy::parse(&contents, &source).map(Some),
@@ -171,12 +168,8 @@ pub fn load_policy_file(path: &Path) -> Result<Option<Policy>, anyhow::Error> {
     }
 }
 
-/// Loads the node's policy from `path` (normally `POLICY_PATH`).
-///
-/// Interim behaviour: node provisioning does not write the policy file yet, so when it is
-/// absent this falls back to the embedded default policy, which grants only the `skate`
-/// namespace what ingress and coredns need. Once provisioning installs the file, a missing
-/// file should mean `Policy::defaults_only`.
+/// Loads a standalone policy fixture for parser tests.
+#[cfg(test)]
 pub fn load_node_policy(path: &Path) -> Result<Policy, anyhow::Error> {
     match load_policy_file(path)? {
         Some(p) => Ok(p),

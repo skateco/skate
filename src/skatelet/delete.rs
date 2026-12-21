@@ -301,6 +301,14 @@ impl<D: DeleteDeps> Deleter<D> {
         if objects.len() != 1 {
             return Err(format!("expected one resource, got {}", objects.len()).into());
         }
+        if let SupportedResources::Namespace(ns) = &objects[0] {
+            super::namespaces::check_cleanup(
+                &self.deps.get_db(),
+                ns.metadata.name.as_deref().unwrap_or_default(),
+                true,
+            )
+            .await?;
+        }
         self.manifest_delete(&objects[0], args.termination_grace_period)
             .await
     }
@@ -345,7 +353,10 @@ impl<D: DeleteDeps> Deleter<D> {
     ) -> Result<(), SkateError> {
         self.manifest_delete(
             &SupportedResources::Namespace(Namespace {
-                metadata: Self::deletion_metadata(resource_args),
+                metadata: ObjectMeta {
+                    name: Some(resource_args.name),
+                    ..Default::default()
+                },
                 spec: None,
                 status: None,
             }),

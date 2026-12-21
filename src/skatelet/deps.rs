@@ -1,6 +1,6 @@
-use crate::admission::{POLICY_PATH, Policy, load_node_policy};
 use crate::deps::{With, WithDB, WithPolicy};
 use crate::exec::{RealExec, ShellExec};
+use crate::skatelet::namespaces::{PolicyLease, load_for_admission};
 use sqlx::SqlitePool;
 
 #[derive(Clone)]
@@ -14,9 +14,10 @@ impl WithDB for SkateletDeps {
     }
 }
 
+#[async_trait::async_trait]
 impl WithPolicy for SkateletDeps {
-    fn get_policy(&self) -> Result<Policy, anyhow::Error> {
-        load_node_policy(std::path::Path::new(POLICY_PATH))
+    async fn get_policy(&self, namespace: &str) -> anyhow::Result<PolicyLease> {
+        load_for_admission(&self.db, namespace).await
     }
 }
 

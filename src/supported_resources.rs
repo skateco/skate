@@ -98,7 +98,11 @@ impl TryFrom<&Value> for SupportedResources {
         let kind = value.get(&kind_key).and_then(Value::as_str);
         match (api_version, kind) {
             (Some(api_version), Some(kind)) => {
-                if api_version == Pod::API_VERSION && kind == Pod::KIND {
+                if api_version == Namespace::API_VERSION && kind == Namespace::KIND {
+                    let ns: Namespace = serde::Deserialize::deserialize(value)?;
+                    crate::namespaces::validate(&ns)?;
+                    Ok(Self::Namespace(ns))
+                } else if api_version == Pod::API_VERSION && kind == Pod::KIND {
                     let pod: Pod = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::Pod(pod))
                 } else if api_version == Deployment::API_VERSION && kind == Deployment::KIND {
@@ -166,7 +170,9 @@ impl SupportedResources {
             SupportedResources::ConfigMap(c) => metadata_name(c),
             SupportedResources::Service(s) => metadata_name(s),
             SupportedResources::ClusterIssuer(c) => metadata_name(c),
-            SupportedResources::Namespace(n) => metadata_name(n),
+            SupportedResources::Namespace(n) => {
+                NamespacedName::new(n.metadata.name.as_deref().unwrap_or_default(), "")
+            }
             SupportedResources::PersistentVolumeClaim(p) => metadata_name(p),
             SupportedResources::IngressClass(c) => metadata_name(c),
             SupportedResources::StorageClass(c) => metadata_name(c),
@@ -557,7 +563,7 @@ impl SupportedResources {
                 resource
             }
             SupportedResources::Namespace(ref mut ns) => {
-                ns.metadata = Self::fixup_metadata(ns.metadata.clone(), None)?;
+                crate::namespaces::validate(ns)?;
                 resource
             }
             SupportedResources::PersistentVolumeClaim(ref mut pvc) => {
@@ -1055,22 +1061,22 @@ impl SupportedResources {
 impl SupportedResources {
     /// Order in which resources are scheduled within one apply: storage classes before
     /// the claims that use them, claims and secrets before the workloads that reference
-    /// them, and namespaces last.
+    /// them, with Namespaces prepared before everything else.
     pub fn apply_rank(&self) -> u8 {
         match self {
-            SupportedResources::IngressClass(_) => 4,
-            SupportedResources::StorageClass(_) => 0,
-            SupportedResources::PersistentVolumeClaim(_) => 1,
-            SupportedResources::Secret(_) | SupportedResources::ConfigMap(_) => 2,
-            SupportedResources::ClusterIssuer(_) => 3,
-            SupportedResources::Service(_) => 5,
+            SupportedResources::IngressClass(_) => 5,
+            SupportedResources::StorageClass(_) => 1,
+            SupportedResources::PersistentVolumeClaim(_) => 2,
+            SupportedResources::Secret(_) | SupportedResources::ConfigMap(_) => 3,
+            SupportedResources::ClusterIssuer(_) => 4,
+            SupportedResources::Service(_) => 6,
             SupportedResources::Pod(_)
             | SupportedResources::Deployment(_)
             | SupportedResources::DaemonSet(_)
             | SupportedResources::StatefulSet(_)
-            | SupportedResources::CronJob(_) => 6,
-            SupportedResources::Ingress(_) => 7,
-            SupportedResources::Namespace(_) => 8,
+            | SupportedResources::CronJob(_) => 7,
+            SupportedResources::Ingress(_) => 8,
+            SupportedResources::Namespace(_) => 0,
         }
     }
 }
@@ -1600,7 +1606,7 @@ volumes:
     fn statefulset_parses_and_fixes_up_like_a_workload() {
         let r = sts(3, "");
         assert_eq!(r.to_string(), "StatefulSet");
-        assert_eq!(r.apply_rank(), 6);
+        assert_eq!(r.apply_rank(), 7);
         let ty: ResourceType = (&r).into();
         assert_eq!(ty, ResourceType::StatefulSet);
         let SupportedResources::StatefulSet(s) = r.fixup().unwrap() else {

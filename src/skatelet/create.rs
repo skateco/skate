@@ -74,7 +74,7 @@ pub async fn create_job_cronjob<D: CreateDeps>(
     // the pod.yaml is already in the store, so we can just run that
 
     let execer = With::<dyn ShellExec>::get(&deps);
-    let policy = deps.get_policy()?;
+    let policy = deps.get_policy(&create_args.namespace).await?;
 
     let ctrl = CronjobController::new(deps.get_db(), execer);
 

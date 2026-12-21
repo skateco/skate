@@ -31,6 +31,7 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     // refuse before changing anything (spec: "leaves the node unchanged")
     check_pinned_region(h, spec)?;
 
+    setup_namespaces(h, spec, opts).await?;
     packages(h, spec)?;
     // before the `containers` range, so on a fresh node that range starts above it
     pinned_region(h, spec)?;
@@ -81,7 +82,13 @@ pub async fn setup(h: &mut Host<'_>, spec: &NodeSpec, opts: &SetupOptions) -> an
     images(h, spec)?;
     kernel_security(h, spec)?;
     dns(h, spec)?;
-    policy(h, spec)?;
+    h.ensure_file(
+        "ingress",
+        crate::ingress_access::PATH,
+        &serde_json::to_vec(&spec.ingress)?,
+        0o644,
+        ROOT,
+    )?;
     deploy(h, spec)?;
     legacy_ipvsmon(h, opts).await?;
     units(h, spec)?;
@@ -564,25 +571,138 @@ fn dns(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The policy is root-owned and writable only by root, in a directory only root can
-/// write to.
-fn policy(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
-    h.ensure_dir("policy", "/etc/skate", Some(0o755), Some(ROOT))?;
-    h.ensure_file(
-        "ingress",
-        crate::ingress_access::PATH,
-        &serde_json::to_vec(&spec.ingress)?,
-        0o644,
-        ROOT,
-    )?;
-    h.ensure_file(
-        "policy",
-        crate::admission::POLICY_PATH,
-        spec.policy.as_bytes(),
-        0o644,
-        ROOT,
-    )?;
+/// Migrate and activate the namespace inventory before starting the gateway.
+async fn setup_namespaces(
+    h: &mut Host<'_>,
+    spec: &NodeSpec,
+    opts: &SetupOptions,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let policy = h.path(crate::admission::POLICY_PATH);
+    let status = || -> Option<_> {
+        let metadata = std::fs::symlink_metadata(&policy).ok()?;
+        metadata
+            .is_file()
+            .then(|| (metadata.mode(), metadata.uid(), std::fs::read(&policy).ok()))
+    };
+    if h.dry_run() {
+        if dry_run_converged(&policy, spec, opts).await {
+            h.unchanged("namespaces", "effective admission policy verified");
+        } else {
+            h.record(
+                "namespaces",
+                Outcome::Planned,
+                "verify and activate the Namespace inventory",
+            );
+        }
+        return Ok(());
+    }
+
+    let previous = status();
+    h.ensure_dir("namespaces", "/etc/skate", Some(0o755), Some(ROOT))?;
+    if let Some(parent) = opts.db_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let db = open_db(&opts.db_path).await?;
+    let workload_names = if crate::skatelet::namespaces::migration_pending(&db).await?
+        && h.query("podman", &["--version"]).is_some()
+    {
+        workload_namespaces(h)?
+    } else {
+        vec![]
+    };
+    let result = crate::skatelet::namespaces::setup_at(
+        &db,
+        &policy,
+        spec.namespace_inventory.as_deref(),
+        &workload_names,
+    )
+    .await;
+    db.close().await;
+    result?;
+    if status() == previous {
+        h.unchanged("namespaces", "effective admission policy verified");
+    } else {
+        h.record(
+            "namespaces",
+            Outcome::Changed,
+            "activated effective admission policy",
+        );
+    }
     Ok(())
+}
+
+/// Opens an existing database read-only. A missing database, a pending migration
+/// or any read error means setup still has work to do.
+async fn dry_run_converged(policy: &std::path::Path, spec: &NodeSpec, opts: &SetupOptions) -> bool {
+    let options = SqliteConnectOptions::new()
+        .filename(&opts.db_path)
+        .read_only(true);
+    let Ok(db) = SqlitePool::connect_with(options).await else {
+        return false;
+    };
+    let pending = sqlx::migrate!("./migrations")
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or_default();
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&db)
+            .await
+            .unwrap_or(None);
+    let result = applied == Some(pending)
+        && crate::skatelet::namespaces::setup_converged(
+            &db,
+            policy,
+            spec.namespace_inventory.as_deref(),
+        )
+        .await
+        .unwrap_or(false);
+    db.close().await;
+    result
+}
+
+fn workload_namespaces(h: &Host<'_>) -> anyhow::Result<Vec<String>> {
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Deserialize)]
+    struct RuntimePod {
+        #[serde(rename = "Labels")]
+        labels: BTreeMap<String, String>,
+    }
+
+    let pods = h
+        .query(
+            "podman",
+            &[
+                "pod",
+                "ps",
+                "--filter",
+                "label=skate.io/namespace",
+                "--format",
+                "json",
+            ],
+        )
+        .context("could not list existing Podman pods for namespace migration")?;
+    let pods: Option<Vec<RuntimePod>> =
+        serde_json::from_str(if pods.is_empty() { "null" } else { &pods })
+            .context("could not read Podman pod labels for namespace migration")?;
+    let secrets = h
+        .query("podman", &["secret", "ls", "--format", "{{.Name}}"])
+        .context("could not list existing Podman secrets for namespace migration")?;
+
+    let mut names: Vec<_> = pods
+        .into_iter()
+        .flatten()
+        .filter_map(|pod| pod.labels.get("skate.io/namespace").cloned())
+        .collect();
+    names.extend(secrets.lines().filter_map(|fqn| {
+        crate::validation::parse_fqn("secret", fqn)
+            .ok()
+            .map(|name| name.namespace)
+    }));
+    Ok(names)
 }
 
 /// Converges the `skate-deploy` group and user, and writes `~skate-deploy/.ssh/authorized_keys`

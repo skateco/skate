@@ -42,6 +42,20 @@ use tokio::sync::mpsc;
 /// `get_node_bootstrap_info` and the raw `execute*` calls run without sudo.
 #[async_trait]
 pub trait NodeClient: Send + Sync {
+    /// The dedicated request also detects peers predating Namespace support.
+    async fn namespace_inventory(
+        &self,
+        _admin: Option<ClusterAdmin<'_>>,
+    ) -> anyhow::Result<Vec<crate::object_list_item::ObjectListItem>> {
+        anyhow::bail!("{} lacks Namespace support", self.node_name())
+    }
+    async fn mutate_namespace(
+        &self,
+        _admin: Option<ClusterAdmin<'_>>,
+        _request: &crate::namespaces::Mutation,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{} lacks Namespace support", self.node_name())
+    }
     /// `Redacted` asks the gateway; `Include` (Secret propagation) is an admin call.
     async fn get_node_system_info(
         &self,
@@ -824,6 +838,35 @@ impl RealSsh {
         ))
     }
 
+    async fn namespace_admin(
+        &self,
+        admin: ClusterAdmin<'_>,
+        payload: Option<&[u8]>,
+    ) -> anyhow::Result<String> {
+        let command = if payload.is_some() {
+            "skatelet admin mutate-namespace-v1"
+        } else {
+            "skatelet admin namespace-inventory-v1"
+        };
+        let out = admin
+            .run_sudo(
+                &self.admin_transport(),
+                &self.node_name,
+                command,
+                payload,
+                false,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        anyhow::ensure!(
+            out.exit_status == Some(0),
+            "{}: namespace operation failed: {}",
+            self.node_name,
+            out.stderr.trim()
+        );
+        Ok(out.stdout)
+    }
+
     fn admin_transport(&self) -> Self {
         let mut transport = self.clone();
         if let Some(client) = &self.admin_client {
@@ -1071,6 +1114,46 @@ impl NodeClient for RealSsh {
             spec_json,
         )
         .await
+    }
+
+    async fn namespace_inventory(
+        &self,
+        admin: Option<ClusterAdmin<'_>>,
+    ) -> anyhow::Result<Vec<crate::object_list_item::ObjectListItem>> {
+        let json = match admin {
+            Some(admin) => self.namespace_admin(admin, None).await?,
+            None => {
+                self.gateway
+                    .collect(self, Request::NamespaceInventoryV1 {})
+                    .await?
+                    .stdout
+            }
+        };
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    async fn mutate_namespace(
+        &self,
+        admin: Option<ClusterAdmin<'_>>,
+        request: &crate::namespaces::Mutation,
+    ) -> anyhow::Result<()> {
+        match admin {
+            Some(admin) => {
+                self.namespace_admin(admin, Some(&serde_json::to_vec(request)?))
+                    .await?;
+            }
+            None => {
+                self.gateway
+                    .collect(
+                        self,
+                        Request::MutateNamespaceV1 {
+                            mutation: request.clone(),
+                        },
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn apply_resource(&self, manifest: &str) -> Result<(String, String), Box<dyn Error>> {
@@ -1392,7 +1475,6 @@ mod tests {
             default_key: Some("/deploy".into()),
             deploy_keys: vec![],
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![],
         };
@@ -1461,7 +1543,6 @@ mod tests {
             default_key: Some("/deploy".into()),
             deploy_keys: vec![],
             ingress: Default::default(),
-            policy: None,
             pinned_id_region: None,
             nodes: vec![],
         };

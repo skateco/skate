@@ -5,6 +5,7 @@ pub(crate) mod daemonset;
 pub(crate) mod deployment;
 pub(crate) mod ingress;
 pub(crate) mod lister;
+pub(crate) mod namespace;
 mod node;
 #[cfg(test)]
 mod pinned;
@@ -163,6 +164,8 @@ pub struct GetSecretArgs {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum GetCommands {
+    #[command(aliases(["namespaces","ns"]))]
+    Namespace(namespace::GetNamespaceArgs),
     #[command(alias("pods"))]
     Pod(GetObjectArgs),
     #[command(alias("deployments"))]
@@ -205,6 +208,7 @@ impl<D: GetDeps + refresh::RefreshDeps> Get<D> {
     pub async fn get(&self, args: GetArgs) -> Result<(), SkateError> {
         let global_args = args.clone();
         match args.commands {
+            GetCommands::Namespace(args) => self.get_namespaces(args).await,
             GetCommands::Pod(args) => self.get_pod(global_args, args).await,
             GetCommands::Deployment(args) => self.get_deployment(global_args, args).await,
             GetCommands::Statefulset(args) => {
@@ -694,7 +698,13 @@ mod tests {
     #[tokio::test]
     async fn get_all_reads_secret_values_only_with_show_values() {
         for show_values in [true, false] {
-            let client = MockNodeClient::new("node-1");
+            // An admin backup also reads the protected Namespace inventory into
+            // the node's system info, so the node must report system info.
+            let client =
+                MockNodeClient::new("node-1").with_host_info(crate::node_client::HostInfo {
+                    system_info: Some(Default::default()),
+                    ..Default::default()
+                });
             let get = Get {
                 deps: TestDeps {
                     client: client.clone(),
@@ -709,9 +719,19 @@ mod tests {
             .await
             .unwrap();
             let calls = client.calls();
-            assert_eq!(calls.len(), 1, "{calls:?}");
             assert_eq!(calls[0].0, "get_node_system_info");
             assert_eq!(calls[0].1.starts_with("Include"), show_values, "{calls:?}");
+            // Only the admin backup reads the full Namespace inventory, with sudo.
+            let expected: &[(&str, &str)] = if show_values {
+                &[("namespace_inventory", "admin")]
+            } else {
+                &[]
+            };
+            let rest: Vec<(&str, &str)> = calls[1..]
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            assert_eq!(rest, expected, "{calls:?}");
         }
     }
 }

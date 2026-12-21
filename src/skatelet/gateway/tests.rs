@@ -153,7 +153,7 @@ fn fixed_up(yaml: &str) -> SupportedResources {
     SupportedResources::try_from(&v).unwrap().fixup().unwrap()
 }
 
-/// A Namespace as the client sends it (the k8s yaml parser doesn't accept Namespaces).
+/// The old generic manifest path must not mutate Namespace records.
 fn namespace_doc(name: &str) -> String {
     let ns = SupportedResources::Namespace(k8s_openapi::api::core::v1::Namespace {
         metadata: ObjectMeta {
@@ -413,23 +413,14 @@ async fn scheduler_delete_records_no_tombstone() {
 }
 
 #[tokio::test]
-async fn namespace_delete_records_a_tombstone_per_object() {
+async fn namespace_tombstone_cannot_start_cleanup() {
     let h = Harness::new().await;
     store_configmap(&h.deps.db, "a", 2).await;
-    store_configmap(&h.deps.db, "b", 6).await;
-    let s = h.run(&tombstoned("namespace", "web", "web", 1)).await;
-    s.assert_ok();
-    assert_eq!(
-        tombstones(&h.deps.db)
-            .await
-            .into_iter()
-            .map(|(k, g, _)| (k, g))
-            .collect::<Vec<_>>(),
-        vec![
-            ("configmap/web/a".to_string(), 3),
-            ("configmap/web/b".to_string(), 7)
-        ]
-    );
+    h.run(&tombstoned("namespace", "web", "web", 1))
+        .await
+        .assert_rejected("tombstone");
+    assert!(tombstones(&h.deps.db).await.is_empty());
+    assert_eq!(list_resources(&h.deps.db).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -956,9 +947,13 @@ impl WithDB for SecretStoreDeps {
         self.db.clone()
     }
 }
+#[async_trait::async_trait]
 impl WithPolicy for SecretStoreDeps {
-    fn get_policy(&self) -> Result<Policy, anyhow::Error> {
-        Ok(no_grants())
+    async fn get_policy(
+        &self,
+        _namespace: &str,
+    ) -> anyhow::Result<crate::skatelet::namespaces::PolicyLease> {
+        Ok(no_grants().into())
     }
 }
 impl ApplyDeps for SecretStoreDeps {}
@@ -1109,18 +1104,14 @@ async fn apply_with_one_skate_document_is_rejected_and_nothing_applied() {
 }
 
 #[tokio::test]
-async fn apply_doc_without_namespace_defaults_to_default() {
+async fn generic_namespace_apply_is_rejected() {
     let h = Harness::new().await;
-    // a Namespace has no metadata.namespace; skate defaults it to "default"
     let doc = namespace_doc("web");
     let r = &parse_resources(&doc).unwrap()[0];
-    assert_eq!(
-        resource_namespaces(r),
-        BTreeSet::from(["default".to_string(), "web".to_string()])
-    );
+    assert_eq!(resource_namespaces(r), BTreeSet::from(["web".to_string()]));
     let s = h.run(&apply(doc)).await;
-    s.assert_ok();
-    assert_eq!(s.audit().targets, vec!["namespace/default/web"]);
+    s.assert_rejected("versioned Namespace");
+    assert_eq!(s.audit().targets, vec!["namespace/web"]);
 }
 
 #[tokio::test]

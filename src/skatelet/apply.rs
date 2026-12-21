@@ -84,42 +84,69 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
     object: &SupportedResources,
 ) -> Result<(), SkateError> {
     validate_resource_names(object)?;
+    let namespace = object.name().namespace;
+    let mut live_namespaces = std::collections::BTreeMap::new();
+    if !matches!(object, SupportedResources::Namespace(_)) {
+        let db = deps.get_db();
+        for name in super::gateway::resource_namespaces(object) {
+            if let Some(policy) = super::namespaces::check_live(&db, &name).await? {
+                live_namespaces.insert(name, policy);
+            }
+        }
+    }
 
     let execer = With::<dyn ShellExec>::get;
-    // Only resources that play something through podman need the policy, so a broken
-    // policy file doesn't block services or ingresses. Admission itself happens in the
-    // controllers (and `apply_play`), before anything is stored or started.
-    let policy = || deps.get_policy();
+    // Check admission before any controller stores or starts the resource.
+    let policy = || deps.get_policy(&namespace);
 
     match object {
         SupportedResources::Deployment(deployment) => {
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = DeploymentController::new(deps.get_db(), execer(&deps), pod_controller);
-            ctrl.apply(deployment, &policy()?).await?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
+            ctrl.apply(deployment, admission).await?;
         }
         SupportedResources::StatefulSet(sts) => {
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = StatefulSetController::new(deps.get_db(), execer(&deps), pod_controller);
-            ctrl.apply(sts, &policy()?).await?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
+            ctrl.apply(sts, admission).await?;
         }
         SupportedResources::DaemonSet(daemonset) => {
             let pod_controller = PodController::new(execer(&deps));
             let ctrl = DaemonSetController::new(deps.get_db(), execer(&deps), pod_controller);
-            ctrl.apply(daemonset, &policy()?).await?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
+            ctrl.apply(daemonset, admission).await?;
         }
         SupportedResources::Pod(pod) => {
-            let policy = policy()?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
             // admit before looking anything up, so a rejected pod fails on admission
-            crate::admission::admit_resource(&policy, object).map_err(|e| anyhow::anyhow!(e))?;
+            crate::admission::admit_resource(admission, object).map_err(|e| anyhow::anyhow!(e))?;
             let ns = pod.metadata.namespace.clone().unwrap_or_default();
             let configmaps = resolve_configmaps(&deps.get_db(), pod.spec.as_ref(), &ns).await?;
             let ctrl = PodController::new(execer(&deps));
-            ctrl.apply(pod, &policy, &configmaps)?;
+            ctrl.apply(pod, admission, &configmaps)?;
             crate::controllers::pod::store_standalone_pod(&deps.get_db(), pod).await?;
         }
         SupportedResources::Secret(secret) => {
             let ctrl = SecretController::new(execer(&deps));
-            ctrl.apply(secret, &policy()?)?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
+            ctrl.apply(secret, admission)?;
         }
         SupportedResources::ConfigMap(configmap) => {
             ConfigMapController::new(deps.get_db())
@@ -137,7 +164,11 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
         }
         SupportedResources::CronJob(cron) => {
             let ctrl = CronjobController::new(deps.get_db(), execer(&deps));
-            ctrl.apply(cron, &policy()?).await?;
+            let admission = match live_namespaces.get(&namespace) {
+                Some(policy) => policy,
+                None => &policy().await?,
+            };
+            ctrl.apply(cron, admission).await?;
         }
         SupportedResources::Service(service) => {
             let ctrl = ServiceController::new(deps.get_db(), execer(&deps), VAR_PATH);
@@ -148,7 +179,9 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
             let ctrl = ClusterIssuerController::new(deps.get_db(), ingress_ctrl);
             ctrl.apply(issuer).await?;
         }
-        SupportedResources::Namespace(_) => {}
+        SupportedResources::Namespace(_) => {
+            return Err("use the versioned Namespace operation".to_string().into());
+        }
         SupportedResources::PersistentVolumeClaim(pvc) => {
             PvcController::new(deps.get_db(), execer(&deps))
                 .apply(pvc)

@@ -1,0 +1,17 @@
+# Deployers can create empty namespaces without sudo.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: web
+---
+# Changing this annotation requires the administrator's sudo password.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  annotations:
+    admission.skate.io/grants: |
+      hostPID: true
+      hostPath:
+        - prefix: /proc
+          readOnly: true

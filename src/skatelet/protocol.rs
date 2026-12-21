@@ -69,6 +69,10 @@ pub struct ObjectRef {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Request {
+    NamespaceInventoryV1 {},
+    MutateNamespaceV1 {
+        mutation: crate::namespaces::Mutation,
+    },
     Apply {
         manifest: String,
         prune: bool,

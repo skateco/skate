@@ -1,5 +1,53 @@
 # Upgrading
 
+## Persistent Namespace grants
+
+Pause cluster writes and node joins during the upgrade. Use the same release of
+the CLI and skatelet. Back up the old config, each node's SQLite database, and
+its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
+
+1. With the old CLI on `PATH`, export a proposed Namespace inventory. The converter
+   requires [ruamel.yaml](https://pypi.org/project/ruamel.yaml/) in its Python environment.
+   Use `--skateconfig` for a non-default configuration file and repeat `--namespace`
+   for each empty namespace known to your team.
+
+   ```shell
+   umask 077
+   hack/migrate-access-policy.py --context production --discover --namespace empty > namespaces.yaml
+   ```
+
+   Review the result alongside the installed policy on **each** node. Discovery
+   reads resources, Pods and implicit PVCs. The installed files may contain grants
+   absent from the local config, and there may be different grants for the same
+   name on different nodes.
+2. Remove the legacy `policy` key from the active cluster configuration. Upgrade
+   every node with the new CLI, for example `skate upgrade --context production node node-1`.
+   The first successful setup adopts existing resource namespaces and valid local
+   custom grants. It records the migration so later setup runs preserve changes
+   and revocations. If setup rejects an invalid or unrepresentable policy, resolve
+   the reported issue as an administrator using the backed-up originals for review,
+   then retry the upgrade. The old policy file is preserved on validation failure.
+3. Review each node's migrated inventory with the password-authenticated admin
+   connection. To inspect an individual node, log in with the admin account and run
+   `sudo skatelet admin namespace-inventory-v1`. Resolve differences by deciding which
+   grants to keep, if any, and putting that complete definition in the proposed
+   manifest. Applying a plain manifest to a protected namespace revokes its grants.
+   Add approved node-only grants to the proposed inventory before applying it.
+
+   ```shell
+   skate apply --context production --dry-run -f namespaces.yaml
+   skate apply --context production -f namespaces.yaml
+   skate get all --context production -A -o yaml --neat --show-values > verified.yaml
+   ```
+
+   Verify the full export and the per-node inventories agree, then check admission
+   for representative workloads with and without grants. Resume writes after all
+   nodes confirm activation. Existing workloads continue running through adoption.
+4. For rollback, pause writes and take a fresh admin export of the effective grants.
+   Reconcile those grants with the backed-up policy for each node. Restore compatible
+   binaries, databases and the legacy configuration together. Verify the policy on
+   each node before reopening access, especially any grants revoked since the backup.
+
 ## Skate after v1.2.0-rc14 (unreleased) — breaking ingress changes
 
 **Upgrade every skatelet before replacing the ingress image.** Skip 1.1.0.
@@ -427,8 +475,8 @@ they use any of:
 - `io.podman.annotations.*` and similar Podman annotations (always rejected)
 
 Pod fields the admission gate doesn't recognise are rejected too. Grant what each
-namespace needs in the cluster's `policy` map before applying (see
-[The policy](./README.md#the-policy)).
+namespace needs in the cluster's `policy` map before applying on v1.0.0. Current
+releases use [Namespace grants](./README.md#the-policy).
 
 #### Resource names must be DNS-1123
 

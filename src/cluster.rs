@@ -4,12 +4,12 @@ use crate::deps::{SshManager, With};
 use crate::errors::SkateError;
 use crate::node_client::{NodeClients, SecretValues};
 use crate::refresh::{Refresh, RefreshDeps};
-use crate::scheduler::{DefaultScheduler, Scheduler};
+use crate::scheduler::DefaultScheduler;
 use crate::skate::ConfigFileArgs;
+use crate::skatelet::database::resource::ResourceType;
 use crate::state::state::ClusterState;
 use crate::supported_resources::SupportedResources;
 use clap::{Args, Subcommand};
-use std::error::Error;
 use std::sync::Arc;
 
 #[derive(Debug, Args)]
@@ -250,10 +250,6 @@ impl<D: ClusterDeps> Cluster<D> {
         )
         .await?;
 
-        if !dry_run {
-            crate::tombstones::report(&crate::tombstones::settle(&conns, &state, &[], &[]).await);
-        }
-
         let watch = lease.as_ref().map(|l| l.watch());
         self.propagate_existing_resources(&conns, None, &state, dry_run, rebalance, session, watch)
             .await?;
@@ -270,14 +266,31 @@ impl<D: ClusterDeps> Cluster<D> {
         rebalance: bool,
         session: Arc<AdminSession>,
         lease: Option<crate::write_lease::LeaseWatch>,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<(), SkateError> {
         let catalogue = state.catalogue(None, &[], None, None);
 
         let all_manifests: Result<Vec<SupportedResources>, _> = catalogue
             .iter()
+            .filter(|item| item.object.resource_type != ResourceType::Namespace)
             .map(|item| SupportedResources::from_record(item.object))
             .collect();
         let all_manifests = crate::scheduler::node_ports::prepare_replan(state, all_manifests?);
+
+        let inventory = crate::namespace_plan::Inventory::read(all_conns, state).await;
+        let stage = crate::namespace_plan::prepare(
+            all_conns,
+            &inventory,
+            all_manifests,
+            session.cluster(&state.cluster_name),
+            lease.as_ref(),
+            dry_run,
+        )
+        .await;
+        if !dry_run {
+            crate::tombstones::report(
+                &crate::tombstones::settle(all_conns, state, &[], &[], &stage.blocked).await,
+            );
+        }
 
         let mut filtered_state = state.clone();
         filtered_state
@@ -286,7 +299,7 @@ impl<D: ClusterDeps> Cluster<D> {
 
         println!(
             "rescheduling {} resources across {} nodes",
-            all_manifests.len(),
+            stage.objects.len(),
             filtered_state.nodes.len()
         );
 
@@ -294,12 +307,17 @@ impl<D: ClusterDeps> Cluster<D> {
             .rebalancing(rebalance)
             .watching(lease);
 
-        scheduler
-            .schedule(all_conns, &mut filtered_state, all_manifests, dry_run)
-            .await?
-            .check()?;
-
-        Ok(())
+        crate::namespace_plan::finish(
+            stage.errors,
+            crate::apply::schedule_resources(
+                &scheduler,
+                all_conns,
+                &mut filtered_state,
+                stage.objects,
+                dry_run,
+            )
+            .await,
+        )
     }
 }
 
@@ -445,6 +463,9 @@ mod tests {
                 client: node1.clone(),
             },
         };
+        let lease = crate::write_lease::WriteLease::acquire(&conns, "reschedule test")
+            .await
+            .unwrap();
         cluster
             .propagate_existing_resources(
                 &conns,
@@ -453,7 +474,7 @@ mod tests {
                 false,
                 false,
                 Arc::new(AdminSession::with_password(None)),
-                None,
+                Some(lease.watch()),
             )
             .await
             .unwrap();
@@ -466,6 +487,86 @@ mod tests {
         // node-1 already holds it unchanged; node-2 gets it
         assert_eq!(applied(&node1), 0);
         assert_eq!(applied(&node2), 1);
+    }
+
+    #[tokio::test]
+    async fn reschedule_never_selects_a_namespace_copy_for_repair() {
+        use crate::test_helpers::objects::{node_state, stored_record};
+        use crate::test_helpers::ssh_mocks::namespace_record;
+        let namespace = |grant: &str, generation: i64| {
+            let mut manifest = k8s_openapi::api::core::v1::Namespace::default();
+            manifest.metadata.name = Some("monitor".into());
+            manifest.metadata.generation = Some(generation);
+            manifest.metadata.annotations =
+                Some([(crate::namespaces::GRANTS.into(), grant.into())].into());
+            namespace_record(&manifest)
+        };
+        let left = namespace("hostPID: true", 1);
+        let right = namespace("hostIPC: true", 2);
+        let mut a = node_state("node-1");
+        a.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![
+            left.clone(),
+            stored_record(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: config, namespace: monitor}\n",
+                |_| {},
+            ),
+        ];
+        let mut b = node_state("node-2");
+        b.host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources = vec![right.clone()];
+        let state = ClusterState {
+            cluster_name: "test".into(),
+            nodes: vec![a, b],
+            ..Default::default()
+        };
+        let node1 = MockNodeClient::new("node-1").with_namespaces(vec![left]);
+        let node2 = MockNodeClient::new("node-2").with_namespaces(vec![right]);
+        let conns = NodeClients {
+            clients: vec![Box::new(node1.clone()), Box::new(node2.clone())],
+        };
+        let cluster = Cluster {
+            deps: TestDeps {
+                client: node1.clone(),
+            },
+        };
+        let lease = crate::write_lease::WriteLease::acquire(&conns, "reschedule test")
+            .await
+            .unwrap();
+        let error = cluster
+            .propagate_existing_resources(
+                &conns,
+                None,
+                &state,
+                false,
+                false,
+                Arc::new(AdminSession::with_password(None)),
+                Some(lease.watch()),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("monitor") && error.contains("node-1") && error.contains("node-2"),
+            "{error}"
+        );
+        for node in [node1, node2] {
+            assert!(
+                node.calls()
+                    .iter()
+                    .all(|(op, _)| op != "mutate_namespace" && op != "apply_resource")
+            );
+        }
     }
 
     struct KeySsh {

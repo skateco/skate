@@ -493,34 +493,55 @@ idmapped mounts, so mounting a host path never changes the ownership of host fil
 
 ### The policy
 
-The policy is `/etc/skate/policy.yaml` on each node, owned by root. If the file is
-missing, the node uses the built-in default
-([src/resources/default-policy.yaml](./src/resources/default-policy.yaml)): the `skate`
-namespace gets `hostNetwork`, the `/var/lib/skate/dns` and `/var/lib/skate/ingress`
-host paths that coredns and the ingress need, and a read-only `/etc/resolv.conf` for
-coredns. Every other namespace gets nothing.
+Each node compiles its stored Namespace grants into the root-owned
+`/etc/skate/policy.yaml`. The shipped policy gives `skate` the host access its
+infrastructure needs. Other namespaces start without host privileges. The
+`skate` and `defaults` names do not accept custom grants.
 
-To grant namespaces from cluster configuration, add a `policy` map to the cluster.
-Each value uses the policy grant fields shown below. These grants are merged with the
-shipped `skate` entry. `skate` and `defaults` are reserved and cannot be configured;
-unlisted namespaces stay default-deny. For example:
+A deploy credential can create an empty namespace with a plain Namespace manifest,
+or create it on first use by applying a resource in that namespace. Skate stores
+the Namespace on every configured node, including cordoned nodes. For example, on
+a cluster where `web` has yet to be created, a deployer can run:
 
-```yaml
-clusters:
-- name: production
-  policy:
-    monitoring:
-      hostPath:
-      - prefix: /proc
-        readOnly: true
-    hp-test:
-      hostPath:
-      - prefix: /var/lib/skate-test
-  nodes: []
+```shell
+skate apply -f - <<'YAML'
+apiVersion: v1
+kind: Secret
+metadata:
+  name: app-settings
+  namespace: web
+stringData:
+  mode: demo
+YAML
+skate get namespace web
 ```
 
-Re-running `skate create node` installs policy changes on each node. A namespace's
-entry replaces `defaults`; it isn't merged with it.
+To grant host access, apply a Namespace with an `admission.skate.io/grants`
+annotation. Skate uses your admin SSH credential and prompts for your sudo password.
+The [Namespace examples](./examples/namespaces.yaml) include a plain namespace
+and a granted namespace. All configured nodes must be reachable and confirm the
+policy before dependent workloads can be placed.
+
+To revoke all of a namespace's grants, apply its full Namespace manifest with the
+annotation removed. Preserve any labels and annotations you still want. For a
+`monitoring` namespace with no other metadata, run:
+
+```shell
+skate apply -f - <<'YAML'
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+YAML
+```
+
+Revocation requires sudo and affects subsequent pod admissions. Running pods retain
+their access until they stop. To delete the contents and the Namespace record, run
+`skate delete namespace monitoring`. Deleting a protected Namespace requires sudo,
+and deleting any Namespace requires every configured node to be reachable. If cleanup
+fails, retry deletion to finish it. A recreated Namespace starts without grants.
+
+The compiled policy uses the format below.
 
 <!-- policy-example: tested by src/admission/tests.rs -->
 ```yaml
@@ -548,8 +569,8 @@ namespaces:
 Other grants: `privileged`, `hostPID`, `hostIPC`, `hostUsers`, `capabilities` (eg
 `[NET_ADMIN]`), `sysctls` (eg `[net.core.somaxconn]`), `seccompUnconfined`,
 `appArmorUnconfined`, `seLinuxOptions` and `unmaskedProcMount`. A `hostPath` grant
-covers every path under its `prefix`; with `readOnly: true` it covers read-only mounts
-only. Podman annotations (`io.podman.annotations.*` and similar) are always rejected.
+covers every path under its `prefix`. Use `readOnly: true` to allow only read-only
+mounts. Podman annotations (`io.podman.annotations.*` and similar) are always rejected.
 
 ### Breaking change: existing data
 
@@ -882,8 +903,8 @@ Podman runs pods as root, so `skate exec` connects with the admin credential and
 
 ## Exporting resources
 
-`skate get all` lists every kind `skate apply` takes, except Pods: StorageClasses,
-PVCs, Secrets, ClusterIssuers, Services, Deployments, StatefulSets, DaemonSets, CronJobs and Ingresses.
+`skate get all` lists user Namespaces, StorageClasses, PVCs, Secrets, ClusterIssuers,
+IngressClasses, Services, Deployments, StatefulSets, DaemonSets, CronJobs and Ingresses.
 With `-o yaml` it prints one document per resource, in the order apply needs them.
 
 ```shell
@@ -919,12 +940,14 @@ place.
 
 Without `--show-values`, Secrets print as `<redacted>` and stderr says so. `apply`
 refuses a Secret holding `<redacted>` values, so it never overwrites real ones.
-Volume data is not exported, only the PVC objects.
+Structured exports with deploy credentials omit protected Namespace documents and warn
+on stderr. Use `--show-values` for a backup that includes their grants along with
+Secret values. Back up volume data separately.
 
 `skate apply` also reads the `kind: List` that `skate get <kind> -o yaml --neat`
-prints, and it applies resources in kind order (StorageClasses and PVCs, then
-Secrets, ClusterIssuers, Services, workloads and Ingresses), whatever order the files
-list them in.
+prints. It applies Namespaces first, then StorageClasses, PVCs, Secrets,
+ClusterIssuers, IngressClasses, Services, workloads and Ingresses, regardless
+of their input order.
 
 ## Editing resources
 
@@ -1019,7 +1042,9 @@ restrict,command="skatelet gateway-client --id <name>" <key>
 The gateway accepts one allowlisted request through a root-owned socket. **No
 deploy-path operation ever runs caller-controlled code as the deploy UID.** The
 `skate` namespace is admin-only; deploy credentials cannot apply, delete, or create
-jobs there.
+jobs there. Deploy credentials show the existence and protection status of a
+Namespace. Creating grants, changing or deleting a protected Namespace, and reading
+its full manifest require the admin credential and sudo password.
 
 Secrets read over the deploy path show every value as `<redacted>`. To read the values,
 `skate get secret <name> -n <namespace> --show-values` goes over the admin credential

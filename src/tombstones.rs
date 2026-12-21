@@ -3,7 +3,7 @@ use crate::skatelet::database::resource::ResourceType;
 use crate::skatelet::protocol::ObjectRef;
 use crate::state::state::ClusterState;
 use crate::util::NamespacedName;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Settled {
@@ -17,6 +17,7 @@ pub(crate) async fn settle(
     state: &ClusterState,
     kinds: &[ResourceType],
     keep: &[(ResourceType, NamespacedName)],
+    blocked_namespaces: &BTreeSet<String>,
 ) -> Settled {
     let mut settled = Settled::default();
     let mut unfinished = vec![];
@@ -24,6 +25,9 @@ pub(crate) async fn settle(
     for copy in state.deleted_copies(kinds, None) {
         let kind = copy.object.resource_type.clone();
         let name = copy.object.name.clone();
+        if kind == ResourceType::Namespace || blocked_namespaces.contains(&name.namespace) {
+            continue;
+        }
         if keep.iter().any(|(k, n)| *k == kind && *n == name) {
             unfinished.push((kind, name));
             continue;
@@ -78,6 +82,11 @@ pub(crate) async fn settle(
             continue;
         };
         for t in &si.tombstones {
+            if t.resource_type == ResourceType::Namespace
+                || blocked_namespaces.contains(&t.namespace)
+            {
+                continue;
+            }
             if !(kinds.is_empty() || kinds.contains(&t.resource_type)) {
                 continue;
             }
@@ -186,7 +195,7 @@ mod tests {
             holding(node_state("n1"), 0, Some(6)),
             holding(node_state("n3"), 5, None),
         ]);
-        let settled = settle(&conns(&clients), &s, &[], &[]).await;
+        let settled = settle(&conns(&clients), &s, &[], &[], &BTreeSet::new()).await;
         assert!(settled.errors.is_empty(), "{:?}", settled.errors);
         assert_eq!(settled.deleted.len(), 1);
         assert_eq!(settled.forgotten, 1);
@@ -212,7 +221,7 @@ mod tests {
         let mut away = node_state("n3");
         away.host_info = None;
         let s = state(vec![holding(node_state("n1"), 0, Some(6)), away]);
-        let settled = settle(&conns(&clients), &s, &[], &[]).await;
+        let settled = settle(&conns(&clients), &s, &[], &[], &BTreeSet::new()).await;
         assert_eq!(settled, Settled::default());
         assert!(clients[0].calls().is_empty());
     }
@@ -225,7 +234,14 @@ mod tests {
             holding(node_state("n3"), 5, None),
         ]);
         let keep = [(ResourceType::ConfigMap, NamespacedName::new("cfg", "web"))];
-        let settled = settle(&conns(&clients), &s, &[ResourceType::ConfigMap], &keep).await;
+        let settled = settle(
+            &conns(&clients),
+            &s,
+            &[ResourceType::ConfigMap],
+            &keep,
+            &BTreeSet::new(),
+        )
+        .await;
         assert_eq!(settled, Settled::default());
         assert!(clients.iter().all(|c| c.calls().is_empty()));
     }
@@ -240,7 +256,7 @@ mod tests {
             holding(node_state("n1"), 0, Some(6)),
             holding(node_state("n3"), 5, None),
         ]);
-        let settled = settle(&conns(&clients), &s, &[], &[]).await;
+        let settled = settle(&conns(&clients), &s, &[], &[], &BTreeSet::new()).await;
         assert_eq!(settled.forgotten, 0);
         assert!(
             settled.errors[0].contains("podman exploded"),
