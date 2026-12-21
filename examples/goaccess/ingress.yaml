@@ -1,0 +1,16 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dashboard
+  namespace: goaccess
+spec:
+  # No class selects the default "internal" class: private networks only.
+  # To restrict access further, select an IngressClass with narrower ranges.
+  rules:
+  - host: analytics.example.test
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service: {name: dashboard.goaccess, port: {number: 8080}}
