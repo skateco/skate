@@ -300,4 +300,41 @@ mod tests {
         let file = format!("{}/{}.state", crate::config::cache_dir(), name);
         assert!(!std::path::Path::new(&file).exists(), "{file}");
     }
+
+    /// Task 2.3: `skate refresh --json` prints the deploy view only: it never reads
+    /// the admin Namespace inventory, and it writes no state file with Namespaces.
+    #[tokio::test]
+    async fn refresh_reads_namespaces_only_over_the_deploy_path() {
+        use crate::get::namespace::tests::{granted, nodes, plain, redacted, system};
+        use crate::test_helpers::cli_cluster::{CURRENT, Nodes, config_args};
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        // a stale file from an older release may exist: the refresh must not touch it
+        let file = format!("{}/{}.state", crate::config::cache_dir(), CURRENT);
+        let stat = || {
+            std::fs::metadata(&file)
+                .ok()
+                .map(|m| (m.len(), m.modified().unwrap()))
+        };
+        let before = stat();
+        let nodes = nodes(
+            &[plain(), redacted(), system()],
+            &[plain(), granted(), system()],
+        );
+        Refresh {
+            deps: Nodes::new(nodes.clone()),
+        }
+        .refresh(RefreshArgs {
+            config: config_args(&dir, None),
+            json: true,
+        })
+        .await
+        .unwrap();
+        for node in &nodes {
+            for (op, arg) in node.calls() {
+                assert_eq!(op, "get_node_system_info", "{arg}");
+                assert!(arg.starts_with("Redacted"), "{arg}");
+            }
+        }
+        assert_eq!(stat(), before, "{file}");
+    }
 }

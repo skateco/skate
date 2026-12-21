@@ -912,6 +912,128 @@ mod tests {
             }
         }
 
+        fn granted(name: &str) -> k8s_openapi::api::core::v1::Namespace {
+            k8s_openapi::api::core::v1::Namespace {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(name.into()),
+                    annotations: Some(
+                        [(crate::namespaces::GRANTS.into(), "hostPID: true".into())].into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn protected_namespace_delete_prompts_for_the_password_once_across_all_nodes() {
+            use crate::admin_session::testing::{ScriptedPrompt, sudo_ok};
+            use crate::node_client::NodeClient;
+            use crate::test_helpers::ssh_mocks::MockTransport;
+            let row = crate::test_helpers::ssh_mocks::namespace_record(&granted("monitor"));
+            let transports: Vec<_> = (0..3)
+                .map(|_| {
+                    let t = MockTransport::default();
+                    for _ in 0..16 {
+                        t.push_events(sudo_ok(""));
+                    }
+                    t
+                })
+                .collect();
+            let mocks: Vec<_> = transports
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    MockNodeClient::new(&format!("n{}", i + 1))
+                        .with_namespaces(vec![row.clone()])
+                        .with_admin_transport(t.clone())
+                })
+                .collect();
+            let conns = NodeClients {
+                clients: mocks
+                    .iter()
+                    .map(|m| Box::new(m.clone()) as Box<dyn NodeClient>)
+                    .collect(),
+            };
+            let lease = crate::write_lease::WriteLease::acquire(&conns, "skate delete namespace")
+                .await
+                .unwrap();
+            let prompt = ScriptedPrompt::new(&["pw"]);
+            let session = prompt.session();
+            delete_namespace_copies(&conns, "monitor", session.cluster("c"), &lease.watch())
+                .await
+                .unwrap();
+            assert_eq!(prompt.prompts().len(), 1, "{:?}", prompt.prompts());
+            for (node, t) in mocks.iter().zip(&transports) {
+                let mutations: Vec<_> = node
+                    .calls()
+                    .into_iter()
+                    .filter(|(op, _)| op == "mutate_namespace")
+                    .map(|(_, arg)| arg)
+                    .collect();
+                // mark and finalize, both through sudo
+                assert_eq!(mutations, ["admin monitor", "admin monitor"]);
+                let commands: Vec<_> = t.calls().into_iter().map(|c| c.command).collect();
+                assert_eq!(
+                    commands
+                        .iter()
+                        .filter(|c| c.contains("skatelet admin mutate-namespace-v1"))
+                        .count(),
+                    2,
+                    "{commands:?}"
+                );
+                assert!(node.namespace_inventory(None).await.unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn namespace_delete_reads_the_inventory_under_the_write_lease() {
+            let dir = TempDir::new();
+            let plain = k8s_openapi::api::core::v1::Namespace {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some("web".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let row = crate::test_helpers::ssh_mocks::namespace_record(&plain);
+            let nodes = Nodes::new(vec![
+                MockNodeClient::new("n1").with_namespaces(vec![row.clone()]),
+                MockNodeClient::new("n2").with_namespaces(vec![row]),
+            ]);
+            let delete = Delete {
+                deps: nodes.clone(),
+            };
+            delete
+                .delete(DeleteArgs {
+                    config: config_args(&dir, None),
+                    command: DeleteCommands::Namespace(DeleteNamespaceArgs {
+                        name: "web".into(),
+                        config: config_args(&dir, None),
+                    }),
+                })
+                .await
+                .unwrap();
+            for node in &nodes.current {
+                let ops: Vec<_> = node.calls().into_iter().map(|(op, _)| op).collect();
+                let lease = ops.iter().position(|op| op == "take_write_lease").unwrap();
+                let inventory = ops
+                    .iter()
+                    .position(|op| op == "namespace_inventory")
+                    .unwrap();
+                let mutate = ops.iter().position(|op| op == "mutate_namespace").unwrap();
+                assert!(lease < inventory && inventory < mutate, "{ops:?}");
+                // a plain namespace needs no sudo
+                assert!(
+                    node.calls()
+                        .iter()
+                        .all(|(op, arg)| op != "mutate_namespace" || arg == "deploy web"),
+                    "{:?}",
+                    node.calls()
+                );
+            }
+        }
+
         #[tokio::test]
         async fn a_mounted_pvc_is_not_removed_anywhere() {
             let dir = TempDir::new();

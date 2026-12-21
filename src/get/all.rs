@@ -778,4 +778,160 @@ mod tests {
         assert_eq!(neat_hint(&sections, &Some(OutputFormat::Name), false), None);
         assert_eq!(neat_hint(&[], &yaml, false), None);
     }
+
+    /// Spec "Safe deploy export": over the deploy path, a structured `get all` lists a
+    /// grant-free Namespace once, omits the protected one with a warning and leaks no
+    /// grants. The admin inventory is never read.
+    #[tokio::test]
+    async fn deploy_export_warns_and_omits_protected_namespaces() {
+        use crate::get::namespace::tests::{
+            Deps, assert_no_grants, granted, nodes, plain, redacted, system,
+        };
+        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        let dir = TempDir::new();
+        let mut deploy = records();
+        deploy.extend([plain(), redacted(), system()]);
+        let nodes = nodes(&deploy, &[plain(), granted(), system()]);
+        let get = Get {
+            deps: Deps(Nodes::new(nodes.clone())),
+        };
+        for output in [OutputFormat::Yaml, OutputFormat::Json] {
+            let args = GetAllArgs {
+                object: GetObjectArgs {
+                    config: config_args(&dir, None),
+                    output: Some(output.clone()),
+                    ..args(None)
+                },
+                show_values: false,
+            };
+            let sections = get
+                .all_sections(
+                    &Config::load(Some(args.object.config.skateconfig.clone())).unwrap(),
+                    &args,
+                    &AdminSession::with_password(None),
+                )
+                .await
+                .unwrap();
+            let text = render(&sections, Some(output.clone()), None);
+            assert_no_grants(&text);
+            let namespaces = sections
+                .iter()
+                .find(|s| s.resource_type == ResourceType::Namespace)
+                .unwrap();
+            let names: Vec<_> = namespaces
+                .manifests
+                .iter()
+                .map(|m| m["metadata"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["web"], "{text}");
+            // a plain namespace with contents is still exported, before them
+            assert_eq!(sections[0].resource_type, ResourceType::Namespace);
+            assert!(titles(&sections).contains(&"deployments"));
+        }
+        // the warning `get all` prints for the omitted document
+        let mut state = state();
+        let si = state.nodes[0].host_info.as_mut().unwrap();
+        si.system_info.as_mut().unwrap().resources = deploy;
+        let export = GetObjectArgs {
+            output: Some(OutputFormat::Yaml),
+            ..args(None)
+        };
+        let (rows, warnings) = crate::get::namespace::rows_and_warnings(&state, &export, true);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("warning: omitting protected Namespace monitoring"),
+            "{warnings:?}"
+        );
+        for node in &nodes {
+            for (op, arg) in node.calls() {
+                assert_eq!(op, "get_node_system_info", "{arg}");
+                assert!(arg.starts_with("Redacted"), "{arg}");
+            }
+        }
+    }
+
+    /// Spec "Full backup": with `--show-values` every user Namespace comes from the
+    /// admin inventory with its user metadata and complete grants, before every
+    /// resource it holds, and IngressClasses still come before Ingresses.
+    #[tokio::test]
+    async fn admin_backup_puts_granted_namespaces_first_and_classes_before_ingresses() {
+        use crate::get::namespace::tests::{Deps, OWNER, granted, nodes, plain, redacted, system};
+        use crate::test_helpers::cli_cluster::{Nodes, config_args};
+        let dir = TempDir::new();
+        let mut deploy = records();
+        deploy.extend(crate::test_helpers::objects::class_records());
+        deploy.extend([plain(), redacted(), system()]);
+        let nodes = nodes(&deploy, &[plain(), granted(), system()]);
+        let get = Get {
+            deps: Deps(Nodes::new(nodes.clone())),
+        };
+        let args = GetAllArgs {
+            object: GetObjectArgs {
+                config: config_args(&dir, None),
+                output: Some(OutputFormat::Yaml),
+                ..args(None)
+            },
+            show_values: true,
+        };
+        let sections = get
+            .all_sections(
+                &Config::load(Some(args.object.config.skateconfig.clone())).unwrap(),
+                &args,
+                &AdminSession::with_password(Some("pw".to_string().into())),
+            )
+            .await
+            .unwrap();
+        let yaml = render(&sections, Some(OutputFormat::Yaml), None);
+        let docs: Vec<Value> = serde_yaml::Deserializer::from_str(&yaml)
+            .map(|d| <Value as serde::Deserialize>::deserialize(d).unwrap())
+            .collect();
+        let kinds: Vec<&str> = docs.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+        let namespaces: Vec<&Value> = docs.iter().filter(|d| d["kind"] == "Namespace").collect();
+        let names: Vec<_> = namespaces
+            .iter()
+            .map(|d| d["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["monitoring", "web"], "{yaml}");
+        assert!(kinds[..2].iter().all(|k| *k == "Namespace"), "{kinds:?}");
+        let monitoring = &namespaces[0]["metadata"]["annotations"];
+        assert_eq!(
+            monitoring[crate::namespaces::GRANTS].as_str(),
+            Some("hostNetwork: true"),
+            "{yaml}"
+        );
+        assert_eq!(monitoring["owner"].as_str(), Some(OWNER), "{yaml}");
+        assert!(monitoring.get("skate.io/protected").is_none(), "{yaml}");
+        // the restored Namespace parses with its grants
+        let SupportedResources::Namespace(ns) =
+            SupportedResources::try_from(namespaces[0]).unwrap()
+        else {
+            panic!("not a Namespace")
+        };
+        assert!(
+            crate::namespaces::grants(&ns)
+                .unwrap()
+                .unwrap()
+                .host_network
+        );
+        let first = |kind: &str| kinds.iter().position(|k| *k == kind).unwrap();
+        let last = |kind: &str| kinds.iter().rposition(|k| *k == kind).unwrap();
+        for workload in [
+            "Deployment",
+            "StatefulSet",
+            "DaemonSet",
+            "CronJob",
+            "Secret",
+        ] {
+            assert!(last("Namespace") < first(workload), "{kinds:?}");
+        }
+        assert!(last("IngressClass") < first("Ingress"), "{kinds:?}");
+        for node in &nodes {
+            let calls = node.calls();
+            assert!(
+                calls.contains(&("namespace_inventory".to_string(), "admin".to_string())),
+                "{calls:?}"
+            );
+        }
+    }
 }

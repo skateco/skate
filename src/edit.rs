@@ -1401,4 +1401,69 @@ mod tests {
         );
         release.send(()).unwrap();
     }
+
+    fn namespace_v(generation: i64, team: &str) -> k8s_openapi::api::core::v1::Namespace {
+        serde_yaml::from_str(&format!(
+            "apiVersion: v1\nkind: Namespace\nmetadata: {{name: web, generation: {generation}, labels: {{team: {team}}}}}\n"
+        ))
+        .unwrap()
+    }
+
+    /// Spec "Concurrent edit": a Namespace record that changed on the nodes between
+    /// the read for the editor and the write, by generation or only by content, fails
+    /// the edit and sends no Namespace mutation or apply.
+    #[tokio::test]
+    async fn a_namespace_changed_while_editing_is_not_written() {
+        use crate::test_helpers::ssh_mocks::namespace_record;
+        for later in [namespace_v(2, "b"), namespace_v(1, "b")] {
+            let dir = TempDir::new();
+            let read = namespace_record(&namespace_v(1, "a"));
+            let changed = namespace_record(&later);
+            assert_ne!(
+                (&read.manifest_hash, read.generation),
+                (&changed.manifest_hash, changed.generation)
+            );
+            let node = |name: &str| {
+                let mut host = node_state(name).host_info.unwrap();
+                host.system_info.as_mut().unwrap().resources = vec![read.clone()];
+                MockNodeClient::new(name)
+                    .with_host_info(host)
+                    .with_namespaces(vec![changed.clone()])
+            };
+            let (n1, n2) = (node("n1"), node("n2"));
+            let editor = Scripted::new(vec![
+                Box::new(|t| {
+                    assert!(t.contains("team: a"), "{t}");
+                    t.replace("team: a", "team: c")
+                }),
+                Box::new(|t| {
+                    assert!(t.contains("# the object has been modified"), "{t}");
+                    t.to_string()
+                }),
+            ]);
+            let edit = Edit {
+                deps: Nodes::new(vec![n1.clone(), n2.clone()]),
+                editor: Arc::new(editor.clone()),
+            };
+            let mut input = args(&dir, "namespace/web", None);
+            input.namespace = None;
+            let res = edit
+                .edit_with(
+                    input,
+                    Arc::new(AdminSession::with_password(Some("pw".to_string().into()))),
+                )
+                .await;
+            let calls = [n1.calls(), n2.calls()].concat();
+            assert!(res.is_err(), "{calls:?}");
+            assert!(calls_of(&calls, "mutate_namespace").is_empty(), "{calls:?}");
+            assert!(applied(&calls).is_empty(), "{calls:?}");
+            for n in [&n1, &n2] {
+                let rows = crate::node_client::NodeClient::namespace_inventory(n, None)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, vec![changed.clone()], "the newer change is kept");
+            }
+            keep_out(&editor.seen()[0].2);
+        }
+    }
 }

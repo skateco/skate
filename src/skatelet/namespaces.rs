@@ -818,9 +818,13 @@ pub(crate) async fn check_cleanup(db: &SqlitePool, name: &str, admin: bool) -> R
 }
 
 pub(crate) async fn lock_cleanup(db: &SqlitePool, name: &str, admin: bool) -> Result<File> {
+    lock_cleanup_at(db, policy_path(), name, admin).await
+}
+
+async fn lock_cleanup_at(db: &SqlitePool, path: &Path, name: &str, admin: bool) -> Result<File> {
     ensure!(name != "skate", "the skate namespace is reserved");
-    let lock = namespace_lock(policy_path(), name, false).await?;
-    let _policy = policy_lock(policy_path(), false).await?;
+    let lock = namespace_lock(path, name, false).await?;
+    let _policy = policy_lock(path, false).await?;
     let record = get_resource(db, &ResourceType::Namespace, name, "")
         .await?
         .with_context(|| format!("namespace {name} has not been prepared"))?;
@@ -1088,6 +1092,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_needs_the_deleting_mark_and_admin_for_grants() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let path = dir.path().join("policy.yaml");
+        setup_at(&db, &path, None, &[]).await.unwrap();
+        mutate_at(
+            &db,
+            &path,
+            &apply(namespace("web", None).unwrap(), None),
+            false,
+        )
+        .await
+        .unwrap();
+        mutate_at(&db, &path, &apply(privileged("monitoring"), None), true)
+            .await
+            .unwrap();
+
+        let error = |result: Result<File>| format!("{:#}", result.unwrap_err());
+        assert!(error(lock_cleanup_at(&db, &path, "skate", true).await).contains("reserved"));
+        assert!(
+            error(lock_cleanup_at(&db, &path, "absent", true).await).contains("not been prepared")
+        );
+        for (name, admin) in [("web", false), ("web", true), ("monitoring", true)] {
+            let message = error(lock_cleanup_at(&db, &path, name, admin).await);
+            assert!(message.contains("marked deleting"), "{name}: {message}");
+        }
+        assert!(
+            error(lock_cleanup_at(&db, &path, "monitoring", false).await)
+                .contains("requires administrator authorization")
+        );
+
+        for (name, admin) in [("web", false), ("monitoring", true)] {
+            let current = record(&db, name).await;
+            let mark = Mutation {
+                name: name.into(),
+                expected: Some((current.generation, current.hash)),
+                action: Action::MarkDeleting,
+            };
+            mutate_at(&db, &path, &mark, admin).await.unwrap();
+        }
+        lock_cleanup_at(&db, &path, "web", false).await.unwrap();
+        lock_cleanup_at(&db, &path, "monitoring", true)
+            .await
+            .unwrap();
+        assert!(
+            error(lock_cleanup_at(&db, &path, "monitoring", false).await)
+                .contains("requires administrator authorization")
+        );
+    }
+
+    #[tokio::test]
     async fn staging_failure_rolls_back_migration_and_namespace_records() {
         let db = test_db().await;
         let dir = TempDir::new();
@@ -1268,6 +1323,297 @@ mod tests {
                 .unwrap()
                 .grants_for("monitoring")
                 .host_network
+        );
+    }
+
+    fn node_state(name: &str, resources: Vec<ObjectListItem>) -> crate::state::state::NodeState {
+        crate::state::state::NodeState {
+            node_name: name.into(),
+            status: crate::state::state::NodeStatus::Healthy,
+            message: None,
+            host_info: Some(crate::node_client::HostInfo {
+                node_name: name.into(),
+                system_info: Some(crate::skatelet::SystemInfo {
+                    resources,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn deploy_refresh(
+        nodes: &[(&str, &SqlitePool, &Path)],
+    ) -> crate::state::state::ClusterState {
+        let mut state = crate::state::state::ClusterState {
+            cluster_name: "test".into(),
+            ..Default::default()
+        };
+        for (name, db, path) in nodes {
+            let rows = inventory_at(db, path, false).await.unwrap();
+            state.nodes.push(node_state(name, rows));
+        }
+        state
+    }
+
+    fn catalogued(state: &crate::state::state::ClusterState) -> BTreeSet<String> {
+        state
+            .catalogue(None, &[ResourceType::Namespace], None, None)
+            .into_iter()
+            .map(|item| {
+                assert_eq!(item.nodes.len(), state.nodes.len(), "{}", item.object.name);
+                assert!(item.conflict.is_empty(), "{}", item.object.name);
+                item.object.name.name.clone()
+            })
+            .collect()
+    }
+
+    // 1.2: refreshed node inventories put every stored Namespace in the catalogue, also
+    // empty ones and ones whose last resource was deleted. Divergent copies are not merged.
+    #[tokio::test]
+    async fn catalogue_lists_empty_and_emptied_namespaces_and_refuses_divergent_copies() {
+        let (db1, db2) = (test_db().await, test_db().await);
+        let (dir1, dir2) = (TempDir::new(), TempDir::new());
+        let path1 = dir1.path().join("policy.yaml");
+        let path2 = dir2.path().join("policy.yaml");
+        for (db, path) in [(&db1, &path1), (&db2, &path2)] {
+            setup_at(db, path, None, &[]).await.unwrap();
+            for name in ["empty", "web"] {
+                mutate_at(
+                    db,
+                    path,
+                    &apply(namespace(name, None).unwrap(), None),
+                    false,
+                )
+                .await
+                .unwrap();
+            }
+            let contents = Resource {
+                name: "settings".into(),
+                namespace: "web".into(),
+                resource_type: ResourceType::ConfigMap,
+                ..Default::default()
+            };
+            upsert_resource(db, &contents).await.unwrap();
+            delete_resource(
+                db,
+                &contents.resource_type,
+                &contents.name,
+                &contents.namespace,
+            )
+            .await
+            .unwrap();
+        }
+
+        let state = deploy_refresh(&[("node-1", &db1, &path1), ("node-2", &db2, &path2)]).await;
+        assert_eq!(
+            catalogued(&state),
+            BTreeSet::from(["default", "empty", "skate", "web"].map(String::from))
+        );
+        namespaces::verify_inventory(&state, None).unwrap();
+
+        // node-2 alone gets a newer, granted copy of web.
+        let previous = record(&db2, "web").await;
+        let mut granted = privileged("web");
+        granted.metadata.generation = Some(2);
+        mutate_at(
+            &db2,
+            &path2,
+            &apply(granted, Some((previous.generation, previous.hash))),
+            true,
+        )
+        .await
+        .unwrap();
+
+        let state = deploy_refresh(&[("node-1", &db1, &path1), ("node-2", &db2, &path2)]).await;
+        // No copy wins by generation or timestamp: web is withheld, the others stay.
+        assert_eq!(
+            catalogued(&state),
+            BTreeSet::from(["default", "empty", "skate"].map(String::from))
+        );
+        let error = namespaces::verify_inventory(&state, Some("web"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Namespace web differs"), "{error}");
+        assert!(error.contains("node-2"), "{error}");
+        namespaces::verify_inventory(&state, Some("empty")).unwrap();
+    }
+
+    fn inventory_item(name: &str, grants: Option<&str>) -> ObjectListItem {
+        let mut ns = Namespace::default();
+        ns.metadata.name = Some(name.into());
+        ns.metadata.generation = Some(2);
+        if let Some(grants) = grants {
+            ns.metadata.annotations = Some([(GRANTS.into(), grants.into())].into());
+        }
+        ObjectListItem {
+            resource_type: ResourceType::Namespace,
+            name: crate::util::NamespacedName::new(name, ""),
+            generation: 2,
+            manifest_hash: namespaces::revision(&ns),
+            manifest: Some(serde_yaml::to_value(ns).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    // 4.1: a joining node refuses writes until setup has stored and activated the
+    // verified inventory in one run.
+    #[tokio::test]
+    async fn join_refuses_writes_until_setup_installs_and_activates_the_inventory() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let path = dir.path().join("policy.yaml");
+
+        let plain = apply(namespace("web", None).unwrap(), None);
+        for admin in [false, true] {
+            let error = mutate_at(&db, &path, &plain, admin).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("namespace storage requires node setup"),
+                "{error}"
+            );
+        }
+        assert!(load_at(&db, &path, "monitoring").await.is_err());
+        assert!(
+            list_resources_by_type(&db, &ResourceType::Namespace)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let inventory = vec![
+            inventory_item("skate", None),
+            inventory_item("default", None),
+            inventory_item("empty", None),
+            inventory_item("monitoring", Some("hostNetwork: true")),
+        ];
+        let adoption = setup_at(&db, &path, Some(&inventory), &["ignored".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            adoption,
+            Some(Adoption {
+                namespaces: 4,
+                granted: 1,
+                joined: true
+            })
+        );
+        assert!(!migration_pending(&db).await.unwrap());
+        let activation = state(&mut *db.acquire().await.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!activation.pending);
+        for item in &inventory {
+            let stored = record(&db, &item.name.name).await;
+            assert_eq!(stored.generation, item.generation);
+            assert_eq!(stored.hash, item.manifest_hash);
+        }
+        assert!(
+            get_resource(&db, &ResourceType::Namespace, "ignored", "")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_admitted(&db, &path).await;
+        mutate_at(&db, &path, &plain, false).await.unwrap();
+    }
+
+    // 4.1: setup that runs again without an inventory (peer change, reconfigure) keeps
+    // the local records and the grants an admin added after the first setup.
+    #[tokio::test]
+    async fn reconfigure_preserves_local_records_and_admin_grants() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let path = dir.path().join("policy.yaml");
+        setup_at(&db, &path, None, &[]).await.unwrap();
+        mutate_at(&db, &path, &apply(privileged("monitoring"), None), true)
+            .await
+            .unwrap();
+        mutate_at(
+            &db,
+            &path,
+            &apply(namespace("empty", None).unwrap(), None),
+            false,
+        )
+        .await
+        .unwrap();
+        let before = list_resources_by_type(&db, &ResourceType::Namespace)
+            .await
+            .unwrap();
+        let policy = fs::read_to_string(&path).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        assert_eq!(
+            setup_at(&db, &path, None, &["late".into()]).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            list_resources_by_type(&db, &ResourceType::Namespace)
+                .await
+                .unwrap(),
+            before
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), policy);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_admitted(&db, &path).await;
+    }
+
+    // 4.2: a crash after the records commit and before the file rename leaves a pending
+    // activation and the legacy file. The next setup completes the activation from the
+    // stored records and never reads the legacy grants again.
+    #[tokio::test]
+    async fn setup_completes_interrupted_activation_without_reimporting_legacy_grants() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let path = dir.path().join("policy.yaml");
+        let legacy = "version: 1\nnamespaces: {monitoring: {hostNetwork: true}}\n";
+        fs::write(&path, legacy).unwrap();
+        assert!(setup_at(&db, &path, None, &[]).await.unwrap().is_some());
+        let installed = fs::read_to_string(&path).unwrap();
+        let records = list_resources_by_type(&db, &ResourceType::Namespace)
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE namespace_policy SET pending = 1 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        fs::write(
+            &path,
+            "version: 1\nnamespaces: {monitoring: {hostNetwork: true}, late: {hostPID: true}}\n",
+        )
+        .unwrap();
+        assert!(!setup_converged(&db, &path, None).await.unwrap());
+        assert!(!migration_pending(&db).await.unwrap());
+        assert!(load_at(&db, &path, "monitoring").await.is_err());
+
+        assert_eq!(
+            setup_at(&db, &path, None, &["other".into()]).await.unwrap(),
+            None
+        );
+        let activation = state(&mut *db.acquire().await.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!activation.pending);
+        assert!(activation.pending_name.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(
+            list_resources_by_type(&db, &ResourceType::Namespace)
+                .await
+                .unwrap(),
+            records
+        );
+        assert!(setup_converged(&db, &path, None).await.unwrap());
+        assert_admitted(&db, &path).await;
+        assert!(
+            !load_at(&db, &path, "default")
+                .await
+                .unwrap()
+                .grants_for("late")
+                .host_pid
         );
     }
 }

@@ -905,6 +905,30 @@ mod ingress_tests {
         );
     }
 
+    // 4.2: a newer CLI joining a node to a cluster whose skatelet predates the namespace
+    // protocol stops with the node name, the cause and the upgrade hint.
+    #[tokio::test]
+    async fn join_names_a_peer_skatelet_without_the_namespace_protocol() {
+        let old = "sudo: skatelet admin namespace-inventory-v1: error: unrecognized subcommand 'namespace-inventory-v1'";
+        let peers = NodeClients {
+            clients: vec![
+                Box::new(MockNodeClient::new("n1")),
+                Box::new(MockNodeClient::new("n2").failing_namespace_admin(old)),
+            ],
+        };
+        let session = crate::admin_session::AdminSession::with_password(None);
+        let err = verified_namespace_inventory(&peers, session.cluster("c"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("n2: could not read namespace inventory")
+                && err.contains("unrecognized subcommand 'namespace-inventory-v1'")
+                && err.contains("runs the matching skatelet"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn joins_refuse_inconsistent_grants_and_verify_empty_namespaces() {
         let item = |name, annotations| ObjectListItem {

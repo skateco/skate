@@ -788,6 +788,35 @@ async fn setup_adopts_installed_custom_grants_and_preserves_them_on_peer_update(
     );
 }
 
+/// A verified cluster inventory as `skate create node` sends it to a joining node.
+fn join_inventory() -> Vec<crate::object_list_item::ObjectListItem> {
+    [
+        ("skate", None),
+        ("default", None),
+        ("empty", None),
+        ("monitoring", Some("hostPID: true")),
+    ]
+    .into_iter()
+    .map(|(name, grants)| {
+        let mut ns = k8s_openapi::api::core::v1::Namespace::default();
+        ns.metadata.name = Some(name.into());
+        ns.metadata.generation = Some(2);
+        if let Some(grants) = grants {
+            ns.metadata.annotations =
+                Some([(crate::namespaces::GRANTS.into(), grants.into())].into());
+        }
+        crate::object_list_item::ObjectListItem {
+            resource_type: crate::skatelet::database::resource::ResourceType::Namespace,
+            name: crate::util::NamespacedName::new(name, ""),
+            generation: 2,
+            manifest_hash: crate::namespaces::revision(&ns),
+            manifest: Some(serde_yaml::to_value(ns).unwrap()),
+            ..Default::default()
+        }
+    })
+    .collect()
+}
+
 #[tokio::test]
 async fn setup_join_installs_full_namespace_inventory_and_rejects_replacement() {
     use crate::skatelet::database::resource::{ResourceType, list_resources_by_type};
@@ -795,33 +824,7 @@ async fn setup_join_installs_full_namespace_inventory_and_rejects_replacement() 
     let root = fresh_root(&Distribution::Ubuntu);
     let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
     let mut wanted = spec(Distribution::Ubuntu);
-    wanted.namespace_inventory = Some(
-        [
-            ("skate", None),
-            ("default", None),
-            ("empty", None),
-            ("monitoring", Some("hostPID: true")),
-        ]
-        .into_iter()
-        .map(|(name, grants)| {
-            let mut ns = k8s_openapi::api::core::v1::Namespace::default();
-            ns.metadata.name = Some(name.into());
-            ns.metadata.generation = Some(2);
-            if let Some(grants) = grants {
-                ns.metadata.annotations =
-                    Some([(crate::namespaces::GRANTS.into(), grants.into())].into());
-            }
-            crate::object_list_item::ObjectListItem {
-                resource_type: ResourceType::Namespace,
-                name: crate::util::NamespacedName::new(name, ""),
-                generation: 2,
-                manifest_hash: crate::namespaces::revision(&ns),
-                manifest: Some(serde_yaml::to_value(ns).unwrap()),
-                ..Default::default()
-            }
-        })
-        .collect(),
-    );
+    wanted.namespace_inventory = Some(join_inventory());
 
     run(root.path(), &node, &wanted, false).await.unwrap();
     let policy = root.path().join("etc/skate/policy.yaml");
@@ -1237,4 +1240,121 @@ async fn ingress_upgrade_requires_activation_but_peer_changes_can_defer_it() {
         .await
         .unwrap();
     assert!(pending.exists());
+}
+
+async fn namespace_records(root: &Path) -> Vec<crate::skatelet::database::resource::Resource> {
+    use crate::skatelet::database::resource::{ResourceType, list_resources_by_type};
+    let db = super::setup::open_db(&root.join("var/lib/skate/db.sqlite"))
+        .await
+        .unwrap();
+    let records = list_resources_by_type(&db, &ResourceType::Namespace)
+        .await
+        .unwrap();
+    db.close().await;
+    records
+}
+
+// 4.1: the joining node activates the verified inventory before setup gives the
+// deploy account access or starts the gateway. A later reconfigure without an
+// inventory keeps the records and grants.
+#[tokio::test]
+async fn setup_join_activates_namespaces_before_deploy_access_and_reconfigure_keeps_them() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut wanted = spec(Distribution::Ubuntu);
+    wanted.namespace_inventory = Some(join_inventory());
+
+    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    let position = |step: &str| results.iter().position(|r| r.step == step);
+    let activated = results
+        .iter()
+        .position(|r| {
+            r.step == "namespaces"
+                && r.outcome == Outcome::Changed
+                && r.detail == "activated effective admission policy"
+        })
+        .expect("join activates the policy");
+    let recorded = results
+        .iter()
+        .position(|r| r.step == "namespaces" && r.detail.contains("copied from the cluster"))
+        .expect("join records the inventory");
+    assert!(recorded < activated);
+    for later in ["deploy", "units"] {
+        let index = position(later).unwrap_or_else(|| panic!("no {later} step"));
+        assert!(
+            activated < index,
+            "{later} ran before the namespaces were active"
+        );
+    }
+    let records = namespace_records(root.path()).await;
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["default", "empty", "monitoring", "skate"])
+    );
+    let policy = root.path().join("etc/skate/policy.yaml");
+    let installed = fs::read(&policy).unwrap();
+
+    wanted.namespace_inventory = None;
+    wanted.peers.clear();
+    let results = run(root.path(), &node, &wanted, false).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .filter(|r| r.step == "namespaces")
+            .all(|r| r.outcome == Outcome::Unchanged),
+        "{results:?}"
+    );
+    assert_eq!(namespace_records(root.path()).await, records);
+    assert_eq!(fs::read(&policy).unwrap(), installed);
+    assert!(
+        crate::admission::load_node_policy(&policy)
+            .unwrap()
+            .namespaces["monitoring"]
+            .host_pid
+    );
+}
+
+// 4.1: a join inventory that fails verification stops setup before the node gets any
+// deploy access, so it cannot accept writes.
+#[tokio::test]
+async fn setup_join_with_unverified_inventory_gives_no_deploy_access() {
+    let root = fresh_root(&Distribution::Ubuntu);
+    let node = FakeNode::new(root.path(), fresh_state(&Distribution::Ubuntu));
+    let mut wanted = spec(Distribution::Ubuntu);
+    let mut inventory = join_inventory();
+    inventory.retain(|item| item.name.name != "skate");
+    wanted.namespace_inventory = Some(inventory);
+
+    let error = run(root.path(), &node, &wanted, false).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing the system namespace"),
+        "{error:#}"
+    );
+    let mutating: Vec<_> = node.calls().into_iter().filter(|c| !read_only(c)).collect();
+    assert!(mutating.is_empty(), "{mutating:?}");
+    assert!(!root.path().join("etc/skate/policy.yaml").exists());
+    assert!(namespace_records(root.path()).await.is_empty());
+}
+
+// 4.2: an older client's spec version is refused before setup touches the installed
+// namespaces or policy.
+#[tokio::test]
+async fn setup_refuses_an_older_spec_version_before_changing_the_policy() {
+    let (root, node) = converge_twice(Distribution::Ubuntu).await;
+    node.clear_calls();
+    let before = tree(root.path());
+    let mut old = spec(Distribution::Ubuntu);
+    old.version = crate::node_spec::NODE_SPEC_VERSION - 1;
+
+    let error = run(root.path(), &node, &old, false).await.unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("unsupported node spec version"),
+        "{error:#}"
+    );
+    assert!(node.calls().is_empty());
+    assert_eq!(tree(root.path()), before);
 }

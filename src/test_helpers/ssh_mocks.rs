@@ -215,6 +215,9 @@ mod mock_transport {
         namespace_admin_error: Option<String>,
         reject_namespace: Option<String>,
         ignore_namespace_write: Option<String>,
+        /// `namespace_inventory` over the deploy path fails with this error, as a node
+        /// whose skatelet lacks the request would.
+        namespace_inventory_error: Option<String>,
         /// Later `get_node_system_info` calls report these in turn, then the last one.
         later_host_infos: Arc<Mutex<(usize, Vec<HostInfo>)>>,
         /// `remove_resource` fails with this error.
@@ -426,6 +429,29 @@ mod mock_transport {
             self
         }
 
+        pub fn failing_namespace_inventory(mut self, error: &str) -> Self {
+            self.namespace_inventory_error = Some(error.to_string());
+            self
+        }
+
+        /// With an admin transport, runs an admin Namespace command through the real
+        /// sudo session, as the SSH client does.
+        async fn namespace_sudo(
+            &self,
+            admin: Option<ClusterAdmin<'_>>,
+            command: &str,
+            payload: Option<&[u8]>,
+        ) -> anyhow::Result<()> {
+            if let (Some(admin), Some(t)) = (admin, &self.admin_transport) {
+                let out = admin
+                    .run_sudo(t, &self.name, command, payload, false)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                anyhow::ensure!(out.exit_status == Some(0), "{}", out.stderr.trim());
+            }
+            Ok(())
+        }
+
         fn initial_namespaces(&self) -> Vec<ObjectListItem> {
             self.host_info
                 .as_ref()
@@ -517,6 +543,13 @@ mod mock_transport {
             {
                 anyhow::bail!("{error}");
             }
+            if admin.is_none()
+                && let Some(error) = &self.namespace_inventory_error
+            {
+                anyhow::bail!("{error}");
+            }
+            self.namespace_sudo(admin, "skatelet admin namespace-inventory-v1", None)
+                .await?;
             let mut rows = self.namespaces.lock().unwrap();
             let mut result = rows
                 .get_or_insert_with(|| self.initial_namespaces())
@@ -545,6 +578,12 @@ mod mock_transport {
         ) -> anyhow::Result<()> {
             let mode = if admin.is_some() { "admin" } else { "deploy" };
             self.record("mutate_namespace", &format!("{mode} {}", request.name));
+            self.namespace_sudo(
+                admin,
+                "skatelet admin mutate-namespace-v1",
+                Some(&serde_json::to_vec(request)?),
+            )
+            .await?;
             anyhow::ensure!(
                 self.reject_namespace.as_deref() != Some(&request.name),
                 "namespace write rejected"

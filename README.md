@@ -496,7 +496,10 @@ idmapped mounts, so mounting a host path never changes the ownership of host fil
 Each node compiles its stored Namespace grants into the root-owned
 `/etc/skate/policy.yaml`. The shipped policy gives `skate` the host access its
 infrastructure needs. Other namespaces start without host privileges. The
-`skate` and `defaults` names do not accept custom grants.
+`skate` and `defaults` names do not accept custom grants. To move grants from
+the old `clusters[].policy` config key, follow the
+[upgrade guide](./UPGRADING.md#persistent-namespace-grants). It uses the
+converter `hack/migrate-access-policy.py`.
 
 A deploy credential can create an empty namespace with a plain Namespace manifest,
 or create it on first use by applying a resource in that namespace. Skate stores

@@ -2259,3 +2259,190 @@ async fn lease_rejects_a_bad_command() {
         .await;
     s.assert_rejected("invalid lease command");
 }
+
+// ---- persistent-namespace-grants 2.1: forged Namespace requests on the deploy path ----
+
+fn namespace_with(
+    name: &str,
+    annotations: &[(&str, &str)],
+) -> k8s_openapi::api::core::v1::Namespace {
+    k8s_openapi::api::core::v1::Namespace {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            generation: Some(1),
+            annotations: (!annotations.is_empty()).then(|| {
+                annotations
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn mutate_namespace(name: &str, namespace: k8s_openapi::api::core::v1::Namespace) -> Request {
+    Request::MutateNamespaceV1 {
+        mutation: crate::namespaces::Mutation {
+            name: name.to_string(),
+            expected: None,
+            action: crate::namespaces::Action::Apply(namespace),
+        },
+    }
+}
+
+/// Nothing was stored and no handler ran.
+async fn assert_untouched(h: &Harness) {
+    assert!(list_resources(&h.deps.db).await.unwrap().is_empty());
+    assert!(h.deps.exec.calls().is_empty(), "{:?}", h.deps.exec.calls());
+}
+
+#[tokio::test]
+async fn forged_namespace_grants_are_rejected_and_audited() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&mutate_namespace(
+            "monitoring",
+            namespace_with(
+                "monitoring",
+                &[(crate::namespaces::GRANTS, "hostPID: true")],
+            ),
+        ))
+        .await;
+    s.assert_rejected("Namespace grants require admin access");
+    assert_eq!(s.audit().operation, "mutate-namespace-v1");
+    assert_eq!(s.audit().deployer, "ci");
+    assert_eq!(s.audit().targets, vec!["namespace/monitoring"]);
+    assert_untouched(&h).await;
+}
+
+#[tokio::test]
+async fn forged_namespace_protection_flags_are_rejected_and_audited() {
+    for flag in [
+        "skate.io/protected",
+        "skate.io/pending",
+        "skate.io/deleting",
+    ] {
+        let h = Harness::new().await;
+        let s = h
+            .run(&mutate_namespace(
+                "monitoring",
+                namespace_with("monitoring", &[(flag, "true")]),
+            ))
+            .await;
+        s.assert_rejected("reserved Namespace metadata");
+        assert_eq!(s.audit().operation, "mutate-namespace-v1", "{flag}");
+        assert_eq!(s.audit().targets, vec!["namespace/monitoring"], "{flag}");
+        assert_untouched(&h).await;
+    }
+}
+
+#[tokio::test]
+async fn forged_namespace_under_another_name_is_rejected_and_audited() {
+    // The checked name must be the written name, or grants could be smuggled in.
+    let h = Harness::new().await;
+    let s = h
+        .run(&mutate_namespace("web", namespace_with("monitoring", &[])))
+        .await;
+    s.assert_rejected("Namespace grants require admin access");
+    assert_eq!(s.audit().targets, vec!["namespace/web"]);
+    assert_untouched(&h).await;
+}
+
+#[tokio::test]
+async fn namespace_mutation_of_the_system_namespace_is_rejected() {
+    let h = Harness::new().await;
+    let s = h
+        .run(&mutate_namespace("skate", namespace_with("skate", &[])))
+        .await;
+    s.assert_rejected("reserved for admin operations");
+    assert_eq!(s.audit().operation, "mutate-namespace-v1");
+    assert_untouched(&h).await;
+}
+
+#[tokio::test]
+async fn mixed_documents_with_a_namespace_are_rejected_before_any_document() {
+    let granted = serde_yaml::to_string(&SupportedResources::Namespace(namespace_with(
+        "monitoring",
+        &[(crate::namespaces::GRANTS, "hostPID: true")],
+    )))
+    .unwrap();
+    for manifest in [
+        format!(
+            "{}---\n{}---\n{}",
+            client_doc(&pod("a", "monitoring")),
+            granted,
+            client_doc(&pod("b", "web"))
+        ),
+        format!(
+            "{}---\n{}",
+            client_doc(&pod("a", "web")),
+            namespace_doc("web")
+        ),
+    ] {
+        let h = Harness::new().await;
+        let s = h.run(&apply(manifest)).await;
+        s.assert_rejected("versioned Namespace");
+        assert_eq!(s.audit().operation, "apply");
+        assert_untouched(&h).await;
+    }
+}
+
+#[tokio::test]
+async fn a_list_holding_a_namespace_is_rejected_before_any_item() {
+    let h = Harness::new().await;
+    let pod: serde_yaml::Value = serde_yaml::from_str(&client_doc(&pod("a", "web"))).unwrap();
+    let namespace: serde_yaml::Value = serde_yaml::from_str(
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: monitoring\n  annotations:\n    admission.skate.io/grants: 'hostPID: true'\n",
+    )
+    .unwrap();
+    let mut doc = serde_yaml::Mapping::new();
+    doc.insert("apiVersion".into(), "v1".into());
+    doc.insert("kind".into(), "List".into());
+    doc.insert(
+        "items".into(),
+        serde_yaml::Value::Sequence(vec![pod, namespace]),
+    );
+    let list = serde_yaml::to_string(&doc).unwrap();
+    let s = h.run(&apply(list)).await;
+    s.assert_rejected("invalid manifest");
+    assert_eq!(s.audit().operation, "apply");
+    assert_untouched(&h).await;
+}
+
+#[tokio::test]
+async fn manifest_namespace_delete_is_rejected_before_cleanup() {
+    let h = Harness::new().await;
+    store_configmap(&h.deps.db, "cfg", 1).await;
+    for manifest in [
+        namespace_doc("web"),
+        // with the grant annotation, as an export of a protected namespace would hold
+        serde_yaml::to_string(&SupportedResources::Namespace(namespace_with(
+            "web",
+            &[(crate::namespaces::GRANTS, "hostPID: true")],
+        )))
+        .unwrap(),
+        // mixed with an ordinary delete
+        format!(
+            "{}---\n{}",
+            client_doc(&pod("a", "web")),
+            namespace_doc("web")
+        ),
+    ] {
+        let s = h
+            .run(&Request::Delete {
+                manifest: Some(manifest),
+                kind: None,
+                name: None,
+                namespace: None,
+                tombstone: None,
+            })
+            .await;
+        s.assert_rejected("versioned Namespace");
+        assert_eq!(s.audit().operation, "delete");
+        assert!(s.audit().targets.contains(&"namespace/web".to_string()));
+    }
+    assert_eq!(list_resources(&h.deps.db).await.unwrap().len(), 1);
+    assert!(h.deps.exec.calls().is_empty(), "{:?}", h.deps.exec.calls());
+}
