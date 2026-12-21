@@ -281,7 +281,7 @@ async fn prepare_one(
     lease: Option<&LeaseWatch>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
-    inventory.require_complete()?;
+    let incomplete = inventory.require_complete().err();
     let mut copies = inventory.copies(name).filter_map(|(_, row)| row);
     let first = copies.next();
     let differs = copies.any(|row| !same_observation(first, Some(row)));
@@ -301,6 +301,20 @@ async fn prepare_one(
         inventory.report_copies(name)
     );
     let repair = differs || pending || (protected && missing);
+    if let Some(error) = incomplete {
+        // Reuse a record that is synchronized and active on every reachable node,
+        // without a write. Creation, repair, grant changes and explicit Namespace
+        // documents need every configured node.
+        ensure!(
+            explicit.is_none()
+                && first.is_some()
+                && !missing
+                && !repair
+                && (name != "skate" || protected),
+            "{error:#}"
+        );
+        return Ok(());
+    }
     if name == "skate" {
         ensure!(explicit.is_none(), "the system Namespace cannot be changed");
         ensure!(

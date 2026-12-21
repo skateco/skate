@@ -378,7 +378,12 @@ mod tests {
                 false => {
                     assert_eq!(ops[0], "take_write_lease", "{ops:?}");
                     assert_eq!(ops[1], "get_node_system_info", "{ops:?}");
-                    assert!(ops.contains(&"apply_resource".to_string()), "{ops:?}");
+                    // The scheduler may place the pod on either node.
+                    let applied = nodes
+                        .current
+                        .iter()
+                        .filter(|node| node.calls().iter().any(|(op, _)| op == "apply_resource"));
+                    assert_eq!(applied.count(), 1, "{ops:?}");
                 }
                 true => assert!(!ops.contains(&"take_write_lease".to_string()), "{ops:?}"),
             }
@@ -617,6 +622,35 @@ items:
         }
         assert!(calls(&n1, "mutate_namespace").is_empty());
         assert!(calls(&n2, "mutate_namespace").is_empty());
+    }
+
+    #[tokio::test]
+    async fn offline_node_allows_synchronized_namespaces_but_not_new_ones() {
+        use crate::test_helpers::cli_cluster::Nodes;
+        let plain = k8s_openapi::api::core::v1::Namespace {
+            metadata: ObjectMeta {
+                name: Some("web".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let n1 = node_client("n1").with_namespaces(vec![namespace_record(&plain)]);
+        // n2 is configured but has no connection.
+        let nodes = Nodes::new(vec![n1.clone()]);
+        if let Err(error) = apply_to(&nodes, vec![secret("db", "web")], false).await {
+            assert!(!error.to_string().contains("Namespace web"), "{error}");
+        }
+        assert!(calls(&n1, "mutate_namespace").is_empty());
+
+        let error = apply_to(&nodes, vec![secret("db", "fresh")], false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Namespace fresh") && error.contains("no connection"),
+            "{error}"
+        );
+        assert!(calls(&n1, "mutate_namespace").is_empty());
     }
 
     #[tokio::test]

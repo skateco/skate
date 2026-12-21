@@ -27,6 +27,7 @@ fn policy_path() -> &'static Path {
 }
 
 /// The lock is independent of the effective file, whose inode changes at activation.
+/// Hold it only for short reads and writes of the policy, never while workloads start.
 async fn policy_lock(path: &Path, write: bool) -> Result<File> {
     let path = path.with_extension("lock");
     let file = OpenOptions::new()
@@ -39,6 +40,41 @@ async fn policy_lock(path: &Path, write: bool) -> Result<File> {
         .open(&path)
         .with_context(|| format!("opening namespace policy lock {}", path.display()))?;
     verify_file(&file)?;
+    acquire(file, write, "locking namespace policy").await
+}
+
+/// Admissions and cleanup in a namespace hold this lock shared until they finish.
+/// Deletion holds it exclusively, so it never runs alongside work in that namespace.
+/// Grant changes and setup do not take it, so slow deploys cannot block them.
+async fn namespace_lock(path: &Path, name: &str, write: bool) -> Result<File> {
+    crate::validation::dns1123_label("namespace name", name)?;
+    let dir = path.with_file_name("namespace-locks");
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o755).create(&dir)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(error).with_context(|| format!("creating {}", dir.display()));
+    }
+    let metadata = std::fs::symlink_metadata(&dir)?;
+    ensure!(
+        metadata.is_dir() && metadata.mode() & 0o022 == 0,
+        "namespace lock directory has unsafe permissions"
+    );
+    let path = dir.join(format!("{name}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("opening namespace lock {}", path.display()))?;
+    verify_file(&file)?;
+    acquire(file, write, "locking namespace").await
+}
+
+async fn acquire(file: File, write: bool, what: &'static str) -> Result<File> {
     let start = tokio::time::Instant::now();
     loop {
         let acquired = if write {
@@ -54,7 +90,7 @@ async fn policy_lock(path: &Path, write: bool) -> Result<File> {
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            Err(error) => return Err(error).context("locking namespace policy"),
+            Err(error) => return Err(error).context(what),
         }
     }
 }
@@ -490,6 +526,14 @@ pub(crate) async fn mutate(db: &SqlitePool, request: &Mutation, admin: bool) -> 
 async fn mutate_at(db: &SqlitePool, path: &Path, request: &Mutation, admin: bool) -> Result<()> {
     crate::validation::dns1123_label("namespace name", &request.name)?;
     ensure!(request.name != "skate", "the skate namespace is reserved");
+    // Deletion waits for admissions and cleanup in this namespace. Take this lock
+    // before the policy lock, in the same order as admission, to avoid a deadlock.
+    let _namespace_lock = match request.action {
+        Action::MarkDeleting | Action::Finalize => {
+            Some(namespace_lock(path, &request.name, true).await?)
+        }
+        Action::Apply(_) => None,
+    };
     let _lock = policy_lock(path, true).await?;
     let mut tx = db.begin().await?;
     let activation = state(&mut tx).await?;
@@ -728,7 +772,8 @@ pub(crate) async fn check_cleanup(db: &SqlitePool, name: &str, admin: bool) -> R
 
 pub(crate) async fn lock_cleanup(db: &SqlitePool, name: &str, admin: bool) -> Result<File> {
     ensure!(name != "skate", "the skate namespace is reserved");
-    let lock = policy_lock(policy_path(), false).await?;
+    let lock = namespace_lock(policy_path(), name, false).await?;
+    let _policy = policy_lock(policy_path(), false).await?;
     let record = get_resource(db, &ResourceType::Namespace, name, "")
         .await?
         .with_context(|| format!("namespace {name} has not been prepared"))?;
@@ -744,7 +789,8 @@ pub(crate) async fn lock_cleanup(db: &SqlitePool, name: &str, admin: bool) -> Re
     Ok(lock)
 }
 
-/// Keep the verified policy and the shared lock through admission and workload creation.
+/// Keep the verified policy and the shared namespace lock through admission and
+/// workload creation. The policy lock is not held, so grant changes can proceed.
 pub struct PolicyLease {
     policy: Policy,
     _lock: Option<File>,
@@ -773,7 +819,9 @@ pub(crate) async fn load_for_admission(db: &SqlitePool, name: &str) -> Result<Po
 }
 
 async fn load_at(db: &SqlitePool, path: &Path, name: &str) -> Result<PolicyLease> {
-    let lock = policy_lock(path, false).await?;
+    let lock = namespace_lock(path, name, false).await?;
+    // Released when this function returns, before any workload starts.
+    let _policy = policy_lock(path, false).await?;
     let record = live_record(db, name).await?;
     let mut connection = db.acquire().await?;
     let activation = state(&mut connection).await?;
@@ -940,6 +988,56 @@ mod tests {
         mutate_at(&db, &path, &request, true).await.unwrap();
         let policy = load_at(&db, &path, "monitoring").await.unwrap();
         assert!(crate::admission::admit_pod(&policy, "monitoring", &host_network_pod()).is_err());
+    }
+
+    #[tokio::test]
+    async fn admission_lease_blocks_deletion_but_not_grant_changes() {
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let path = dir.path().join("policy.yaml");
+        setup_at(&db, &path, None, &[]).await.unwrap();
+        mutate_at(&db, &path, &apply(privileged("monitoring"), None), true)
+            .await
+            .unwrap();
+        // A slow deploy keeps its lease while the controller starts workloads.
+        let lease = load_at(&db, &path, "monitoring").await.unwrap();
+
+        let previous = record(&db, "monitoring").await;
+        let mut revoked = namespace("monitoring", None).unwrap();
+        revoked.metadata.generation = Some(2);
+        let request = apply(revoked, Some((previous.generation, previous.hash)));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mutate_at(&db, &path, &request, true),
+        )
+        .await
+        .expect("revocation must not wait for admissions")
+        .unwrap();
+        assert!(
+            crate::admission::admit_pod(
+                &load_at(&db, &path, "default").await.unwrap(),
+                "monitoring",
+                &host_network_pod()
+            )
+            .is_err()
+        );
+
+        let current = record(&db, "monitoring").await;
+        let delete = Mutation {
+            name: "monitoring".into(),
+            expected: Some((current.generation, current.hash)),
+            action: Action::MarkDeleting,
+        };
+        let (db2, path2) = (db.clone(), path.clone());
+        let task = tokio::spawn(async move { mutate_at(&db2, &path2, &delete, true).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "deletion must wait for the admission lease"
+        );
+        drop(lease);
+        task.await.unwrap().unwrap();
+        assert!(load_at(&db, &path, "monitoring").await.is_err());
     }
 
     #[tokio::test]
