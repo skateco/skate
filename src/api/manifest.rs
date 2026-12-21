@@ -49,6 +49,7 @@ pub(crate) fn to_manifest(r: &SupportedResources) -> Result<serde_yaml::Value, s
         SupportedResources::ClusterIssuer(x) => serde_yaml::to_value(x),
         SupportedResources::Namespace(x) => serde_yaml::to_value(x),
         SupportedResources::PersistentVolumeClaim(x) => serde_yaml::to_value(x),
+        SupportedResources::IngressClass(x) => serde_yaml::to_value(x),
         SupportedResources::StorageClass(x) => serde_yaml::to_value(x),
     }
 }

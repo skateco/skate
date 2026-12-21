@@ -458,7 +458,6 @@ impl NodeSpec {
             // Preserve disabled preferences in the local config, but keep the
             // node payload readable by releases predating ingress metrics.
             ingress: crate::ingress_access::IngressAccess {
-                ranges: cluster.ingress.ranges.clone(),
                 metrics: cluster.ingress.metrics.clone().filter(|m| m.enabled),
             },
             peers: cluster

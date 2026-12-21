@@ -32,6 +32,9 @@ const MIN_KERNEL_VERSION: (u32, u32) = (6, 8);
 
 #[derive(Debug, Args, Validate)]
 pub struct CreateNodeArgs {
+    /// Accept the initial source ranges for stored Ingresses without prompting.
+    #[arg(long)]
+    accept_ingress_classes: bool,
     #[validate(
         regex(path = *RE_HOST_SEGMENT, message = "name can only contain a-z, 0-9, _ or -"),
         length(min = 1, max = 128)
@@ -276,7 +279,15 @@ pub async fn create_node<D: CreateDeps>(deps: &D, args: CreateNodeArgs) -> Resul
     }
 
     let scheduler = DefaultScheduler::with_admin_session(session.clone());
-    install_cluster_manifests_with(deps, &args.config, &cluster, &scheduler).await?;
+    install_cluster_manifests_with(
+        deps,
+        &args.config,
+        &cluster,
+        &scheduler,
+        Some(&node.name),
+        args.accept_ingress_classes,
+    )
+    .await?;
 
     propagate_to_new_node(deps, &config, &cluster, &node, &session, &scheduler).await?;
 
@@ -315,17 +326,28 @@ async fn propagate_to_new_node<D: RefreshDeps>(
     let conns = conns.ok_or_else(|| anyhow!("failed to create cluster connections"))?;
 
     let lease = crate::write_lease::WriteLease::acquire(&conns, "skate create node").await?;
-    let state = Refresh::<D>::refreshed_state_with_secret_values(
-        &cluster.name,
-        &conns,
-        config,
-        SecretValues::Include(session.cluster(&cluster.name)),
-    )
-    .await?;
+    let result: Result<(), SkateError> = async {
+        let state = Refresh::<D>::refreshed_state_with_secret_values(
+            &cluster.name,
+            &conns,
+            config,
+            SecretValues::Include(session.cluster(&cluster.name)),
+        )
+        .await?;
 
-    propagate_static_resources(scheduler, &conns, node, &state).await?;
+        // Re-check after obtaining this lease. Never copy sites using a stale policy.
+        if !matches!(
+            class_provisioning(&state, None)?,
+            ClassProvisioning::Current
+        ) {
+            return Err(anyhow!("IngressClasses must be provisioned before copying routes").into());
+        }
+        propagate_static_resources(scheduler, &conns, node, &state).await?;
+        Ok(())
+    }
+    .await;
     lease.release().await;
-    Ok(())
+    result
 }
 
 /// Chooses the cluster's pinned ID region if it has none, above every subuid and subgid
@@ -529,8 +551,17 @@ pub async fn install_cluster_manifests<D: CreateDeps>(
     deps: &D,
     args: &ConfigFileArgs,
     config: &Cluster,
+    accept_ingress_classes: bool,
 ) -> Result<(), Box<dyn Error>> {
-    install_cluster_manifests_with(deps, args, config, &DefaultScheduler::new()).await
+    install_cluster_manifests_with(
+        deps,
+        args,
+        config,
+        &DefaultScheduler::new(),
+        None,
+        accept_ingress_classes,
+    )
+    .await
 }
 
 /// The cluster manifests: coredns, templated for the cluster's nodes, and nginx ingress.
@@ -556,6 +587,111 @@ fn cluster_manifests(cluster: &Cluster) -> Result<Vec<SupportedResources>, Box<d
     Ok(resources)
 }
 
+enum ClassProvisioning {
+    Seed(Vec<SupportedResources>, Vec<String>),
+    Copy(String, Vec<SupportedResources>),
+    Current,
+}
+
+// Compare each node's inventory directly. The merged catalogue can hide a
+// missing or stale copy, which must never be treated as a fresh cluster.
+fn class_provisioning(
+    state: &ClusterState,
+    joining: Option<&str>,
+) -> Result<ClassProvisioning, Box<dyn Error>> {
+    use crate::ingress_access::{self, EXTERNAL, INTERNAL};
+    use std::collections::BTreeMap;
+    crate::scheduler::check_ingress_compatibility(state)?;
+    let mut peers = None;
+    let mut target = None;
+    let mut stored = vec![];
+    for node in &state.nodes {
+        let mut classes = BTreeMap::new();
+        let info = node
+            .system_info()
+            .ok_or_else(|| anyhow!("Cannot read {}", node.node_name))?;
+        for row in &info.resources {
+            match row.resource_type {
+                ResourceType::IngressClass => {
+                    let record = SupportedResources::try_from(row)?;
+                    let SupportedResources::IngressClass(class) = &record else {
+                        return Err(anyhow!("Invalid IngressClass {}", row.name).into());
+                    };
+                    validate_resource_names(&record)?;
+                    ingress_access::ranges(class)?;
+                    if record.name() != row.name {
+                        return Err(anyhow!("Invalid class identity {}", row.name).into());
+                    }
+                    classes.insert(
+                        row.name.name.clone(),
+                        (row.generation, row.manifest_hash.clone(), record),
+                    );
+                }
+                ResourceType::Ingress => stored.push((&node.node_name, row)),
+                _ => {}
+            }
+        }
+        if joining == Some(&node.node_name) && state.nodes.len() > 1 {
+            target = Some((node.node_name.clone(), classes));
+        } else if let Some(expected) = &peers {
+            if expected != &classes {
+                return Err(anyhow!(
+                    "IngressClass copies differ on {}. Reapply the intended classes before provisioning.",
+                    node.node_name
+                ).into());
+            }
+        } else {
+            peers = Some(classes);
+        }
+    }
+    let peers = peers.ok_or_else(|| anyhow!("No class inventory available"))?;
+    if !peers.is_empty() && (!peers.contains_key(INTERNAL) || !peers.contains_key(EXTERNAL)) {
+        return Err(anyhow!("Missing protected IngressClass. Apply the intended internal and external classes explicitly.").into());
+    }
+    if let Some((name, target)) = target {
+        if !target.is_empty() && target != peers {
+            return Err(anyhow!(
+                "Joining node has conflicting IngressClasses. Reconcile its records first."
+            )
+            .into());
+        }
+        if peers.is_empty() {
+            return Err(anyhow!("Initialize the existing cluster with skate create cluster-resources before adding a node").into());
+        }
+        if target.is_empty() {
+            return Ok(ClassProvisioning::Copy(
+                name,
+                peers.into_values().map(|(_, _, r)| r).collect(),
+            ));
+        }
+    }
+    if !peers.is_empty() {
+        return Ok(ClassProvisioning::Current);
+    }
+    let defaults = ingress_access::defaults();
+    let mut preview = vec![];
+    for (node, row) in stored {
+        let SupportedResources::Ingress(site) = SupportedResources::try_from(row)? else {
+            return Err(anyhow!("Invalid Ingress {}", row.name).into());
+        };
+        let name = ingress_access::selected(&site);
+        let allowed = match defaults
+            .iter()
+            .find(|c| c.metadata.name.as_deref() == Some(name))
+        {
+            Some(class) => ingress_access::ranges(class)?.join(", "),
+            None => "DENY ALL (unknown class)".into(),
+        };
+        preview.push(format!("{node}: {} -> {name}: {allowed}", row.name));
+    }
+    let seed = defaults
+        .into_iter()
+        .map(|class| SupportedResources::IngressClass(class).fixup())
+        .collect::<Result<_, _>>()?;
+    preview.sort();
+    Ok(ClassProvisioning::Seed(seed, preview))
+}
+
 /// Applies the cluster manifests with `scheduler`, so a caller can share its admin
 /// session.
 async fn install_cluster_manifests_with<D: CreateDeps>(
@@ -563,26 +699,77 @@ async fn install_cluster_manifests_with<D: CreateDeps>(
     args: &ConfigFileArgs,
     cluster: &Cluster,
     scheduler: &DefaultScheduler,
+    joining: Option<&str>,
+    accept_ingress_classes: bool,
 ) -> Result<(), Box<dyn Error>> {
     println!("applying cluster manifests");
     let config = Config::load(Some(args.skateconfig.clone()))?;
-    let resources = cluster_manifests(cluster)?;
-
     let conns = connect_ingress_nodes(deps, cluster).await?;
-    let lease = crate::write_lease::WriteLease::acquire(&conns, "skate create").await?;
-    let mut state =
-        Refresh::<D>::refreshed_state(&cluster.name, &conns, &config, &InfoScope::everything())
+    let mut approved = Vec::new();
+    loop {
+        let lease = crate::write_lease::WriteLease::acquire(&conns, "skate create").await?;
+        let result: Result<Option<Vec<String>>, Box<dyn Error>> = async {
+            let mut state = Refresh::<D>::refreshed_state(
+                &cluster.name,
+                &conns,
+                &config,
+                &InfoScope::everything(),
+            )
             .await?;
-    if let Err(e) = crate::scheduler::check_ingress_compatibility(&state) {
+            let classes = class_provisioning(&state, joining)?;
+            let resources = cluster_manifests(cluster)?;
+            let watch = lease.watch();
+            match classes {
+                ClassProvisioning::Seed(seed, preview) => {
+                    if preview != approved {
+                        return Ok(Some(preview));
+                    }
+                    watch.check()?;
+                    scheduler
+                        .schedule(&conns, &mut state, seed, false)
+                        .await?
+                        .check()?;
+                }
+                ClassProvisioning::Copy(node, records) => {
+                    watch.check()?;
+                    scheduler
+                        .copy_records(&conns, &cluster.name, &node, &records)
+                        .await?;
+                }
+                ClassProvisioning::Current => {}
+            }
+            watch.check()?;
+            scheduler
+                .schedule(&conns, &mut state, resources, false)
+                .await?
+                .check()?;
+            Ok(None)
+        }
+        .await;
         lease.release().await;
-        return Err(e.into());
+        let Some(preview) = result? else {
+            return Ok(());
+        };
+        // Never hold the write lease during operator input. Refresh and
+        // compare the exact preview again under the next lease before seeding.
+        if !approved.is_empty() {
+            return Err(anyhow!(
+                "Stored Ingresses changed during confirmation. Retry initialization."
+            )
+            .into());
+        }
+        for row in &preview {
+            eprintln!("{row}");
+        }
+        if !accept_ingress_classes && !dialoguer::Confirm::new()
+            .with_prompt("Apply these source ranges to stored Ingresses? Unresolved classes will deny all traffic")
+            .default(false)
+            .interact()?
+        {
+            return Err(anyhow!("IngressClass initialization cancelled").into());
+        }
+        approved = preview;
     }
-    scheduler
-        .schedule(&conns, &mut state, resources, false)
-        .await?
-        .check()?;
-    lease.release().await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -595,12 +782,127 @@ mod ingress_tests {
         tempdir::TempDir,
     };
 
+    #[test]
+    fn provision_classes_only_on_empty_clusters_and_copy_edited_records() {
+        use crate::test_helpers::objects::{class_records, stored_record};
+        let mut state = ClusterState {
+            nodes: vec![node_state("one")],
+            ..Default::default()
+        };
+        let resources = |n: &mut crate::state::state::NodeState, rows| {
+            n.host_info
+                .as_mut()
+                .unwrap()
+                .system_info
+                .as_mut()
+                .unwrap()
+                .resources = rows
+        };
+        let sites = ["external", "nginx"].map(|name| {
+            let yaml = format!(
+                "apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {{name: {name}, namespace: web}}
+spec: {{ingressClassName: {name}}}"
+            );
+            stored_record(&yaml, |_| {})
+        });
+        resources(&mut state.nodes[0], sites.into());
+        let ClassProvisioning::Seed(seed, preview) =
+            class_provisioning(&state, Some("one")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(seed.len(), 2);
+        assert!(preview[0].contains("0.0.0.0/0"));
+        assert!(preview[1].contains("DENY ALL"));
+        let mut edited = class_records();
+        edited[0] = stored_record(
+            include_str!("../../examples/ingress-class.yaml")
+                .replace("name: vpn", "name: internal")
+                .as_str(),
+            |m| m.generation = Some(7),
+        );
+        edited.push(stored_record(
+            include_str!("../../examples/ingress-class.yaml"),
+            |_| {},
+        ));
+        resources(&mut state.nodes[0], edited.clone());
+        assert!(matches!(
+            class_provisioning(&state, None).unwrap(),
+            ClassProvisioning::Current
+        ));
+        state.nodes.push(node_state("two"));
+        let ClassProvisioning::Copy(node, records) =
+            class_provisioning(&state, Some("two")).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(node, "two");
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().any(
+            |r| matches!(r,SupportedResources::IngressClass(c) if c.metadata.generation==Some(7))
+        ));
+        resources(&mut state.nodes[1], class_records());
+        assert!(class_provisioning(&state, None).is_err());
+        resources(&mut state.nodes[1], edited);
+        state.nodes[1]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .features
+            .retain(|f| f != crate::ingress_access::FEATURE);
+        assert!(class_provisioning(&state, None).is_err());
+        state.nodes[1].host_info = None;
+        assert!(class_provisioning(&state, None).is_err());
+    }
+
     fn peer(current: bool) -> MockNodeClient {
         let mut host = node_state("n1").host_info.unwrap();
         if !current {
             host.system_info.as_mut().unwrap().features.clear();
         }
         MockNodeClient::new("n1").with_host_info(host)
+    }
+
+    #[tokio::test]
+    async fn unattended_initialization_rechecks_stored_sites_before_writing() {
+        let dir = TempDir::new();
+        let args = config_args(&dir, None);
+        let config = Config::load(Some(args.skateconfig.clone())).unwrap();
+        let cluster = config.active_cluster(None).unwrap();
+        let clients = ["n1", "n2"].map(|name| {
+            let mut host = node_state(name).host_info.unwrap();
+            host.system_info.as_mut().unwrap().resources = vec![
+                crate::test_helpers::objects::stored_record(
+                    "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: web}\nspec: {ingressClassName: external}",
+                    |_| {},
+                )
+            ];
+            MockNodeClient::new(name).with_host_info(host)
+        });
+        let deps = Nodes::new(clients.to_vec());
+        install_cluster_manifests(&deps, &args, cluster, true)
+            .await
+            .unwrap();
+        for client in clients {
+            let calls = client.calls();
+            let first_write = calls
+                .iter()
+                .position(|(op, _)| op.starts_with("apply"))
+                .unwrap();
+            assert_eq!(
+                calls[..first_write]
+                    .iter()
+                    .filter(|(op, _)| op == "take_write_lease")
+                    .count(),
+                2
+            );
+            assert!(calls[first_write].1.contains("IngressClass"));
+        }
     }
 
     #[tokio::test]
@@ -640,7 +942,7 @@ mod ingress_tests {
                 .to_string();
             assert!(err.contains(expected) && err.contains("n1"), "{err}");
             deps.current.push(second.clone());
-            let err = install_cluster_manifests(&deps, &args, cluster)
+            let err = install_cluster_manifests(&deps, &args, cluster, false)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -801,7 +1103,12 @@ mod propagation_tests {
             current_context: Some("test".to_string()),
             clusters: vec![cluster.clone()],
         };
-        let client = MockNodeClient::new("node-1");
+        let mut host = crate::test_helpers::objects::node_state("node-1")
+            .host_info
+            .unwrap();
+        host.system_info.as_mut().unwrap().resources =
+            crate::test_helpers::objects::class_records();
+        let client = MockNodeClient::new("node-1").with_host_info(host);
         let deps = TestDeps {
             client: client.clone(),
         };

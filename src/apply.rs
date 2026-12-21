@@ -128,6 +128,12 @@ impl<D: ApplyDeps> Apply<D> {
         )
         .await?;
 
+        if kinds
+            .iter()
+            .any(|k| matches!(k, ResourceType::Ingress | ResourceType::IngressClass))
+        {
+            crate::scheduler::check_ingress_compatibility(&state)?;
+        }
         if let Some(check) = precondition {
             check(&state)?;
         }

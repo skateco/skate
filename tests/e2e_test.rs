@@ -860,13 +860,16 @@ async fn test_ingress() -> Result<(), anyhow::Error> {
 
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() == 7 {
-            assert_eq!(parts[0], "test-ingress");
-            assert!(parts[1].starts_with("external"));
-            assert!(parts[2].starts_with("external"));
-            assert!(parts[3].starts_with("nginx.example.com"));
-            assert!(parts[5].starts_with("80,443"));
-        }
+        assert_eq!(
+            &parts[..5],
+            &[
+                "test-ingress",
+                "external",
+                "internal",
+                "nginx.example.com",
+                "80,443"
+            ]
+        );
     }
 
     Ok(())

@@ -157,6 +157,7 @@ impl TryFrom<&SupportedResources> for ObjectListItem {
             SupportedResources::ClusterIssuer(i) => &i.metadata,
             SupportedResources::Namespace(ns) => &ns.metadata,
             SupportedResources::PersistentVolumeClaim(p) => &p.metadata,
+            SupportedResources::IngressClass(c) => &c.metadata,
             SupportedResources::StorageClass(c) => &c.metadata,
         };
 

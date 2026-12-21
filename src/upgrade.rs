@@ -99,7 +99,7 @@ impl<D: UpgradeDeps> Upgrade<D> {
         // checksum before it is installed, then setup converges the node to its
         // regenerated spec, which is a no-op if nothing else changed.
         eprintln!(
-            "Warning: upgrading {} applies private ingress defaults to existing routes unless overridden. Check ingress.defaultAllowSourceRanges and Ingress annotations before routing public traffic.",
+            "Warning: upgrading {} activates stored ingressClassName values, including public external. Remove ingress.defaultAllowSourceRanges from config. Drain traffic until classes and routes are verified. Legacy whitelist annotations are ignored.",
             node.name
         );
         let session = AdminSession::for_cli();

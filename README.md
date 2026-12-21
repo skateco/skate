@@ -61,28 +61,48 @@ local sources by default. The ranges are `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.
 a redirect or proxy request. HTTP-01 challenges on port 80 remain available for
 certificate validation.
 
-To restrict a cluster to a LAN and VPN, put this under its entry in
-`~/.skate/config.yaml` and run `skate upgrade node <name>` on each existing node.
+Each Ingress selects one cluster-wide IngressClass. Omitting
+`spec.ingressClassName` always selects `internal`. The two built-in classes start
+with the private ranges above for `internal` and all IPv4 and IPv6 addresses
+for `external`. Both are editable and neither can be deleted. A class name
+alone does not guarantee its current ranges.
+
+To publish a site with the initial public policy, set this in the Ingress.
 
 ```yaml
-ingress:
-  defaultAllowSourceRanges:
-    - 192.168.1.0/24
-    - 10.13.13.0/24
+spec:
+  ingressClassName: external
+  # rules ...
 ```
 
-To publish one Ingress, add this to its manifest and apply it.
+For VPN-only sites, apply [this example](examples/ingress-class.yaml) and
+set `spec.ingressClassName: vpn` on each Ingress that uses it.
 
-```yaml
-metadata:
-  annotations:
-    nginx.ingress.kubernetes.io/whitelist-source-range: "0.0.0.0/0,::/0"
+```sh
+skate apply -f examples/ingress-class.yaml
+skate get ingressclass
+skate get ingress
+skate edit ingressclass vpn
 ```
 
-The annotation replaces the cluster list for every host and path on that Ingress.
-Either list can allow or restrict access. Anyone who can write an Ingress can publish
-it. Specify at least one valid CIDR. Omitted address families are denied. IPv6
-ranges apply where the listener accepts IPv6.
+Classes live on every node. Admin credentials are required to write them.
+The `skate.io/allow-source-ranges` annotation on a class must contain one
+or more comma-separated CIDRs. Omitted address families are denied.
+Only `spec.controller: skate.io/ingress` is supported. A class edit updates
+every dependent site without a node upgrade. Editing `internal` also affects
+every Ingress that omits its class. The Kubernetes default-class annotation
+has no effect. Anyone who can apply an Ingress can select a public class.
+
+Run `skate delete ingressclass vpn` after removing or reassigning all its
+references across namespaces. All nodes must be reachable and support
+classes for policy changes. If copies of a class disagree, new Ingresses
+selecting it are blocked until you reapply the intended class. When the proxy
+is stopped, the node saves a valid class edit and reports pending activation.
+The routes timer retries after the proxy starts. Previous access can persist
+until verification succeeds. After an incomplete write or delete, keep affected
+nodes out of traffic, repair them and repeat the command. Verify each node
+before restoring traffic. See the [upgrade notes](UPGRADING.md#ingress-classes)
+for existing installations.
 
 Skate checks the TCP peer address and ignores forwarding headers for this decision.
 A router or proxy that translates public traffic to a private source can make all

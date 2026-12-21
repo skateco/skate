@@ -1,5 +1,7 @@
 use crate::exec::ShellExec;
-use crate::ingress_access::IngressAccess;
+use crate::ingress_access::{self, IngressAccess};
+use k8s_openapi::api::networking::v1::IngressClass;
+type Policies = std::collections::BTreeMap<String, Vec<String>>;
 use crate::skatelet::VAR_PATH;
 use crate::skatelet::database::resource;
 use crate::skatelet::database::resource::{
@@ -29,7 +31,7 @@ pub struct IngressController {
     access_path: std::path::PathBuf,
 }
 
-fn running_container(exec: &dyn ShellExec) -> Result<String, Box<dyn Error>> {
+fn running_container(exec: &dyn ShellExec) -> Result<Option<String>, Box<dyn Error>> {
     let id = exec.exec(
         "podman",
         &[
@@ -42,14 +44,18 @@ fn running_container(exec: &dyn ShellExec) -> Result<String, Box<dyn Error>> {
         ],
         None,
     )?;
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
     if id.lines().count() != 1 {
         return Err(anyhow!("expected one running ingress container").into());
     }
-    Ok(id)
+    Ok(Some(id.to_owned()))
 }
 
 pub(crate) fn check_metrics_support(exec: &dyn ShellExec) -> Result<(), Box<dyn Error>> {
-    let id = running_container(exec)?;
+    let id = running_container(exec)?.ok_or_else(|| anyhow!("no running ingress container"))?;
     exec.exec(
         "podman",
         &[
@@ -106,6 +112,43 @@ impl IngressController {
         self.activate(Some(&object), false).await?;
         upsert_resource(&self.db, &object).await?;
         self.clear_pending()?;
+        Ok(())
+    }
+
+    pub async fn apply_class(&self, class: &IngressClass) -> Result<(), Box<dyn Error>> {
+        ingress_access::ranges(class)?;
+        let name = metadata_name(class);
+        let object = resource::Resource {
+            name: name.name,
+            namespace: name.namespace,
+            resource_type: ResourceType::IngressClass,
+            manifest: serde_json::to_value(class)?,
+            hash: get_skate_label_value(&class.metadata.labels, &SkateLabels::Hash)
+                .unwrap_or_default(),
+            generation: class.metadata.generation.unwrap_or_default(),
+            ..Default::default()
+        };
+        let _lock = self.lock().await?;
+        self.activate(Some(&object), false).await
+    }
+
+    /// The admin CLI preflights every node. Recheck this node under the ingress
+    /// lock so a concurrent local reference cannot be deleted out from under a site.
+    pub async fn delete_class(&self, name: &str) -> Result<(), Box<dyn Error>> {
+        ingress_access::deletable(name)?;
+        let _lock = self.lock().await?;
+        for site in list_resources_by_type(&self.db, &ResourceType::Ingress).await? {
+            let ingress: Ingress = serde_json::from_value(site.manifest)?;
+            if ingress_access::selected(&ingress) == name {
+                return Err(anyhow!(
+                    "IngressClass {name} is used by {}/{}",
+                    site.namespace,
+                    site.name
+                )
+                .into());
+            }
+        }
+        delete_resource(&self.db, &ResourceType::IngressClass, name, "skate").await?;
         Ok(())
     }
 
@@ -208,7 +251,39 @@ impl IngressController {
     ) -> Result<(), Box<dyn Error>> {
         let mut ingresses = list_resources_by_type(&self.db, &ResourceType::Ingress).await?;
         let root = self.root();
-        if let Some(new) = proposed {
+        let proposed_class = proposed.filter(|r| r.resource_type == ResourceType::IngressClass);
+        let mut classes = list_resources_by_type(&self.db, &ResourceType::IngressClass).await?;
+        if let Some(class) = proposed_class {
+            // With no sites, class edits cannot affect routes. Still retry a
+            // pending removal if a previous config could be serving stale sites.
+            if ingresses.is_empty()
+                && (!root.join("nginx.conf").try_exists()?
+                    || !root.join("activation.pending").try_exists()?)
+            {
+                upsert_resource(&self.db, class).await?;
+                return Ok(());
+            }
+            classes.retain(|c| c.name != class.name);
+            classes.push(class.clone());
+        }
+        let mut policies = Policies::new();
+        for row in classes {
+            let parsed = serde_json::from_value::<IngressClass>(row.manifest)
+                .ok()
+                .filter(|class| {
+                    class.metadata.name.as_deref() == Some(&row.name) && row.namespace == "skate"
+                })
+                .and_then(|class| ingress_access::ranges(&class).ok());
+            if let Some(ranges) = parsed {
+                policies.insert(row.name, ranges);
+            }
+        }
+        if let Some(new) = proposed.filter(|r| r.resource_type == ResourceType::Ingress) {
+            let site: Ingress = serde_json::from_value(new.manifest.clone())?;
+            let class = ingress_access::selected(&site);
+            if !policies.contains_key(class) {
+                return Err(anyhow!("missing or invalid IngressClass {class:?}").into());
+            }
             ingresses.retain(|r| r.name != new.name || r.namespace != new.namespace);
             ingresses.push(new.clone());
         }
@@ -225,20 +300,14 @@ impl IngressController {
             .map(|r| serde_json::from_value::<ClusterIssuer>(r.manifest))
             .transpose()?;
         let resolver = get_resolv_conf_dns()?;
-        let candidate = render(&ingresses, &access, issuer, &resolver)?;
+        let candidate = render(&ingresses, &access, &policies, issuer, &resolver)?;
         if setup {
             for ingress in &ingresses {
-                let ranges = access.resolve(ingress)?.join(", ");
-                let source = if ingress
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .is_some_and(|a| a.contains_key(crate::ingress_access::ANNOTATION))
-                {
-                    "Ingress annotation"
-                } else {
-                    "cluster default"
-                };
+                let source = ingress_access::selected(ingress);
+                let ranges = policies
+                    .get(source)
+                    .map(|p| p.join(", "))
+                    .unwrap_or_else(|| "DENY ALL (missing or invalid class)".into());
                 for rule in ingress.spec.iter().flat_map(|s| s.rules.iter().flatten()) {
                     println!(
                         "ingress {} allows {ranges} ({source})",
@@ -247,18 +316,52 @@ impl IngressController {
                 }
             }
         }
-        let id = running_container(self.execer.as_ref())?;
+        let Some(id) = running_container(self.execer.as_ref())? else {
+            if let Some(class) = proposed_class {
+                // CIDRs and rendering have passed. The routes timer will run
+                // nginx -t before activating this policy once the proxy returns.
+                self.mark_pending()?;
+                upsert_resource(&self.db, class).await?;
+                return Err(anyhow!(
+                    "IngressClass {} saved, activation pending: no running ingress container. Previous access may persist until retry",
+                    class.name
+                ).into());
+            }
+            return Err(anyhow!("no running ingress container").into());
+        };
         // Retry the stored state if the process exits between activation and commit.
         if proposed.is_some() {
             self.mark_pending()?;
         }
         fs::write(root.join("nginx.next"), candidate.config)?;
         fs::write(root.join("domains.next"), candidate.domains)?;
-        self.execer.exec(
-            "podman",
-            &["exec", "-i", &id, "bash", "-s", "--", &candidate.generation],
-            Some(ACTIVATE.into()),
-        )?;
+        if let Some(class) = proposed_class {
+            self.execer.exec(
+                "podman",
+                &[
+                    "exec",
+                    "-i",
+                    &id,
+                    "bash",
+                    "-s",
+                    "--",
+                    &candidate.generation,
+                    "validate",
+                ],
+                Some(ACTIVATE.into()),
+            )?;
+            upsert_resource(&self.db, class).await?;
+        }
+        self.execer
+            .exec(
+                "podman",
+                &["exec", "-i", &id, "bash", "-s", "--", &candidate.generation],
+                Some(ACTIVATE.into()),
+            )
+            .map_err(|e| anyhow!("activation pending, previous access may persist: {e}"))?;
+        if proposed_class.is_some() {
+            self.clear_pending()?;
+        }
         Ok(())
     }
 }
@@ -272,6 +375,7 @@ struct Candidate {
 fn render(
     ingresses: &[Ingress],
     access: &IngressAccess,
+    policies_by_class: &Policies,
     issuer: Option<ClusterIssuer>,
     resolver: &str,
 ) -> anyhow::Result<Candidate> {
@@ -290,13 +394,12 @@ fn render(
     let mut policies: Vec<Vec<String>> = Vec::new();
     let mut domains = Vec::new();
     for ingress in ingresses {
-        let ranges = access.resolve(ingress).map_err(|e| {
-            anyhow!(
-                "Ingress {}/{}: {e}",
-                ingress.metadata.namespace.as_deref().unwrap_or_default(),
-                ingress.metadata.name.as_deref().unwrap_or_default()
-            )
-        })?;
+        // An empty geo has only the default deny rule, including for stored
+        // routes whose class has not been installed on this node yet.
+        let ranges = policies_by_class
+            .get(ingress_access::selected(ingress))
+            .cloned()
+            .unwrap_or_default();
         let policy = policies
             .iter()
             .position(|p| p == &ranges)
@@ -386,14 +489,42 @@ mod tests {
     use super::*;
     use crate::ingress_access::ANNOTATION;
 
-    fn route(host: &str, ranges: Option<&str>, redirect: bool) -> Ingress {
+    fn policies() -> Policies {
+        let mut policies: Policies = ingress_access::defaults()
+            .iter()
+            .map(|class| {
+                (
+                    class.metadata.name.clone().unwrap(),
+                    ingress_access::ranges(class).unwrap(),
+                )
+            })
+            .collect();
+        policies.insert("vpn".into(), vec!["10.13.13.0/24".into()]);
+        policies
+    }
+
+    pub(super) fn class(name: &str, value: &str) -> IngressClass {
+        let mut class = ingress_access::defaults()[0].clone();
+        class.metadata.name = Some(name.into());
+        class.metadata.annotations = Some([(ANNOTATION.into(), value.into())].into());
+        let crate::supported_resources::SupportedResources::IngressClass(c) =
+            crate::supported_resources::SupportedResources::IngressClass(class)
+                .fixup()
+                .unwrap()
+        else {
+            unreachable!()
+        };
+        c
+    }
+
+    pub(super) fn route(host: &str, class: Option<&str>, redirect: bool) -> Ingress {
         let mut data: serde_json::Value =
             serde_json::from_str(include_str!("../../images/nginx-ingress/test/80.json")).unwrap();
         data["spec"]["rules"][0]["host"] = json!(host);
         let annotations = &mut data["metadata"]["annotations"];
         annotations["nginx.ingress.kubernetes.io/ssl-redirect"] = json!(redirect.to_string());
-        if let Some(value) = ranges {
-            annotations[ANNOTATION] = json!(value);
+        if let Some(value) = class {
+            data["spec"]["ingressClassName"] = json!(value);
         }
         serde_json::from_value(data).unwrap()
     }
@@ -401,8 +532,8 @@ mod tests {
     fn routes() -> Vec<Ingress> {
         vec![
             route("private.test", None, false),
-            route("public.test", Some("0.0.0.0/0,::/0"), false),
-            route("restricted.test", Some("10.13.13.0/24"), true),
+            route("public.test", Some("external"), false),
+            route("restricted.test", Some("vpn"), true),
             route("redirect.test", None, true),
         ]
     }
@@ -410,9 +541,15 @@ mod tests {
     #[test]
     fn ingress_transport_defaults_apply_before_site_selection() {
         for sites in [vec![], routes()] {
-            let config = render(&sites, &IngressAccess::default(), None, "127.0.0.1")
-                .unwrap()
-                .config;
+            let config = render(
+                &sites,
+                &IngressAccess::default(),
+                &policies(),
+                None,
+                "127.0.0.1",
+            )
+            .unwrap()
+            .config;
             let (defaults, _) = config.split_once("listen 443 ssl default_server;").unwrap();
             for directive in [
                 "ssl_protocols TLSv1.2 TLSv1.3;",
@@ -460,9 +597,16 @@ mod tests {
                 json!({"metrics":{"enabled":true,"port":port,"allowSourceRanges":[cidr]}}),
             )
             .unwrap();
-            render(&routes(), &access, None, "127.0.0.1").unwrap()
+            render(&routes(), &access, &policies(), None, "127.0.0.1").unwrap()
         };
-        let off = render(&routes(), &IngressAccess::default(), None, "127.0.0.1").unwrap();
+        let off = render(
+            &routes(),
+            &IngressAccess::default(),
+            &policies(),
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
         assert!(!off.config.contains("skate_metrics"));
         let enabled = candidate(9145, "127.0.0.1/32");
         assert!(enabled.config.contains("listen 9145;"));
@@ -481,7 +625,8 @@ mod tests {
 
     #[test]
     fn ingress_rebuilds_every_route_with_effective_policy() {
-        let render_with = |access| render(&routes(), &access, None, "127.0.0.1").unwrap();
+        let render_with =
+            |access| render(&routes(), &access, &policies(), None, "127.0.0.1").unwrap();
         let private = render_with(IngressAccess::default());
         assert_eq!(private.config.matches("if ($skate_allowed_").count(), 8);
         assert_eq!(private.config.matches("geo $remote_addr").count(), 3);
@@ -493,10 +638,16 @@ mod tests {
             private.generation,
             render_with(IngressAccess::default()).generation
         );
-        let public = render_with(IngressAccess {
-            metrics: None,
-            ranges: vec!["0.0.0.0/0".into(), "::/0".into()],
-        });
+        let mut edited = policies();
+        edited.insert("internal".into(), edited["external"].clone());
+        let public = render(
+            &routes(),
+            &IngressAccess::default(),
+            &edited,
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
         assert_ne!(private.generation, public.generation);
         assert_eq!(public.config.matches("geo $remote_addr").count(), 2);
         assert!(public.config.contains("10.13.13.0/24 1;"));
@@ -507,9 +658,7 @@ mod tests {
         use crate::test_helpers::{deps::test_db, exec::RecordingExec, tempdir::TempDir};
         let db = test_db().await;
         let dir = TempDir::new();
-        let exec = RecordingExec::with_responses(&[
-            "ingress", "", "ingress", "", "ingress", "", "ingress",
-        ]);
+        let exec = RecordingExec::with_responses(&["ingress", "", "ingress", "", "", "ingress"]);
         let mut controller = IngressController::new(db.clone(), Box::new(exec.clone()));
         controller.ingress_path = dir.path().to_owned();
         controller.access_path = dir.path().join("policy.json");
@@ -536,38 +685,35 @@ mod tests {
         .await
         .unwrap();
         let staged = dir.path().join("nginx.next");
-        for (policy, expected) in [
-            (
-                r#"{"defaultAllowSourceRanges":["0.0.0.0/0"]}"#,
-                "0.0.0.0/0 1;",
-            ),
-            (
-                r#"{"defaultAllowSourceRanges":["10.1.1.0/24"]}"#,
-                "10.1.1.0/24 1;",
-            ),
-            ("{}", "192.168.0.0/16 1;"),
-        ] {
-            fs::write(&controller.access_path, policy).unwrap();
-            controller.reconcile(true).await.unwrap();
-            let config = fs::read_to_string(&staged).unwrap();
-            assert!(config.contains(expected));
-            assert_eq!(config.matches("server_name private.test;").count(), 2);
-        }
+        fs::write(
+            &controller.access_path,
+            r#"{"defaultAllowSourceRanges":["0.0.0.0/0"]}"#,
+        )
+        .unwrap();
+        controller.reconcile(true).await.unwrap();
+        let config = fs::read_to_string(&staged).unwrap();
+        assert!(!config.contains("0.0.0.0/0 1;"));
+        assert_eq!(config.matches("server_name private.test;").count(), 2);
+        controller
+            .apply_class(&class("internal", "10.1.1.0/24"))
+            .await
+            .unwrap();
+        assert!(
+            fs::read_to_string(&staged)
+                .unwrap()
+                .contains("10.1.1.0/24 1;")
+        );
         let mut changed = old.clone();
-        changed
-            .metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .insert(ANNOTATION.into(), "bad".into());
+        changed.spec.as_mut().unwrap().ingress_class_name = Some("missing".into());
         assert!(
             controller
                 .apply(&changed)
                 .await
                 .unwrap_err()
                 .to_string()
-                .contains(ANNOTATION)
+                .contains("IngressClass")
         );
+        changed = old.clone();
         let activations = exec
             .calls()
             .into_iter()
@@ -575,19 +721,143 @@ mod tests {
             .collect_vec();
         assert_eq!(activations.len(), 3);
         assert_ne!(activations[0], activations[1]);
-        assert_ne!(activations[1], activations[2]);
+        assert!(activations[1].ends_with("validate"));
         exec.clone().fail_on("podman exec");
-        changed
-            .metadata
-            .annotations
-            .as_mut()
-            .unwrap()
-            .insert(ANNOTATION.into(), "0.0.0.0/0".into());
+        changed.metadata.annotations.as_mut().unwrap().insert(
+            "nginx.ingress.kubernetes.io/whitelist-source-range".into(),
+            "0.0.0.0/0".into(),
+        );
         assert!(controller.apply(&changed).await.is_err());
         let stored = list_resources_by_type(&db, &ResourceType::Ingress)
             .await
             .unwrap();
         assert_eq!(stored[0].manifest, json!(old));
+    }
+
+    #[tokio::test]
+    async fn class_edit_validates_before_storage_and_failed_activation_can_be_replayed() {
+        use crate::test_helpers::{deps::test_db, exec::RecordingExec, tempdir::TempDir};
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let exec =
+            RecordingExec::with_responses(&["proxy", "", "proxy", "proxy", "", "proxy", "", ""]);
+        let mut controller = IngressController::new(db.clone(), Box::new(exec.clone()));
+        controller.ingress_path = dir.path().to_owned();
+        controller.access_path = dir.path().join("settings");
+        fs::write(&controller.access_path, "{}").unwrap();
+        let old = class("vpn", "0.0.0.0/0");
+        let edited = class("vpn", "10.0.0.0/8");
+        controller.apply_class(&old).await.unwrap();
+        let mut site = route("vpn.test", Some("vpn"), false);
+        site.metadata = crate::util::NamespacedName::new("app", "web").into();
+        controller.apply(&site).await.unwrap();
+        assert!(controller.delete_class("vpn").await.is_err());
+        for protected in ["internal", "external"] {
+            assert!(controller.delete_class(protected).await.is_err());
+        }
+        exec.clone().fail_first(" validate", 1);
+        assert!(controller.apply_class(&edited).await.is_err());
+        let stored = || async {
+            list_resources_by_type(&db, &ResourceType::IngressClass)
+                .await
+                .unwrap()
+                .remove(0)
+                .manifest
+        };
+        assert_eq!(stored().await, json!(old));
+        // Fail the reload after validation succeeds.
+        let candidate = render(
+            &[site.clone()],
+            &IngressAccess::default(),
+            &[("vpn".into(), vec!["10.0.0.0/8".into()])].into(),
+            None,
+            &get_resolv_conf_dns().unwrap(),
+        )
+        .unwrap();
+        struct FailReload(RecordingExec);
+        impl ShellExec for FailReload {
+            fn exec(
+                &self,
+                cmd: &str,
+                args: &[&str],
+                input: Option<String>,
+            ) -> Result<String, Box<dyn Error>> {
+                if args[0] == "exec" && args.last() != Some(&"validate") {
+                    return Err("reload failed".into());
+                }
+                self.0.exec(cmd, args, input)
+            }
+            fn exec_stdout(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Option<String>,
+            ) -> Result<(), Box<dyn Error>> {
+                unreachable!()
+            }
+        }
+        controller.execer = Box::new(FailReload(exec.clone()));
+        assert!(
+            controller
+                .apply_class(&edited)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("pending")
+        );
+        assert_eq!(stored().await, json!(edited));
+        assert!(dir.path().join("activation.pending").exists());
+        controller.execer = Box::new(exec);
+        controller.apply_class(&edited).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("nginx.next")).unwrap(),
+            candidate.config
+        );
+        assert!(!dir.path().join("activation.pending").exists());
+        let held = controller.lock().await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                controller.delete_class("vpn")
+            )
+            .await
+            .is_err()
+        );
+        drop(held);
+        assert!(controller.delete_class("vpn").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn offline_class_edit_retries_the_new_policy_when_the_proxy_returns() {
+        use crate::test_helpers::{deps::test_db, exec::RecordingExec, tempdir::TempDir};
+        let db = test_db().await;
+        let dir = TempDir::new();
+        let exec = RecordingExec::with_responses(&["proxy", "", "", "replacement", ""]);
+        let mut controller = IngressController::new(db.clone(), Box::new(exec));
+        controller.ingress_path = dir.path().to_owned();
+        controller.access_path = dir.path().join("settings");
+        fs::write(&controller.access_path, "{}").unwrap();
+        controller
+            .apply_class(&class("vpn", "0.0.0.0/0"))
+            .await
+            .unwrap();
+        let mut site = route("vpn.test", Some("vpn"), false);
+        site.metadata = crate::util::NamespacedName::new("app", "web").into();
+        controller.apply(&site).await.unwrap();
+
+        let edited = class("vpn", "10.0.0.0/8");
+        let err = controller.apply_class(&edited).await.unwrap_err();
+        assert!(err.to_string().contains("activation pending"));
+        assert!(dir.path().join("activation.pending").exists());
+        let rows = list_resources_by_type(&db, &ResourceType::IngressClass)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].manifest, json!(edited));
+        controller.retry_pending().await.unwrap();
+        let config = fs::read_to_string(dir.path().join("nginx.next")).unwrap();
+        assert!(config.contains("10.0.0.0/8"));
+        assert!(!config.contains("0.0.0.0/0"));
+        assert!(!dir.path().join("activation.pending").exists());
     }
 
     #[tokio::test]
@@ -610,6 +880,10 @@ mod tests {
                 ]
                 .into(),
             );
+            controller
+                .apply_class(&class("internal", "10.0.0.0/8"))
+                .await
+                .unwrap();
             controller.apply(&site).await.unwrap();
             let err = controller.delete(&site).await.unwrap_err();
             assert!(err.to_string().contains("activation pending"));
@@ -772,7 +1046,7 @@ mod tests {
     }
 
     // Use a loopback backend and fallback certificates in the isolated container.
-    fn local_backend(mut config: String) -> String {
+    pub(super) fn local_backend(mut config: String) -> String {
         for (original, replacement) in [
             ("return allowed[domain]", "return false"),
             ("foo.svc.cluster.skate:80", "127.0.0.1:18080"),
@@ -817,8 +1091,15 @@ mod tests {
             json!({"metrics":{"enabled":true,"allowSourceRanges":["127.0.0.1/32"]}}),
         )
         .unwrap();
-        let enabled = render(&sites, &access, None, "127.0.0.1").unwrap();
-        let disabled = render(&sites, &IngressAccess::default(), None, "127.0.0.1").unwrap();
+        let enabled = render(&sites, &access, &policies(), None, "127.0.0.1").unwrap();
+        let disabled = render(
+            &sites,
+            &IngressAccess::default(),
+            &policies(),
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
         let mut script =
             String::from("set -eu\nmkdir -p /var/lib/skate/ingress\ncd /var/lib/skate/ingress\n");
         for (file, data) in [
@@ -906,7 +1187,7 @@ mod tests {
         let mut script =
             String::from("set -eu\nmkdir -p /var/lib/skate/ingress\ncd /var/lib/skate/ingress\n");
         let mut sites = routes();
-        let mut partial = route("partial.test", Some("10.13.13.0/24"), false);
+        let mut partial = route("partial.test", Some("vpn"), false);
         partial.spec.as_mut().unwrap().rules.as_mut().unwrap()[0]
             .http
             .as_mut()
@@ -914,16 +1195,39 @@ mod tests {
             .paths[0]
             .path = Some("/app".into());
         sites.push(partial);
-        let candidate = render(&sites, &IngressAccess::default(), None, "127.0.0.1").unwrap();
-        let config = local_backend(candidate.config)
+        let candidate = render(
+            &sites,
+            &IngressAccess::default(),
+            &policies(),
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
+        let mut narrowed = policies();
+        narrowed.insert("internal".into(), vec!["10.99.0.0/16".into()]);
+        let updated = render(
+            &sites,
+            &IngressAccess::default(),
+            &narrowed,
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
+        let for_test = |config| {
+            local_backend(config)
             // Loopback-only test network. Model a public peer for 127.0.0.2,
             // keeping actual IPv4 and IPv6 peer addresses for all other requests.
             .replace("geo $remote_addr ", "geo $test_peer ")
             .replace("listen 80;", "listen 80; listen [::1]:80;")
             .replace("listen 443 ssl default_server;", "listen 443 ssl default_server; listen [::1]:443 ssl default_server;")
             .replace("listen 443 ssl;", "listen 443 ssl; listen [::1]:443 ssl;")
-            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }");
+            .replace("http {", "http {\n map $remote_addr $test_peer { 127.0.0.2 203.0.113.20; default $remote_addr; }")
+        };
+        let config = for_test(candidate.config);
+        let restricted = for_test(updated.config);
         for (name, data) in [
+            ("narrowed.conf", restricted.as_str()),
+            ("narrowed.id", updated.generation.as_str()),
             (
                 "backend.conf",
                 include_str!("../../images/nginx-ingress/test/backend.conf"),
@@ -981,3 +1285,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod lifecycle;

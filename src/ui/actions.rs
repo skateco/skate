@@ -895,6 +895,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_delete_cannot_remove_ingress_classes() {
+        let client = MockNodeClient::new("node-1");
+        for name in ["internal", "external", "vpn"] {
+            assert!(
+                run_over_ssh(
+                    &Recording(client.clone()),
+                    &config(),
+                    "test",
+                    Action::Delete {
+                        kind: ResourceType::IngressClass,
+                        namespace: "skate".into(),
+                        name: name.into()
+                    }
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(!client.calls().iter().any(|(op, _)| op.contains("remove")));
+    }
+
+    #[tokio::test]
     async fn each_action_asks_only_for_what_it_uses() {
         let (ns, name) = ("web".to_string(), "api".to_string());
         assert_eq!(

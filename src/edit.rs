@@ -112,7 +112,9 @@ impl Target {
         }
         let namespace = args.namespace.clone().unwrap_or_else(|| {
             match kind {
-                ResourceType::StorageClass | ResourceType::ClusterIssuer => "skate",
+                ResourceType::IngressClass
+                | ResourceType::StorageClass
+                | ResourceType::ClusterIssuer => "skate",
                 _ => "default",
             }
             .to_string()
@@ -717,6 +719,30 @@ mod tests {
             .filter(|(op, _)| op == "apply_resource")
             .map(|(_, m)| m.clone())
             .collect()
+    }
+
+    #[test]
+    fn edit_class_preserves_policy_and_cluster_scope() {
+        let dir = TempDir::new();
+        let mut input = args(&dir, "ingressclass/vpn", None);
+        input.namespace = None;
+        let target = Target::from_args(&input).unwrap();
+        assert_eq!(target.namespace, "skate");
+        let row = crate::test_helpers::objects::stored_record(
+            include_str!("../examples/ingress-class.yaml"),
+            |_| {},
+        );
+        let editable = Editable::new(SupportedResources::try_from(&row).unwrap()).unwrap();
+        let text = editable.text().unwrap();
+        assert!(!text.contains("namespace:"));
+        assert!(text.contains("skate.io/allow-source-ranges"));
+        assert!(parse(&editable, &text).unwrap().is_none());
+        assert!(parse(&editable, &text.replace("10.13.13.0/24", "bad")).is_err());
+        assert!(
+            parse(&editable, &text.replace("10.13.13.0/24", "10.3.0.0/16"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

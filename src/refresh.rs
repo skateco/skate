@@ -188,6 +188,12 @@ impl InfoScope {
                 )
             };
         }
+        if kinds.contains(&ResourceType::Ingress)
+            && let Some(requested) = scope.kinds.as_mut()
+            && !requested.contains(&ResourceType::IngressClass)
+        {
+            requested.push(ResourceType::IngressClass);
+        }
         scope
     }
 
@@ -263,7 +269,7 @@ mod tests {
         let s = InfoScope::placing(&[Secret]);
         assert_eq!((kinds(&s), s.pods, s.host), (vec![Secret], false, false));
         let s = InfoScope::placing(&[Ingress, Ingress]);
-        assert_eq!(kinds(&s), vec![Ingress]);
+        assert_eq!(kinds(&s), vec![Ingress, IngressClass]);
         let s = InfoScope::placing(&[PersistentVolumeClaim]);
         assert!(s.pods && s.host && s.includes(&StorageClass));
     }

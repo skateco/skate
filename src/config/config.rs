@@ -182,6 +182,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_ranges_require_removal() {
+        let dir = crate::test_helpers::tempdir::TempDir::new();
+        let path = dir.path().join("config.yaml");
+        fs::write(
+            &path,
+            "clusters: [{name: demo, nodes: [], ingress: {defaultAllowSourceRanges: [0.0.0.0/0]}}]",
+        )
+        .unwrap();
+        assert!(
+            Config::load(Some(path.to_string_lossy().into()))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Remove ingress.defaultAllowSourceRanges")
+        );
+    }
+
+    #[test]
     fn concurrent_first_runs_share_a_complete_config() {
         let home = crate::test_helpers::tempdir::TempDir::new();
         let dir = home.path().join(".skate");
@@ -319,8 +337,16 @@ impl Config {
         let path = Path::new(&path);
         let f =
             fs::File::open(path).map_err(|e| anyhow!(e).context("failed to open config file"))?;
-        let mut data: Config = serde_yaml::from_reader(f)
-            .map_err(|e| anyhow!(e).context("failed to read config file"))?;
+        let mut data: Config = serde_yaml::from_reader(f).map_err(|e| {
+            if e.to_string().contains("defaultAllowSourceRanges") {
+                anyhow!(
+                    "Remove ingress.defaultAllowSourceRanges from {} and use IngressClass resources",
+                    path.display()
+                )
+            } else {
+                anyhow!(e).context("failed to read config file")
+            }
+        })?;
         data.enrich();
         Ok(data)
     }

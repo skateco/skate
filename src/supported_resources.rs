@@ -11,7 +11,7 @@ use k8s_openapi::api::batch::v1::CronJob;
 use k8s_openapi::api::core::v1::{
     ConfigMap, Namespace, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Secret, Service,
 };
-use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::networking::v1::{Ingress, IngressClass};
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ pub enum SupportedResources {
     StatefulSet(StatefulSet),
     #[strum(serialize = "Ingress")]
     Ingress(Ingress),
+    #[strum(serialize = "IngressClass")]
+    IngressClass(IngressClass),
     #[strum(serialize = "CronJob")]
     CronJob(CronJob),
     #[strum(serialize = "Secret")]
@@ -68,6 +70,7 @@ impl Into<ResourceType> for &SupportedResources {
             SupportedResources::ClusterIssuer(_) => ResourceType::ClusterIssuer,
             SupportedResources::Namespace(_) => ResourceType::Namespace,
             SupportedResources::PersistentVolumeClaim(_) => ResourceType::PersistentVolumeClaim,
+            SupportedResources::IngressClass(_) => ResourceType::IngressClass,
             SupportedResources::StorageClass(_) => ResourceType::StorageClass,
         }
     }
@@ -130,6 +133,10 @@ impl TryFrom<&Value> for SupportedResources {
                 {
                     let pvc: PersistentVolumeClaim = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::PersistentVolumeClaim(pvc))
+                } else if api_version == IngressClass::API_VERSION && kind == IngressClass::KIND {
+                    Ok(SupportedResources::IngressClass(
+                        serde::Deserialize::deserialize(value)?,
+                    ))
                 } else if api_version == StorageClass::API_VERSION && kind == StorageClass::KIND {
                     let class: StorageClass = serde::Deserialize::deserialize(value)?;
                     Ok(SupportedResources::StorageClass(class))
@@ -161,6 +168,7 @@ impl SupportedResources {
             SupportedResources::ClusterIssuer(c) => metadata_name(c),
             SupportedResources::Namespace(n) => metadata_name(n),
             SupportedResources::PersistentVolumeClaim(p) => metadata_name(p),
+            SupportedResources::IngressClass(c) => metadata_name(c),
             SupportedResources::StorageClass(c) => metadata_name(c),
         }
     }
@@ -179,6 +187,7 @@ impl SupportedResources {
             SupportedResources::ClusterIssuer(x) => &mut x.metadata,
             SupportedResources::Namespace(x) => &mut x.metadata,
             SupportedResources::PersistentVolumeClaim(x) => &mut x.metadata,
+            SupportedResources::IngressClass(x) => &mut x.metadata,
             SupportedResources::StorageClass(x) => &mut x.metadata,
         }
     }
@@ -250,6 +259,7 @@ impl SupportedResources {
             SupportedResources::ClusterIssuer(_) => false,
             SupportedResources::Namespace(_) => false,
             SupportedResources::PersistentVolumeClaim(_) => false,
+            SupportedResources::IngressClass(_) => false,
             SupportedResources::StorageClass(_) => false,
         }
     }
@@ -558,6 +568,21 @@ impl SupportedResources {
                     return Err(anyhow!("metadata.namespace is empty").into());
                 }
                 pvc.metadata = Self::fixup_metadata(pvc.metadata.clone(), None)?;
+                resource
+            }
+            SupportedResources::IngressClass(ref mut class) => {
+                crate::ingress_access::ranges(class)?;
+                if class
+                    .metadata
+                    .name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    return Err(anyhow!("metadata.name is empty").into());
+                }
+                class.metadata.namespace = Some("skate".into());
+                class.metadata = Self::fixup_metadata(class.metadata.clone(), None)?;
                 resource
             }
             SupportedResources::StorageClass(ref mut class) => {
@@ -976,6 +1001,24 @@ impl SupportedResources {
                     );
                 }
             }
+            SupportedResources::IngressClass(ref mut class) => {
+                let key = crate::ingress_access::ANNOTATION;
+                let ranges = class
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(key))
+                    .cloned();
+                class.metadata = Self::unfixup_metadata(class.metadata.clone());
+                class.metadata.namespace = None;
+                if let Some(value) = ranges {
+                    class
+                        .metadata
+                        .annotations
+                        .get_or_insert_with(Default::default)
+                        .insert(key.into(), value);
+                }
+            }
             SupportedResources::StorageClass(ref mut class) => {
                 class.metadata = Self::unfixup_metadata(class.metadata.clone());
                 class.metadata.namespace = None;
@@ -1015,18 +1058,19 @@ impl SupportedResources {
     /// them, and namespaces last.
     pub fn apply_rank(&self) -> u8 {
         match self {
+            SupportedResources::IngressClass(_) => 4,
             SupportedResources::StorageClass(_) => 0,
             SupportedResources::PersistentVolumeClaim(_) => 1,
             SupportedResources::Secret(_) | SupportedResources::ConfigMap(_) => 2,
             SupportedResources::ClusterIssuer(_) => 3,
-            SupportedResources::Service(_) => 4,
+            SupportedResources::Service(_) => 5,
             SupportedResources::Pod(_)
             | SupportedResources::Deployment(_)
             | SupportedResources::DaemonSet(_)
             | SupportedResources::StatefulSet(_)
-            | SupportedResources::CronJob(_) => 5,
-            SupportedResources::Ingress(_) => 6,
-            SupportedResources::Namespace(_) => 7,
+            | SupportedResources::CronJob(_) => 6,
+            SupportedResources::Ingress(_) => 7,
+            SupportedResources::Namespace(_) => 8,
         }
     }
 }
@@ -1233,6 +1277,7 @@ volumes:
             SupportedResources::ClusterIssuer(x) => h(x),
             SupportedResources::Namespace(x) => h(x),
             SupportedResources::PersistentVolumeClaim(x) => h(x),
+            SupportedResources::IngressClass(x) => h(x),
             SupportedResources::StorageClass(x) => h(x),
         }
     }
@@ -1555,7 +1600,7 @@ volumes:
     fn statefulset_parses_and_fixes_up_like_a_workload() {
         let r = sts(3, "");
         assert_eq!(r.to_string(), "StatefulSet");
-        assert_eq!(r.apply_rank(), 5);
+        assert_eq!(r.apply_rank(), 6);
         let ty: ResourceType = (&r).into();
         assert_eq!(ty, ResourceType::StatefulSet);
         let SupportedResources::StatefulSet(s) = r.fixup().unwrap() else {

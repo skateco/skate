@@ -57,6 +57,7 @@ pub fn node_state(name: &str) -> NodeState {
                 features: vec![
                     crate::scheduler::NODE_PORTS_FEATURE.to_string(),
                     crate::scheduler::INGRESS_TRANSPORT_FEATURE.to_string(),
+                    crate::ingress_access::FEATURE.to_string(),
                 ],
                 cpu_freq_mhz: 2,
                 cpu_usage: 0.0,
@@ -143,6 +144,7 @@ pub fn resource_hash(r: &crate::supported_resources::SupportedResources) -> Stri
         R::ClusterIssuer(x) => h(x),
         R::Namespace(x) => h(x),
         R::PersistentVolumeClaim(x) => h(x),
+        R::IngressClass(x) => h(x),
         R::StorageClass(x) => h(x),
     }
 }
@@ -163,6 +165,7 @@ fn meta_mut(r: &mut crate::supported_resources::SupportedResources) -> &mut Obje
         R::ClusterIssuer(x) => &mut x.metadata,
         R::Namespace(x) => &mut x.metadata,
         R::PersistentVolumeClaim(x) => &mut x.metadata,
+        R::IngressClass(x) => &mut x.metadata,
         R::StorageClass(x) => &mut x.metadata,
     }
 }
@@ -191,4 +194,12 @@ pub fn stored_record(
     // nodes store the bare manifest, not the tagged `SupportedResources` enum
     item.manifest = Some(crate::api::manifest::to_manifest(&r).unwrap());
     item
+}
+
+#[cfg(test)]
+pub fn class_records() -> Vec<crate::object_list_item::ObjectListItem> {
+    crate::ingress_access::defaults()
+        .iter()
+        .map(|class| stored_record(&serde_yaml::to_string(class).unwrap(), |_| {}))
+        .collect()
 }

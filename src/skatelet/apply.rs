@@ -126,6 +126,11 @@ pub(crate) async fn apply_supported_resource<D: ApplyDeps>(
                 .apply(configmap)
                 .await?;
         }
+        SupportedResources::IngressClass(class) => {
+            IngressController::new(deps.get_db(), execer(&deps))
+                .apply_class(class)
+                .await?;
+        }
         SupportedResources::Ingress(ingress) => {
             let ctrl = IngressController::new(deps.get_db(), execer(&deps));
             ctrl.apply(ingress).await?;

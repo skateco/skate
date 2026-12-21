@@ -209,6 +209,12 @@ pub(crate) async fn delete(
     name: &str,
     tombstone: bool,
 ) -> Result<DeleteOutcome, SkateError> {
+    if *kind == ResourceType::IngressClass {
+        return Err(anyhow::anyhow!(
+            "IngressClass deletion requires admin access and a cluster-wide reference check"
+        )
+        .into());
+    }
     if *kind == ResourceType::PersistentVolumeClaim {
         return Err(anyhow::anyhow!("a PersistentVolumeClaim is deleted with delete_pvc").into());
     }

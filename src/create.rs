@@ -31,6 +31,9 @@ pub enum CreateCommands {
 
 #[derive(Debug, Args)]
 pub struct CreateClusterResourcesArgs {
+    /// Accept the initial source ranges for stored Ingresses without prompting.
+    #[arg(long)]
+    accept_ingress_classes: bool,
     #[command(flatten)]
     config: ConfigFileArgs,
 }
@@ -130,7 +133,13 @@ impl<D: CreateDeps> Create<D> {
 
         let cluster = config.active_cluster(args.config.context.clone())?;
 
-        node::install_cluster_manifests(&self.deps, &args.config, cluster).await?;
+        node::install_cluster_manifests(
+            &self.deps,
+            &args.config,
+            cluster,
+            args.accept_ingress_classes,
+        )
+        .await?;
         Ok(())
     }
 

@@ -24,6 +24,8 @@ pub struct DeleteArgs {
 pub enum DeleteCommands {
     Node(DeleteResourceArgs),
     Ingress(DeleteResourceArgs),
+    #[command(alias = "ingressclasses")]
+    Ingressclass(DeleteResourceArgs),
     Cronjob(DeleteResourceArgs),
     Secret(DeleteResourceArgs),
     #[command(aliases(["configmaps", "cm"]))]
@@ -95,6 +97,51 @@ fn unreachable(errors: Option<crate::node_client::NodeClientErrors>) -> Vec<Stri
         .collect()
 }
 
+fn class_delete_manifest(
+    state: &crate::state::state::ClusterState,
+    name: &str,
+) -> Result<String, SkateError> {
+    use crate::supported_resources::SupportedResources;
+    crate::ingress_access::deletable(name)?;
+    for node in &state.nodes {
+        let info = node
+            .system_info()
+            .ok_or_else(|| anyhow!("Cannot check {}", node.node_name))?;
+        for row in info
+            .resources
+            .iter()
+            .filter(|r| r.resource_type == ResourceType::Ingress)
+        {
+            let SupportedResources::Ingress(ingress) = SupportedResources::try_from(row)? else {
+                return Err(anyhow!("Invalid stored Ingress {}", row.name).into());
+            };
+            if crate::ingress_access::selected(&ingress) == name {
+                return Err(anyhow!(
+                    "IngressClass {name} is used by {} on {}",
+                    row.name,
+                    node.node_name
+                )
+                .into());
+            }
+        }
+    }
+    let rows = state.catalogue(
+        None,
+        &[ResourceType::IngressClass],
+        Some("skate"),
+        Some(name),
+    );
+    let row = rows
+        .first()
+        .ok_or_else(|| anyhow!("IngressClass {name} not found"))?;
+    let class = SupportedResources::try_from(row.object)?;
+    crate::validation::validate_resource_names(&class)?;
+    if !matches!(&class, SupportedResources::IngressClass(_)) || class.name().name != name {
+        return Err(anyhow!("invalid stored IngressClass {name}").into());
+    }
+    Ok(serde_yaml::to_string(&class)?)
+}
+
 pub trait DeleteDeps: With<dyn SshManager> + RefreshDeps {}
 
 pub struct Delete<D: DeleteDeps> {
@@ -115,6 +162,7 @@ impl<D: DeleteDeps> Delete<D> {
                 self.delete_resource(ResourceType::StatefulSet, args)
                     .await?
             }
+            DeleteCommands::Ingressclass(args) => self.delete_class(args).await?,
             DeleteCommands::Ingress(args) => {
                 self.delete_resource(ResourceType::Ingress, args).await?
             }
@@ -149,6 +197,48 @@ impl<D: DeleteDeps> Delete<D> {
                 .await?
             }
         }
+        Ok(())
+    }
+
+    async fn delete_class(&self, args: DeleteResourceArgs) -> Result<(), SkateError> {
+        crate::ingress_access::deletable(&args.name)?;
+        let config = Config::load(Some(args.config.skateconfig.clone()))?;
+        let cluster = config.active_cluster(args.config.context.clone())?;
+        let (conns, errors) = self.deps.get().cluster_connect(cluster).await;
+        if let Some(errors) = errors {
+            return Err(anyhow!("Cannot verify class references on all nodes: {errors}").into());
+        }
+        let conns = conns.ok_or_else(|| anyhow!("no connected nodes"))?;
+        let lease =
+            crate::write_lease::WriteLease::acquire(&conns, "skate delete ingressclass").await?;
+        let state = Refresh::<D>::refreshed_state(
+            &cluster.name,
+            &conns,
+            &config,
+            &InfoScope::of(&[ResourceType::Ingress, ResourceType::IngressClass]),
+        )
+        .await?;
+        crate::scheduler::check_ingress_compatibility(&state)?;
+        let manifest = class_delete_manifest(&state, &args.name)?;
+        let session = crate::admin_session::AdminSession::for_cli();
+        let mut failures = vec![];
+        for conn in &conns.clients {
+            lease.watch().check()?;
+            if let Err(e) = conn
+                .remove_resource_by_manifest_admin(session.cluster(&cluster.name), &manifest)
+                .await
+            {
+                failures.push(format!("{}: {e}", conn.node_name()));
+            }
+        }
+        if !failures.is_empty() {
+            return Err(anyhow!(
+                "Class deletion incomplete. Repair and retry: {}",
+                failures.join(", ")
+            )
+            .into());
+        }
+        println!("{} deleted ingressclass {}", CHECKBOX_EMOJI, args.name);
         Ok(())
     }
 
@@ -329,6 +419,68 @@ impl<D: DeleteDeps> Delete<D> {
 mod tests {
     use super::*;
     use crate::api::actions::check_pvc_deletable;
+
+    #[test]
+    fn class_delete_checks_every_node_including_stale_references() {
+        use crate::test_helpers::objects::{node_state, stored_record};
+        let mut state = ClusterState {
+            nodes: vec![node_state("a"), node_state("b")],
+            ..Default::default()
+        };
+        let class = stored_record(include_str!("../examples/ingress-class.yaml"), |_| {});
+        state.nodes[0]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push(class);
+        for name in ["internal", "external"] {
+            assert!(
+                class_delete_manifest(&state, name)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("protected")
+            );
+        }
+        let site = stored_record(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata: {name: api, namespace: other}\nspec: {ingressClassName: vpn}",
+            |_| {},
+        );
+        state.nodes[1]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .push(site);
+        assert!(
+            class_delete_manifest(&state, "vpn")
+                .unwrap_err()
+                .to_string()
+                .contains("api.other")
+        );
+        state.nodes[1]
+            .host_info
+            .as_mut()
+            .unwrap()
+            .system_info
+            .as_mut()
+            .unwrap()
+            .resources
+            .clear();
+        assert!(
+            class_delete_manifest(&state, "vpn")
+                .unwrap()
+                .contains("IngressClass")
+        );
+        state.nodes[1].host_info = None;
+        assert!(class_delete_manifest(&state, "vpn").is_err());
+    }
     use crate::state::state::ClusterState;
     use crate::state::state::NodeStatus;
     use crate::supported_resources::SupportedResources;
