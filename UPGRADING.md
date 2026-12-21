@@ -23,8 +23,10 @@ its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
 2. Remove the legacy `policy` key from the active cluster configuration. Upgrade
    every node with the new CLI, for example `skate upgrade --context production node node-1`.
    The first successful setup adopts existing resource namespaces and valid local
-   custom grants. It records the migration so later setup runs preserve changes
-   and revocations. If setup rejects an invalid or unrepresentable policy, resolve
+   custom grants. It prints the adoption, for example
+   `changed   namespaces: recorded 7 namespaces, 2 with grants, adopted from the legacy node state`.
+   Check that every node prints this line. It records the migration so later setup
+   runs preserve changes and revocations. If setup rejects an invalid or unrepresentable policy, resolve
    the reported issue as an administrator using the backed-up originals for review,
    then retry the upgrade. The old policy file is preserved on validation failure.
 3. Review each node's migrated inventory with the password-authenticated admin
@@ -33,6 +35,21 @@ its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
    grants to keep, if any, and putting that complete definition in the proposed
    manifest. Applying a plain manifest to a protected namespace revokes its grants.
    Add approved node-only grants to the proposed inventory before applying it.
+
+   Grants that only some nodes had stay on those nodes after the upgrade.
+   `skate get namespace` and the dry run do not show them. To find them, run
+   the full admin export:
+
+   ```shell
+   skate get all --context production -A -o yaml --show-values > /dev/null
+   ```
+
+   It stops at the first namespace that is not the same on all nodes, with
+   `Namespace NAME is present only on [NODES]` or `Namespace NAME differs on [NODES] and NODE`.
+   Put one complete Namespace for that name in `namespaces.yaml`. Include the
+   grants to keep them on all nodes. Omit the annotation to revoke them. The dry
+   run then shows `Would repair Namespace NAME using admin access` with the state
+   on each node. Apply, then run the export again until it succeeds.
 
    ```shell
    skate apply --context production --dry-run -f namespaces.yaml

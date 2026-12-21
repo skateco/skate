@@ -619,7 +619,13 @@ async fn setup_namespaces(
     )
     .await;
     db.close().await;
-    result?;
+    if let Some(adoption) = result? {
+        h.record(
+            "namespaces",
+            Outcome::Changed,
+            format!("recorded {adoption}"),
+        );
+    }
     if status() == previous {
         h.unchanged("namespaces", "effective admission policy verified");
     } else {

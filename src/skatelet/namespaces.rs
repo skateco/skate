@@ -371,12 +371,37 @@ pub(crate) async fn setup_converged(
     Ok(verify_active(path, Some(&activation), &policy).is_ok())
 }
 
+/// What the first setup stored: from a join inventory or from the legacy node state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Adoption {
+    pub namespaces: usize,
+    pub granted: usize,
+    pub joined: bool,
+}
+
+impl std::fmt::Display for Adoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = if self.joined {
+            "copied from the cluster inventory"
+        } else {
+            "adopted from the legacy node state"
+        };
+        write!(
+            f,
+            "{} namespaces, {} with grants, {source}",
+            self.namespaces, self.granted
+        )
+    }
+}
+
+/// Returns the adoption on the first setup of a node, and None on later runs.
 pub(crate) async fn setup_at(
     db: &SqlitePool,
     path: &Path,
     inventory: Option<&[ObjectListItem]>,
     workload_names: &[String],
-) -> Result<()> {
+) -> Result<Option<Adoption>> {
+    let mut adoption = None;
     let _lock = policy_lock(path, true).await?;
     let mut tx = db.begin().await?;
     let activation = state(&mut tx).await?;
@@ -454,6 +479,11 @@ pub(crate) async fn setup_at(
             for manifest in transferred.values() {
                 store(&mut tx, manifest).await?;
             }
+            adoption = Some(Adoption {
+                namespaces: transferred.len(),
+                granted: count_granted(transferred.values())?,
+                joined: true,
+            });
         }
     } else if activation.is_none() {
         let local: Vec<String> = sqlx::query_scalar(
@@ -479,17 +509,34 @@ pub(crate) async fn setup_at(
         for manifest in manifests.values() {
             store(&mut tx, manifest).await?;
         }
+        adoption = Some(Adoption {
+            namespaces: manifests.len(),
+            granted: count_granted(manifests.values())?,
+            joined: false,
+        });
     }
 
     let records = list_resources_by_type(&mut *tx, &ResourceType::Namespace).await?;
     let policy = compile(&records, path)?;
     if verify_active(path, activation.as_ref(), &policy).is_ok() {
-        return Ok(());
+        // An active, verified policy means an earlier setup stored the records.
+        return Ok(adoption);
     }
     let pending_name = activation
         .as_ref()
         .and_then(|state| state.pending_name.as_deref());
-    commit_policy(db, tx, path, &policy, pending_name).await
+    commit_policy(db, tx, path, &policy, pending_name).await?;
+    Ok(adoption)
+}
+
+fn count_granted<'a>(manifests: impl Iterator<Item = &'a Namespace>) -> Result<usize> {
+    let mut granted = 0;
+    for manifest in manifests {
+        if namespaces::grants(manifest)?.is_some() {
+            granted += 1;
+        }
+    }
+    Ok(granted)
 }
 
 fn legacy_grants(path: &Path) -> Result<BTreeMap<String, Namespace>> {
@@ -1187,9 +1234,18 @@ mod tests {
 
         let legacy = "version: 1\nnamespaces: {monitoring: {hostNetwork: true}}\n";
         fs::write(&path, legacy).unwrap();
-        setup_at(&db, &path, None, &["runtime".into()])
+        let adoption = setup_at(&db, &path, None, &["runtime".into()])
             .await
             .unwrap();
+        // default, monitoring, runtime and skate; only monitoring has grants.
+        assert_eq!(
+            adoption,
+            Some(Adoption {
+                namespaces: 4,
+                granted: 1,
+                joined: false
+            })
+        );
         assert_admitted(&db, &path).await;
         let _runtime = record(&db, "runtime").await;
         let previous = record(&db, "monitoring").await;
@@ -1205,7 +1261,7 @@ mod tests {
         .unwrap();
 
         fs::write(&path, legacy).unwrap();
-        setup_at(&db, &path, None, &[]).await.unwrap();
+        assert_eq!(setup_at(&db, &path, None, &[]).await.unwrap(), None);
         assert!(
             !load_at(&db, &path, "monitoring")
                 .await
