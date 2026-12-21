@@ -48,8 +48,8 @@ its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
    `Namespace NAME is present only on [NODES]` or `Namespace NAME differs on [NODES] and NODE`.
    Put one complete Namespace for that name in `namespaces.yaml`. Include the
    grants to keep them on all nodes. Omit the annotation to revoke them. The dry
-   run then shows `Would repair Namespace NAME using admin access` with the state
-   on each node. Apply, then run the export again until it succeeds.
+   run then shows `Would update` or `Would repair` for that Namespace. A repair
+   also shows the state on each node. Apply, then run the export again until it succeeds.
 
    ```shell
    skate apply --context production --dry-run -f namespaces.yaml
@@ -60,33 +60,35 @@ its installed `/etc/skate/policy.yaml`. Protect these backups as sensitive data.
    Verify the full export and the per-node inventories agree, then check admission
    for representative workloads with and without grants. Resume writes after all
    nodes confirm activation. Existing workloads continue running through adoption.
-4. For rollback, pause writes and take a fresh admin export of the effective grants.
-   Reconcile those grants with the backed-up policy for each node. Restore compatible
-   binaries, databases and the legacy configuration together. Verify the policy on
-   each node before reopening access, especially any grants revoked since the backup.
+4. Rollback. Use the new CLI until you restore the legacy configuration.
+   1. Pause writes on each node:
+      `sudo systemctl stop skate-gateway.socket skate-routes.timer skate-dns.timer skate-ipvsmon.timer`
+   2. Export the effective grants:
+      `skate get all --context production -A -o yaml --neat --show-values > rollback-export.yaml`
+   3. Decide which grants to keep. Compare the export with each node's backed-up
+      `/etc/skate/policy.yaml`. Do not restore the backed-up policy file. The new
+      release keeps `/etc/skate/policy.yaml` in the legacy format with the effective
+      grants, and the old skatelet reads it. A restored file brings back revoked grants.
+   4. Put the kept grants in the `policy` key of the legacy configuration. Do not
+      restore the backed-up configuration unchanged. The old `skate upgrade node` and
+      `skate create node` write this key to every node and bring back revoked grants.
+      The legacy configuration cannot keep grants on only some nodes.
+   5. On each node, install the old skatelet and the backed-up database together:
+      `sudo install -m 0755 skatelet /usr/local/bin/skatelet` and
+      `sudo install -m 0644 db-NODE.sqlite /var/lib/skate/db.sqlite`.
+      The old skatelet cannot open the new database. The restored database loses
+      changes made since the backup: deleted resources return and new resources are
+      missing. Running containers continue. Check `skate get all -A` and correct the differences.
+   6. A node that joined after the backup has no old database. Move
+      `/var/lib/skate/db.sqlite` aside, install the old skatelet, and run the old
+      `skate create node` again. Do not pass `--user` or `--key`. Alternatively, delete the node first.
+   7. Verify `sudo cat /etc/skate/policy.yaml` on each node against the kept grants.
+      Test one admitted and one refused workload for each revoked grant. Then start
+      the units again:
+      `sudo systemctl start skate-gateway.socket skate-routes.timer skate-dns.timer skate-ipvsmon.timer`
 
-## Skate after v1.2.0-rc14 (unreleased) — breaking ingress changes
-
-**Upgrade every skatelet before replacing the ingress image.** Skip 1.1.0.
-Its templates can cause older skatelets to drop all routes.
-
-Use the CLI and skatelet from the same build. Older skatelets can reject the
-new settings. New skatelets reject setup requests from older CLIs. Finish all
-node upgrades before you change other cluster settings or add nodes.
-
-### Ingress transport compatibility
-
-- **Clients and probes** must use TLS 1.2 or 1.3. TLS 1.2 requires ECDHE with
-  AES-GCM or ChaCha20-Poly1305. Use the configured hostname in the URL so
-  SNI matches the request host. Unknown SNI fails the handshake. A mismatched
-  host returns HTTP 421.
-- **Proxies** must preserve the source IP and pass TLS through if applications
-  need the original client IP and scheme. Skate discards incoming forwarding
-  headers. Check redirects and [timeouts](README.md#ingress-transport).
-- **Certificates** — Request a new ACME certificate on a staging node with
-  image 1.2.0. Check the issuer and hostname on the certificate it serves.
-- **Access logs** — Use `remote_addr` for the direct peer. The log no longer
-  includes the client-supplied `http_x_forwarded_for` field.
+   To upgrade again, follow steps 1 to 3. The admin export can stop at a namespace
+   that differs between nodes. Apply the converter output to repair it.
 
 ### Ingress classes
 
