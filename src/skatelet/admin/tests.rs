@@ -408,6 +408,7 @@ async fn setup_ubuntu_converges_then_second_run_changes_nothing() {
         "etc/systemd/resolved.conf.d/skate.conf",
         "etc/dnsmasq.d/skate.conf",
         "etc/rsyslog.d/10-skate.conf",
+        "etc/logrotate.d/skate",
         "etc/keepalived/keepalived.conf",
         "etc/systemd/system/skate-routes.service",
         "etc/systemd/system/skate-routes.timer",

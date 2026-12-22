@@ -108,6 +108,7 @@
   },
   "rsyslog": {
     "config": "# RSYSLOG configuration file for skate\n$PrivDropToUser syslog\n$PrivDropToGroup adm\n\n$template precise,\"%timegenerated:1:24:date-rfc3339% %pri-text% %syslogfacility% %HOSTNAME% %syslogtag%%msg%\\n\"\n$ActionFileDefaultTemplate precise\n\n# Log skate generated log messages to file\n\n:syslogtag, startswith, \"skate\" /var/log/skate.log\n\n# comment out the following line to allow skate messages through.\n# Doing so means you'll also get skate messages in /var/log/syslog\n& stop\n\n\n",
+    "logrotate": "# logrotate configuration file for skate\n/var/log/skate.log {\n    daily\n    rotate 7\n    # rsyslog drops root and cannot create files in /var/log\n    create 0640 syslog adm\n    missingok\n    notifempty\n    compress\n    delaycompress\n    postrotate\n        systemctl kill -s HUP rsyslog.service\n    endscript\n}\n",
     "user": "syslog",
     "group": "adm"
   },

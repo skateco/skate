@@ -13,7 +13,7 @@ use handlebars::Handlebars;
 use itertools::Itertools;
 use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use log::{error, info};
+use log::{debug, error, info};
 use serde::Serialize;
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -455,7 +455,7 @@ fn sync_service(
     // 80 is just to have a port, could be anything
     let domain = format!("{}.pod.cluster.skate:80", fqn);
     // get all pod ips from dns <args.service_name>.cluster.skate
-    info!("looking up ips for {}", &domain);
+    debug!("looking up ips for {}", &domain);
     let addrs = resolve(&domain);
 
     let terminating = paths.terminated_list(&fqn.to_string())?;
@@ -475,7 +475,7 @@ fn sync_service(
     )? || cleaned
         || !out.exists();
     if !something_changed {
-        info!("no changes detected: {:?}", &addrs.into_iter().sorted());
+        debug!("no changes detected: {:?}", &addrs.into_iter().sorted());
         return Ok(false);
     }
 
@@ -660,7 +660,7 @@ impl IpvsPaths {
     }
     // TODO - remove straight away if ipvs active + inactive conns = 0
     fn cleanup_terminated_list(&self, service_name: &str) -> Result<bool, SkateError> {
-        info!("cleaning up terminated list for {}", service_name);
+        debug!("cleaning up terminated list for {}", service_name);
         let contents = match fs::read_to_string(self.run_file(service_name, "terminated")) {
             Ok(contents) => contents,
             Err(_) => return Ok(false),
