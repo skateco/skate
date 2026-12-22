@@ -172,7 +172,7 @@
     },
     {
       "name": "skate-ipvsmon.service",
-      "content": "[Unit]\nDescription=Sync keepalived config for all skate services\nRequires=network-online.target\nAfter=network-online.target\n\n[Service]\nRestart=no\nExecStart=/usr/local/bin/skatelet ipvs sync-all\nUser=root\nGroup=root\nType=oneshot\n",
+      "content": "[Unit]\nDescription=Sync keepalived config for all skate services\nRequires=network-online.target\nAfter=network-online.target\nStartLimitIntervalSec=0\n\n[Service]\nRestart=no\nExecStart=/usr/local/bin/skatelet ipvs sync-all\nUser=root\nGroup=root\nType=oneshot\n",
       "enable": false,
       "start": false
     },
