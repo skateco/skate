@@ -44,6 +44,7 @@ const COREDNS_MANIFEST: &str = include_str!("../manifests/coredns.yaml");
 const CONTAINERS_CONF: &str = include_str!("resources/containers.conf");
 const NETAVARK_NETWORK: &str = include_str!("resources/podman-network-netavark.json");
 const RSYSLOG_CONF: &str = include_str!("resources/10-skate.conf");
+const LOGROTATE_CONF: &str = include_str!("resources/skate-logrotate.conf");
 const KEEPALIVED_CONF: &str = include_str!("resources/keepalived.conf");
 const SKATE_ROUTES_UNIT: &str = include_str!("resources/skate-routes.service");
 const SKATE_ROUTES_TIMER: &str = include_str!("resources/skate-routes.timer");
@@ -194,6 +195,8 @@ pub struct Dns {
 pub struct Rsyslog {
     /// Content of `/etc/rsyslog.d/10-skate.conf`.
     pub config: String,
+    /// Content of `/etc/logrotate.d/skate`.
+    pub logrotate: String,
     /// Owner of the config, `/var/log/skate.log` and `/var/lib/rsyslog`; created if missing.
     pub user: String,
     pub group: String,
@@ -339,6 +342,7 @@ impl NodeSpec {
             },
             rsyslog: Rsyslog {
                 config: RSYSLOG_CONF.to_string(),
+                logrotate: LOGROTATE_CONF.to_string(),
                 user: "syslog".to_string(),
                 group: "adm".to_string(),
             },

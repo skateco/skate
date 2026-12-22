@@ -294,6 +294,15 @@ fn rsyslog(h: &mut Host, spec: &NodeSpec) -> anyhow::Result<()> {
         owner,
     )?;
     changed |= h.ensure_file_exists("rsyslog", "/var/log/skate.log", owner)?;
+    // read by logrotate's own timer, rsyslog doesn't need a restart. logrotate ignores
+    // files that root doesn't own
+    h.ensure_file(
+        "rsyslog",
+        "/etc/logrotate.d/skate",
+        spec.rsyslog.logrotate.as_bytes(),
+        0o644,
+        ROOT,
+    )?;
     // particularly important for fedora
     changed |= h.ensure_dir("rsyslog", "/var/lib/rsyslog", None, Some(owner))?;
     if changed {
